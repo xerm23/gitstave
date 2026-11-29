@@ -1,0 +1,823 @@
+// Local changes for the Gitstave: what Git reports as staged, unstaged or
+// conflicted, one file's preview, and the serialized writes behind the panel's
+// Stage, Unstage and Commit actions. Every Git call is an argv array through
+// ./git.js; nothing here runs a shell, and reads pass --no-optional-locks so the
+// folder watch does not wake for the panel's own refreshes.
+//
+// Shapes
+//
+// Repo: { root, gitDir, commonDir?, branch?, head? }. `root` is the worktree
+// folder Git runs in, `gitDir` is that worktree's own Git directory (use the
+// per-worktree one in a linked worktree), and `commonDir` is shared. `branch`
+// and `head` are only display hints; readChanges re-reads both.
+//
+// Changes (readChanges):
+//   {
+//     head: string | null,          // HEAD's object id, null before the first commit
+//     branch: string | null,        // null on detached HEAD
+//     detached: boolean,
+//     unborn: boolean,              // no commit yet
+//     upstream: string | null,
+//     ahead: number, behind: number,
+//     entries: Entry[],             // every row, in Git's status order
+//     groups: { unstaged: Entry[], staged: Entry[], conflicts: Entry[] },
+//     stagedCount: number,          // index entries that differ from HEAD (renames count once)
+//     unstagedCount: number,        // tracked changes in the working tree
+//     untrackedCount: number,
+//     conflictCount: number,
+//     operation: { name, label } | null,  // merge/rebase/cherry-pick/revert/am in progress
+//     canCommit: boolean,
+//     commitBlock: string | null,   // why canCommit is false
+//     review: Review,               // pass back to writeChanges
+//   }
+//
+// Entry (one row; a file changed in both index and working tree has two):
+//   {
+//     key: "staged:path" | "unstaged:path" | "conflict:path",  // stable selection id
+//     group: "staged" | "unstaged" | "conflict",
+//     side: "staged" | "unstaged",  // same as group except conflicts use "unstaged"
+//     path: string,                 // repo-relative, Git's slash form
+//     origPath: string | null,      // rename/copy source, else null
+//     code: "A"|"M"|"D"|"R"|"C"|"T"|"U"|"?",  // what to draw beside the name
+//     status: "added"|"modified"|"deleted"|"renamed"|"copied"|"typechange"|"conflict"|"untracked",
+//     indexCode: string,            // raw X from porcelain v2 (".")
+//     worktreeCode: string,         // raw Y from porcelain v2 (".")
+//     untracked, unmerged, intentToAdd, submodule, rename, copy: boolean,
+//     conflict: string | null,      // the XY pair of an unmerged record, e.g. "UU"
+//     stages: { base, ours, theirs } | null,  // unmerged stage ids
+//     indexMode, indexOid, worktreeMode: string | null,
+//   }
+//
+// Review (readChanges -> writeChanges):
+//   { version: 1, root, gitDir, head, staged, keys: string[] }
+//   `head` and `staged` (a fingerprint of the index against HEAD) must still
+//   match, and each acted-on row must still be present, or the write is refused
+//   as stale so the person can look again. Pass null only when the caller has
+//   no reviewed selection to protect. Working-tree content is deliberately not
+//   part of the token: a changed file keeps its status code, and the watch
+//   refreshes the open preview on its own; hashing every untracked file merely
+//   to list status would cost more than it protects.
+//
+// Diff (changeDiff):
+//   {
+//     key, side, path, origPath,
+//     kind: "text" | "binary" | "oversized" | "empty",
+//     text: string,                 // unified diff (empty unless kind is "text")
+//     added: number, removed: number,   // 0 for binary/empty
+//     truncated: boolean,           // text was cut at MAX_DIFF_BYTES
+//     note: string | null,          // why there is no text, or that it was cut
+//   }
+//
+// WriteResult (writeChanges):
+//   {
+//     ok: boolean,
+//     action: "stage" | "unstage" | "commit" | string,
+//     code: "ok" | "nothing" | "empty" | "stale" | "operation" | "conflict"
+//         | "cancelled" | "invalid" | "git-error" | "commit-failed",
+//     message: string,              // human-readable; Git's first error line
+//     changes: Changes | null,      // fresh status after either outcome
+//     stderr?: string,
+//   }
+//   A failed commit keeps its draft in the caller: this module never stores the
+//   message, and always refreshes status so hooks or another terminal's edits
+//   are visible.
+//
+// Writes
+//
+// - writeChanges serializes per worktree (queue keyed by gitDir), so two mod
+//   actions cannot interleave their index updates.
+// - Before touching Git it re-reads HEAD, the index and the selected entries.
+//   A changed HEAD/index (or selected content) returns "stale" without writing.
+// - `isCurrent`, when given, is called before the write starts and again just
+//   before the mutating command. It must return false once the person has
+//   switched worktrees; the write is then abandoned as "cancelled".
+// - Paths are literal pathspecs after `--`; renames act on both names. Unstage
+//   uses `git reset HEAD -- <paths>` (index only) or, before the first commit,
+//   `git rm --cached` so the working file survives.
+// - Commit refuses while a merge/rebase/cherry-pick/revert/am is in progress or
+//   while conflicts remain, and runs plain `git commit -m`, leaving hooks and
+//   signing exactly as configured.
+import { git } from "./git.js";
+
+export const MAX_DIFF_LINES = 4000;
+export const MAX_DIFF_BYTES = 512 * 1024;
+
+const READ = ["--no-optional-locks", "--no-pager", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
+const LITERAL = "--literal-pathspecs";
+const NULL_DEVICE = "/dev/null";
+const STATUS_ARGS = [...READ, LITERAL, "status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all"];
+const STATUS_NAMES = {
+  A: "added", M: "modified", D: "deleted", R: "renamed", C: "copied",
+  T: "typechange", U: "conflict", "?": "untracked",
+};
+const OPERATION_LABELS = {
+  merge: "a merge",
+  rebase: "a rebase",
+  "cherry-pick": "a cherry-pick",
+  revert: "a revert",
+  am: "git am",
+};
+
+// ---- small helpers ---------------------------------------------------------
+
+function rootOf(repo) {
+  if (!repo || typeof repo.root !== "string" || !repo.root) {
+    throw new Error("A repository with a root folder is required.");
+  }
+  return repo.root;
+}
+
+function gitDirOf(repo) {
+  if (!repo || typeof repo.gitDir !== "string" || !repo.gitDir) {
+    throw new Error("A repository with its Git directory is required.");
+  }
+  return repo.gitDir;
+}
+
+// Paths Git prints are repo-relative with slashes. Only used to compare the
+// worktree a review came from with the one being written to.
+function samePath(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const norm = (s) => s.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  return norm(a) === norm(b);
+}
+
+function joinInside(dir, rest) {
+  return `${String(dir).replace(/[\\/]+$/, "")}/${rest}`;
+}
+
+function firstLine(text) {
+  for (const line of String(text ?? "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed) return trimmed;
+  }
+  return "";
+}
+
+function gitMessage(result) {
+  return firstLine(result?.stderr) || firstLine(result?.stdout) || `git exited with code ${result?.code ?? "?"}`;
+}
+
+// A 64-bit FNV-1a digest of a string, hex. Only compares snapshots taken by
+// this module, so a fast non-cryptographic hash is enough.
+function digest(text) {
+  let hash = 0xcbf29ce484222325n;
+  const prime = 0x100000001b3n;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= BigInt(text.charCodeAt(i));
+    hash = (hash * prime) & 0xffffffffffffffffn;
+  }
+  return hash.toString(16).padStart(16, "0");
+}
+
+// Splits a porcelain record into `count` single-space fields followed by the
+// rest (the path), because a path may contain spaces.
+function splitFields(record, count) {
+  const fields = [];
+  let start = 0;
+  for (let i = 0; i < count; i++) {
+    const end = record.indexOf(" ", start);
+    if (end < 0) throw new Error("Invalid git status record.");
+    fields.push(record.slice(start, end));
+    start = end + 1;
+  }
+  fields.push(record.slice(start));
+  return fields;
+}
+
+function codeOf(letter) {
+  return STATUS_NAMES[letter] ? letter : "M";
+}
+
+function makeEntry(fields) {
+  return {
+    key: "",
+    group: "unstaged",
+    side: "unstaged",
+    path: "",
+    origPath: null,
+    code: "M",
+    status: "modified",
+    indexCode: ".",
+    worktreeCode: ".",
+    untracked: false,
+    unmerged: false,
+    intentToAdd: false,
+    submodule: false,
+    rename: false,
+    copy: false,
+    conflict: null,
+    stages: null,
+    indexMode: null,
+    indexOid: null,
+    worktreeMode: null,
+    ...fields,
+  };
+}
+
+// ---- reading status --------------------------------------------------------
+
+/**
+ * Parses `git status --porcelain=v2 -z --branch`. Pure and exported so the
+ * record handling can be tested without a repository.
+ * @param {string} text
+ */
+export function parseStatus(text) {
+  if (typeof text !== "string") throw new Error("Invalid git status output.");
+  const result = {
+    head: null, branch: null, detached: false, unborn: true,
+    upstream: null, ahead: 0, behind: 0, entries: [],
+  };
+  const fields = text.split("\0");
+  for (let i = 0; i < fields.length; i++) {
+    const record = fields[i];
+    if (!record) continue;
+    if (record.startsWith("# ")) {
+      const header = record.slice(2);
+      const space = header.indexOf(" ");
+      const name = space < 0 ? header : header.slice(0, space);
+      const value = space < 0 ? "" : header.slice(space + 1);
+      if (name === "branch.oid") {
+        result.head = value === "(initial)" ? null : value;
+        result.unborn = result.head === null;
+      } else if (name === "branch.head") {
+        if (value === "(detached)") result.detached = true;
+        else result.branch = value;
+      } else if (name === "branch.upstream") {
+        result.upstream = value;
+      } else if (name === "branch.ab") {
+        const match = /^\+(\d+) -(\d+)$/.exec(value);
+        if (match) {
+          result.ahead = Number(match[1]);
+          result.behind = Number(match[2]);
+        }
+      }
+      continue;
+    }
+
+    const kind = record[0];
+    if (kind === "!") continue; // ignored paths are only asked for with --ignored
+    if (kind === "?") {
+      const path = record.slice(2);
+      result.entries.push(makeEntry({
+        key: `unstaged:${path}`,
+        group: "unstaged",
+        side: "unstaged",
+        path,
+        code: "?",
+        status: "untracked",
+        worktreeCode: "?",
+        untracked: true,
+      }));
+      continue;
+    }
+    if (kind === "1" || kind === "2") {
+      const before = kind === "1" ? 8 : 9;
+      const parts = splitFields(record, before);
+      const xy = parts[1] ?? "..";
+      const sub = parts[2] ?? "...";
+      const mI = parts[4], mW = parts[5];
+      const hI = parts[7];
+      const path = parts[before];
+      let origPath = null;
+      if (kind === "2") {
+        origPath = fields[i + 1] ?? null;
+        i++;
+      }
+      const indexCode = xy[0] ?? ".";
+      const worktreeCode = xy[1] ?? ".";
+      // Only the intent-to-add shape, "1 .A N...", has no index side. The N
+      // flag also rides on ordinary added and deleted worktree entries.
+      const intentToAdd = indexCode === "." && worktreeCode === "A" && sub.includes("N");
+      const submodule = sub.includes("S");
+      const common = {
+        path,
+        origPath,
+        indexCode,
+        worktreeCode,
+        intentToAdd,
+        submodule,
+        indexMode: mI,
+        indexOid: hI,
+        worktreeMode: mW,
+      };
+      if (indexCode !== "." && indexCode !== " ") {
+        result.entries.push(makeEntry({
+          ...common,
+          key: `staged:${path}`,
+          group: "staged",
+          side: "staged",
+          code: codeOf(indexCode),
+          status: STATUS_NAMES[indexCode] ?? "modified",
+          rename: indexCode === "R",
+          copy: indexCode === "C",
+        }));
+      }
+      if (worktreeCode !== "." && worktreeCode !== " ") {
+        result.entries.push(makeEntry({
+          ...common,
+          key: `unstaged:${path}`,
+          group: "unstaged",
+          side: "unstaged",
+          code: codeOf(worktreeCode),
+          status: STATUS_NAMES[worktreeCode] ?? "modified",
+          rename: false,
+          copy: false,
+        }));
+      }
+      continue;
+    }
+    if (kind === "u") {
+      const parts = splitFields(record, 10);
+      const xy = parts[1] ?? "UU";
+      const sub = parts[2] ?? "...";
+      const h1 = parts[7], h2 = parts[8], h3 = parts[9];
+      const path = parts[10];
+      result.entries.push(makeEntry({
+        key: `conflict:${path}`,
+        group: "conflict",
+        side: "unstaged",
+        path,
+        code: "U",
+        status: "conflict",
+        indexCode: xy[0] ?? "U",
+        worktreeCode: xy[1] ?? "U",
+        conflict: xy,
+        unmerged: true,
+        submodule: sub.includes("S"),
+        indexMode: parts[3],
+        worktreeMode: parts[6],
+        stages: { base: h1, ours: h2, theirs: h3 },
+      }));
+      continue;
+    }
+    throw new Error("Invalid git status record.");
+  }
+  return result;
+}
+
+// A fingerprint of what a commit would record: HEAD plus the staged diff. A
+// conflict leaves an unmerged index that `git diff --cached` still prints, so
+// this also notices conflict resolutions. Falls back to the index entries if
+// that diff cannot be read.
+async function stagedFingerprint(root, head) {
+  const raw = await git(root, [...READ, LITERAL, "diff", "--cached", "--raw", "-z", "--no-renames"]);
+  if (raw.code === 0) return digest(`${head ?? "(unborn)"}\n${raw.stdout}`);
+  const list = await git(root, [...READ, "ls-files", "--stage", "-z"]);
+  if (list.code !== 0) throw new Error(`git index read failed: ${gitMessage(list)}`);
+  return digest(`${head ?? "(unborn)"}\n${list.stdout}`);
+}
+
+// ---- operations ------------------------------------------------------------
+
+async function refPresent(root, ref) {
+  const result = await git(root, ["rev-parse", "--verify", "--quiet", ref]);
+  return result.code === 0;
+}
+
+// Existence probe for state files inside the worktree's Git directory
+// (hash-object is happy to read a file there and fails when it is absent).
+async function filePresent(root, file) {
+  const result = await git(root, ["hash-object", "--no-filters", "--", file]);
+  return result.code === 0;
+}
+
+/**
+ * The Git operation currently in progress, or null.
+ * @returns {Promise<{name: string, label: string} | null>}
+ */
+export async function detectOperation(repo) {
+  const root = rootOf(repo);
+  const dir = gitDirOf(repo);
+  const probes = await Promise.all([
+    refPresent(root, "MERGE_HEAD").then((yes) => ["merge", yes]).catch(() => ["merge", false]),
+    refPresent(root, "CHERRY_PICK_HEAD").then((yes) => ["cherry-pick", yes]).catch(() => ["cherry-pick", false]),
+    refPresent(root, "REVERT_HEAD").then((yes) => ["revert", yes]).catch(() => ["revert", false]),
+    filePresent(root, joinInside(dir, "rebase-merge/head-name")).then((yes) => ["rebase", yes]).catch(() => ["rebase", false]),
+    filePresent(root, joinInside(dir, "rebase-apply/next")).then((yes) => ["apply", yes]).catch(() => ["apply", false]),
+  ]);
+  const found = new Set(probes.filter(([, yes]) => yes).map(([name]) => name));
+  const operation = (name) => ({ name, label: OPERATION_LABELS[name] ?? `a ${name}` });
+  if (found.has("merge")) return operation("merge");
+  if (found.has("rebase")) return operation("rebase");
+  if (found.has("cherry-pick")) return operation("cherry-pick");
+  if (found.has("revert")) return operation("revert");
+  if (found.has("apply")) {
+    // `git am` and `git rebase --apply` share the directory; `applying` marks am.
+    const applying = await filePresent(root, joinInside(dir, "rebase-apply/applying")).catch(() => false);
+    return operation(applying ? "am" : "rebase");
+  }
+  return null;
+}
+
+// ---- readChanges -----------------------------------------------------------
+
+/**
+ * Reads the worktree's local changes, their review token and whether a commit
+ * is currently allowed.
+ * @param {{root: string, gitDir: string, commonDir?: string, branch?: string|null, head?: string|null}} repo
+ * @returns {Promise<object>} Changes, as documented above.
+ */
+export async function readChanges(repo) {
+  const root = rootOf(repo);
+  gitDirOf(repo);
+
+  const [statusResult, operation] = await Promise.all([
+    git(root, STATUS_ARGS),
+    detectOperation(repo).catch(() => null),
+  ]);
+  if (statusResult.code !== 0) {
+    throw new Error(`git status failed: ${gitMessage(statusResult)}`);
+  }
+  const parsed = parseStatus(statusResult.stdout);
+  const staged = await stagedFingerprint(root, parsed.head);
+
+  const groups = { unstaged: [], staged: [], conflicts: [] };
+  for (const entry of parsed.entries) {
+    if (entry.group === "conflict") groups.conflicts.push(entry);
+    else if (entry.group === "staged") groups.staged.push(entry);
+    else groups.unstaged.push(entry);
+  }
+
+  const stagedCount = groups.staged.length;
+  const untrackedCount = groups.unstaged.filter((entry) => entry.untracked).length;
+  const conflictCount = groups.conflicts.length;
+
+  let commitBlock = null;
+  if (operation) commitBlock = `Finish ${operation.label} before committing.`;
+  else if (conflictCount > 0) {
+    commitBlock = `${conflictCount} unresolved conflict${conflictCount === 1 ? "" : "s"} must be resolved before committing.`;
+  }
+
+  return {
+    head: parsed.head,
+    branch: parsed.branch,
+    detached: parsed.detached,
+    unborn: parsed.unborn,
+    upstream: parsed.upstream,
+    ahead: parsed.ahead,
+    behind: parsed.behind,
+    entries: parsed.entries,
+    groups,
+    stagedCount,
+    unstagedCount: groups.unstaged.length - untrackedCount,
+    untrackedCount,
+    conflictCount,
+    operation,
+    canCommit: commitBlock === null,
+    commitBlock,
+    review: {
+      version: 1,
+      root: repo.root,
+      gitDir: repo.gitDir,
+      head: parsed.head,
+      staged,
+      keys: parsed.entries.map((entry) => entry.key),
+    },
+  };
+}
+
+// ---- one file's diff -------------------------------------------------------
+
+function numstatRow(added, removed, path) {
+  return { added, removed, path };
+}
+
+// Parses `--numstat -z` rows. A rename (or --no-index pair) leaves the path
+// field empty and puts the two names in the following NUL fields.
+function parseNumstat(text) {
+  const rows = [];
+  const fields = text.split("\0");
+  for (let i = 0; i < fields.length; i++) {
+    const record = fields[i];
+    if (!record) continue;
+    const first = record.indexOf("\t");
+    const second = first < 0 ? -1 : record.indexOf("\t", first + 1);
+    if (first < 0 || second < 0) continue;
+    const added = record.slice(0, first);
+    const removed = record.slice(first + 1, second);
+    let path = record.slice(second + 1);
+    if (path === "") {
+      path = fields[i + 2] ?? fields[i + 1] ?? "";
+      i += 2;
+    }
+    rows.push(numstatRow(
+      added === "-" ? null : Number(added),
+      removed === "-" ? null : Number(removed),
+      path,
+    ));
+  }
+  return rows;
+}
+
+function diffBase(root, extra) {
+  return git(root, [...READ, LITERAL, "-c", "core.quotePath=false", "diff", ...extra]);
+}
+
+function pathsOf(entry) {
+  const paths = [];
+  if (typeof entry.path === "string" && entry.path) paths.push(entry.path);
+  // A staged rename/copy needs both names in the pathspec for Git to match it.
+  if (entry.side === "staged" && typeof entry.origPath === "string" && entry.origPath && entry.origPath !== entry.path) {
+    paths.push(entry.origPath);
+  }
+  return paths;
+}
+
+/**
+ * Loads the preview of one row from readChanges. Only that file is asked of
+ * Git. Binary files and diffs over the line or byte caps return a note instead
+ * of a patch; newlines and special characters in paths stay intact.
+ * @param {{root: string, gitDir: string}} repo
+ * @param {object} entry a row from readChanges
+ * @returns {Promise<object>} Diff, as documented above.
+ */
+export async function changeDiff(repo, entry) {
+  const root = rootOf(repo);
+  if (!entry || typeof entry.path !== "string" || !entry.path) throw new Error("A changed file is required.");
+  const side = entry.group === "conflict" ? "conflict" : entry.group === "staged" ? "staged" : "unstaged";
+  const base = {
+    key: entry.key,
+    side,
+    path: entry.path,
+    origPath: entry.origPath ?? null,
+    kind: "text",
+    text: "",
+    added: 0,
+    removed: 0,
+    truncated: false,
+    note: null,
+  };
+  const paths = pathsOf(entry);
+
+  // Untracked files have no index entry; compare the empty tree with the file.
+  // Conflicted paths use Git's combined diff, whose numstat is per stage, so
+  // they go straight to the patch.
+  const untracked = Boolean(entry.untracked) || (side === "unstaged" && entry.code === "?");
+  let added = 0;
+  let removed = 0;
+  if (!entry.unmerged) {
+    const args = untracked
+      ? ["--no-index", "--numstat", "-z", "--", NULL_DEVICE, ...paths]
+      : side === "staged"
+        ? ["--cached", "--find-renames", "--numstat", "-z", "--", ...paths]
+        : ["--find-renames", "--numstat", "-z", "--", ...paths];
+    const numstat = await diffBase(root, args);
+    // --no-index exits 1 when the files differ, which is the normal case here.
+    const expected = untracked ? [0, 1] : [0];
+    if (!expected.includes(numstat.code)) {
+      return { ...base, kind: "empty", note: gitMessage(numstat) };
+    }
+    const rows = parseNumstat(numstat.stdout);
+    const binary = rows.some((row) => row.added === null || row.removed === null);
+    added = rows.reduce((sum, row) => sum + (row.added ?? 0), 0);
+    removed = rows.reduce((sum, row) => sum + (row.removed ?? 0), 0);
+    if (binary) return { ...base, kind: "binary", added, removed, note: "Binary file: no text preview." };
+    if (added + removed > MAX_DIFF_LINES) {
+      return {
+        ...base,
+        kind: "oversized",
+        added,
+        removed,
+        note: `Diff is too large to show (${added} added, ${removed} removed; limit ${MAX_DIFF_LINES} lines).`,
+      };
+    }
+  }
+
+  let patch;
+  if (untracked) {
+    patch = await diffBase(root, ["--no-index", "--", NULL_DEVICE, ...paths]);
+    if (patch.code !== 0 && patch.code !== 1) {
+      return { ...base, kind: "empty", added, removed, note: gitMessage(patch) };
+    }
+  } else if (entry.unmerged) {
+    patch = await diffBase(root, ["--", ...paths]);
+    if (patch.code !== 0) return { ...base, kind: "empty", added, removed, note: gitMessage(patch) };
+  } else if (side === "staged") {
+    patch = await diffBase(root, ["--cached", "--find-renames", "--", ...paths]);
+    if (patch.code !== 0) return { ...base, kind: "empty", added, removed, note: gitMessage(patch) };
+  } else {
+    patch = await diffBase(root, ["--find-renames", "--", ...paths]);
+    if (patch.code !== 0) return { ...base, kind: "empty", added, removed, note: gitMessage(patch) };
+  }
+
+  let text = patch.stdout;
+  if (text.includes("\0") || /^Binary files /m.test(text)) {
+    return { ...base, kind: "binary", added, removed, note: "Binary file: no text preview." };
+  }
+  if (!text.trim()) {
+    return { ...base, kind: "empty", added, removed, note: "No differences to show." };
+  }
+
+  let truncated = false;
+  if (text.length > MAX_DIFF_BYTES) {
+    text = text.slice(0, MAX_DIFF_BYTES);
+    truncated = true;
+  }
+  return {
+    ...base,
+    kind: "text",
+    text,
+    added,
+    removed,
+    truncated,
+    note: truncated ? `Diff cut at ${Math.round(MAX_DIFF_BYTES / 1024)} KiB.` : null,
+  };
+}
+
+// ---- writes ----------------------------------------------------------------
+
+const queues = new Map();
+
+// One worktree's writes run in order. Reads and the guard checks happen inside
+// the queued task so they see the previous write's result.
+function enqueue(key, task) {
+  const previous = queues.get(key) ?? Promise.resolve();
+  const run = previous.then(task, task);
+  const tail = run.then(() => {}, () => {});
+  queues.set(key, tail);
+  tail.then(() => {
+    if (queues.get(key) === tail) queues.delete(key);
+  });
+  return run;
+}
+
+function queueKey(repo) {
+  return String(repo.gitDir || repo.root).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
+function currentCheck(isCurrent) {
+  if (typeof isCurrent === "function") {
+    return () => {
+      try {
+        return isCurrent() !== false;
+      } catch {
+        return false;
+      }
+    };
+  }
+  if (isCurrent === undefined || isCurrent === null) return () => true;
+  return () => isCurrent !== false;
+}
+
+function entryKeys(entries) {
+  if (!Array.isArray(entries)) return [];
+  return entries
+    .map((entry) => (typeof entry === "string" ? entry : entry?.key))
+    .filter((key) => typeof key === "string" && key.length > 0);
+}
+
+// Returns a reason string when the reviewed snapshot no longer matches what is
+// on disk, otherwise null. Only the acted-on rows are checked; an unrelated
+// working-tree edit does not invalidate a stage action.
+function staleReason(repo, reviewed, before, keys) {
+  if (reviewed === null || reviewed === undefined) return null;
+  if (typeof reviewed !== "object") return "The reviewed changes are not usable. Review them again.";
+  if (reviewed.root !== undefined && !samePath(reviewed.root, repo.root)) {
+    return "The selected worktree changed. Review the changes there again.";
+  }
+  if (reviewed.gitDir !== undefined && !samePath(reviewed.gitDir, repo.gitDir)) {
+    return "The selected worktree changed. Review the changes there again.";
+  }
+  if ((reviewed.head ?? null) !== before.head) {
+    return "HEAD changed since the changes were loaded. Review them again.";
+  }
+  if (reviewed.staged !== before.review.staged) {
+    return "The index changed since the changes were loaded. Review them again.";
+  }
+  if (!keys.length) return null;
+  const current = new Set(before.entries.map((entry) => entry.key));
+  for (const key of keys) {
+    if (!current.has(key)) return "A selected file is no longer changed. Review the changes again.";
+  }
+  return null;
+}
+
+function writeResult(action, code, message, changes, stderr) {
+  const result = { ok: code === "ok", action, code, message, changes };
+  if (stderr !== undefined) result.stderr = stderr;
+  return result;
+}
+
+async function refresh(repo) {
+  try {
+    return await readChanges(repo);
+  } catch {
+    return null;
+  }
+}
+
+function validPath(path) {
+  return typeof path === "string" && path.length > 0 && !path.includes("\0")
+    && !path.startsWith("/") && !/^[A-Za-z]:/.test(path);
+}
+
+/**
+ * Stages, unstages or commits. Serialized per worktree; guards against a
+ * changed HEAD/index/content or a worktree switch; refuses commits during an
+ * operation or with conflicts. Always returns fresh Changes when it can.
+ * @param {{root: string, gitDir: string}} repo
+ * @param {object|null} reviewed the review token from readChanges
+ * @param {"stage"|"unstage"|"commit"} action
+ * @param {Array<object|string>} entries selected rows (or their keys)
+ * @param {string} message commit message
+ * @param {boolean|(() => boolean)} [isCurrent] false once the worktree is no longer shown
+ * @returns {Promise<object>} WriteResult, as documented above.
+ */
+export async function writeChanges(repo, reviewed, action, entries, message, isCurrent) {
+  const root = rootOf(repo);
+  gitDirOf(repo);
+  const act = String(action ?? "");
+  const current = currentCheck(isCurrent);
+  const keys = entryKeys(entries);
+
+  return enqueue(queueKey(repo), async () => {
+    if (!current()) {
+      return writeResult(act, "cancelled", "The worktree is no longer the selected one.", null);
+    }
+    if (act !== "stage" && act !== "unstage" && act !== "commit") {
+      return writeResult(act, "invalid", "Unknown change action.", null);
+    }
+
+    let before;
+    try {
+      before = await readChanges(repo);
+    } catch (error) {
+      return writeResult(act, "git-error", error?.message ?? "Could not read the repository.", null);
+    }
+
+    const stale = staleReason(repo, reviewed, before, act === "commit" ? [] : keys);
+    if (stale) return writeResult(act, "stale", stale, before);
+
+    if (act === "commit") {
+      if (before.operation) {
+        return writeResult(act, "operation", `Finish ${before.operation.label} before committing.`, before);
+      }
+      if (before.conflictCount > 0) {
+        const count = before.conflictCount;
+        return writeResult(act, "conflict", `${count} unresolved conflict${count === 1 ? "" : "s"} must be resolved before committing.`, before);
+      }
+      if (before.stagedCount === 0) {
+        return writeResult(act, "nothing", "There are no staged files to commit.", before);
+      }
+      const text = typeof message === "string" ? message : "";
+      if (!text.trim()) return writeResult(act, "empty", "Enter a commit message.", before);
+      if (text.includes("\0")) return writeResult(act, "invalid", "The commit message cannot contain NUL.", before);
+      if (!current()) {
+        return writeResult(act, "cancelled", "The worktree is no longer the selected one.", before);
+      }
+      const commit = await git(root, ["--no-pager", "commit", "-m", text]);
+      const changes = await refresh(repo);
+      if (commit.code === 0) return writeResult(act, "ok", "", changes);
+      return writeResult(act, "commit-failed", gitMessage(commit), changes, commit.stderr);
+    }
+
+    // Stage and unstage act only on rows that still exist with the same side.
+    if (!keys.length) return writeResult(act, "nothing", `Nothing to ${act}.`, before);
+    const targets = [];
+    for (const key of keys) {
+      const entry = before.entries.find((candidate) => candidate.key === key);
+      if (!entry) continue;
+      const applicable = act === "stage"
+        ? entry.group === "unstaged" || entry.group === "conflict"
+        : entry.group === "staged" || entry.group === "conflict";
+      if (applicable) targets.push(entry);
+    }
+    if (!targets.length) return writeResult(act, "nothing", `Nothing to ${act}.`, before);
+
+    const paths = [];
+    for (const entry of targets) {
+      for (const path of pathsOf(entry)) {
+        if (!validPath(path)) {
+          return writeResult(act, "invalid", "A selected path is not a repository-relative path.", before);
+        }
+        if (!paths.includes(path)) paths.push(path);
+      }
+    }
+    if (!paths.length) return writeResult(act, "invalid", "No path to act on.", before);
+
+    let args;
+    if (act === "stage") {
+      // -A also records deletions and picks up untracked files, but only
+      // for the paths after --.
+      args = [...READ, LITERAL, "add", "-A", "--", ...paths];
+    } else if (before.head === null) {
+      // Before the first commit there is no HEAD to reset to. Removing the
+      // index entries leaves the working files exactly as they are; -f also
+      // allows the working copy to differ from what was staged.
+      args = [...READ, LITERAL, "rm", "--cached", "-q", "-f", "--", ...paths];
+    } else {
+      // Index only: reset never touches the working tree, and it also clears
+      // unmerged entries and intent-to-add entries.
+      args = [...READ, LITERAL, "reset", "-q", "HEAD", "--", ...paths];
+    }
+
+    if (!current()) {
+      return writeResult(act, "cancelled", "The worktree is no longer the selected one.", before);
+    }
+    const result = await git(root, args);
+    const changes = await refresh(repo);
+    if (result.code === 0) return writeResult(act, "ok", "", changes);
+    return writeResult(act, "git-error", gitMessage(result), changes, result.stderr);
+  });
+}

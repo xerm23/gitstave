@@ -1,0 +1,104 @@
+// Git process layer for the gitstave mod. No Herdr state and no Node APIs:
+// every command is an argv array handed to Herdr's exec, never a shell line.
+// history.js owns the read shapes; changes.js owns writes but calls `git` here.
+
+import { exec } from "herdr";
+
+// Reads write nothing under .git (no index refresh or lock, no fsmonitor
+// cookie), so a folder watch never wakes for the panel's own reads.
+export const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
+
+/** Runs git in `cwd` and returns Herdr's raw ExecResult: {code, stdout, stderr}.
+ *  `options` is passed through ({on} for another machine, {timeout}). */
+export function git(cwd, args, options = {}) {
+  return exec("git", args, { cwd, ...options });
+}
+
+/** Git's own words, without its hints, for a failed result. */
+export function gitError(result, fallback = "git failed") {
+  const lines = (result?.stderr || result?.stdout || "").split(/\r?\n/)
+    .map((line) => line.trimEnd()).filter((line) => line && !line.startsWith("hint:"));
+  return lines.slice(-6).join("\n") || `${fallback} (exit ${result?.code ?? "?"})`;
+}
+
+const objectId = (s) => typeof s === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(s) && !/^0+$/.test(s);
+
+/** Git paths as the mod compares and displays them: forward slashes, no trailing slash. */
+export const asPath = (p) => String(p ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
+
+const samePath = (a, b) => {
+  const x = asPath(a), y = asPath(b);
+  return x === y || (/^[a-zA-Z]:/.test(x) && x.toLowerCase() === y.toLowerCase());
+};
+
+/** Resolves the checkout containing `cwd`, or null when it isn't a repository.
+ *  {root, gitDir, commonDir, branch, head, bare}
+ *  root/gitDir/commonDir are absolute with forward slashes. branch is null
+ *  when detached; head is null in an unborn repository. For a bare repository
+ *  root is its Git directory (there is no work tree). */
+export async function resolveRepo(cwd) {
+  if (!cwd) return null;
+  const bare = await git(cwd, ["rev-parse", "--is-bare-repository"]).catch(() => null);
+  if (!bare || bare.code !== 0) return null;
+  const isBare = bare.stdout.trim() === "true";
+  const args = ["rev-parse", "--path-format=absolute"];
+  if (!isBare) args.push("--show-toplevel");
+  args.push("--git-dir", "--git-common-dir");
+  const dirs = await git(cwd, args);
+  if (dirs.code !== 0) return null;
+  const lines = dirs.stdout.split(/\r?\n/).filter(Boolean);
+  if (lines.length < (isBare ? 2 : 3)) return null;
+  const root = lines[0];
+  const gitDir = isBare ? lines[0] : lines[1];
+  const commonDir = isBare ? lines[1] : lines[2];
+  const [sym, head] = await Promise.all([
+    git(cwd, ["symbolic-ref", "-q", "--short", "HEAD"]),
+    git(cwd, ["rev-parse", "--verify", "-q", "HEAD"]),
+  ]);
+  const branch = sym.code === 0 ? sym.stdout.trim() || null : null;
+  const value = head.code === 0 ? head.stdout.trim() : "";
+  return {
+    root: asPath(root), gitDir: asPath(gitDir), commonDir: asPath(commonDir),
+    branch, head: objectId(value) ? value : null, bare: isBare,
+  };
+}
+
+/** The repository's worktrees, in Git's order (the main checkout first).
+ *  Each: {path, head, short, branch, detached, bare, main, current,
+ *         locked, prunable}. locked/prunable are null or a reason string
+ *  ("" when git records a lock without one). `current` is the checkout
+ *  containing `root`, and `main` is Git's first entry. */
+export async function listWorktrees(root) {
+  const result = await git(root, ["worktree", "list", "--porcelain", "-z"]);
+  if (result.code !== 0) throw new Error(gitError(result, "git worktree list failed"));
+  const worktrees = [];
+  let current = null;
+  for (const field of result.stdout.split("\0")) {
+    if (!field) {
+      if (current) { worktrees.push(current); current = null; }
+      continue;
+    }
+    const space = field.indexOf(" ");
+    const key = space < 0 ? field : field.slice(0, space);
+    const value = space < 0 ? "" : field.slice(space + 1);
+    if (key === "worktree") {
+      if (current) worktrees.push(current);
+      current = { path: asPath(value), head: null, branch: null, detached: false, bare: false, locked: null, prunable: null };
+    } else if (current) {
+      if (key === "HEAD") current.head = objectId(value) ? value : null;
+      else if (key === "branch") current.branch = value.replace(/^refs\/heads\//, "");
+      else if (key === "detached") current.detached = true;
+      else if (key === "bare") current.bare = true;
+      else if (key === "locked") current.locked = value;
+      else if (key === "prunable") current.prunable = value;
+    }
+  }
+  if (current) worktrees.push(current);
+  for (let i = 0; i < worktrees.length; i++) {
+    const worktree = worktrees[i];
+    worktree.main = i === 0;
+    worktree.current = samePath(worktree.path, root);
+    worktree.short = worktree.head ? worktree.head.slice(0, 8) : null;
+  }
+  return worktrees;
+}

@@ -1,0 +1,79 @@
+// The slice of Herdr's runtime the Gitstave's UI imports, for the UI-layer
+// tests. The Git reads themselves are replaced per test (see fake-history.mjs
+// and fake-changes.mjs); this module only supplies the app host shape.
+const bench = () => globalThis.__bench;
+
+export function checking() { return false; }
+
+export function props() {
+  const b = bench();
+  return { folder: b?.repo ?? null, ...(b?.props ?? {}) };
+}
+
+export function settings() {
+  return { zoom: 1.1, font_family: "Consolas", ...(bench()?.settings ?? {}) };
+}
+
+const THEME_NAMES = [
+  "foreground", "muted", "dim", "background", "raised", "border", "accent", "accent_foreground",
+  "selected", "hover", "solid", "solid_foreground", "popover", "input", "blocked",
+  "ansi1", "ansi2", "ansi3", "ansi4", "ansi5", "ansi6", "ansi9", "ansi10",
+  "ansi11", "ansi12", "ansi13", "ansi14",
+];
+
+export function theme() {
+  const t = {};
+  for (const name of THEME_NAMES) t[name] = "#aabbcc";
+  return t;
+}
+
+export function spaces() {
+  return [{ id: "space", name: "test", folder: bench()?.repo ?? "", machine: null, active: true, tabs: [] }];
+}
+export function panes() { return []; }
+export function focused() { return { pane: null, cwd: bench()?.repo ?? "", terminal: null }; }
+export function window() { return { visible: bench()?.visible ?? true }; }
+export function layout() { return null; }
+export function machines() { return []; }
+export function updates() { return { app: { version: "test" }, mods: {}, checks: true, checking: false }; }
+
+export function pickFolder() { return Promise.resolve(null); }
+export function closeOverlay() {}
+export function openOverlay() {}
+export function notify() {}
+export function run() { return null; }
+export function hc() { return Promise.resolve({ code: 0, stdout: "", stderr: "" }); }
+export function home() { return ""; }
+export function appHome() { return ""; }
+export function readTextFile() { return Promise.resolve(null); }
+export function writeTextFile() { return Promise.resolve(null); }
+export function knownAgents() { return Promise.resolve([]); }
+export function setShared(key, value) { const b = bench(); if (b) (b.shared ??= {})[key] = value; }
+export function shared(key) { return bench()?.shared?.[key]; }
+
+export function exec() {
+  // The UI tests replace the two backend modules, so nothing should reach the
+  // host's exec. Make that visible instead of silently spawning git.
+  return Promise.reject(new Error("exec() is not part of the UI-layer test host"));
+}
+
+// Both of these wait for something that never arrives in a test run: they are
+// counted as holds so `Host.settle()` does not wait on them forever.
+export function nextCommand() {
+  const b = bench();
+  if (b?.holds) b.holds.count++;
+  return new Promise(() => {});
+}
+
+export function watchFolder(dir) {
+  const b = bench();
+  if (b?.holds) b.holds.count++;
+  let released = false;
+  const release = () => { if (!released) { released = true; if (b?.holds) b.holds.count--; } };
+  const promise = new Promise(() => {});
+  promise.cancel = () => release();
+  b?.watches?.push({ dir, at: Date.now() });
+  // The watch loop awaits the handle forever; a test never dispatches events.
+  promise.then(release, release);
+  return promise;
+}

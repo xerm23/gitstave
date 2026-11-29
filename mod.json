@@ -1,0 +1,21 @@
+{
+  "place": "none",
+  "focusable": true,
+  "overlay": { "width": 0.92, "height": 0.9 },
+  "palette": [
+    {
+      "title": "Gitstave: History",
+      "command": "mod.open",
+      "args": { "name": "gitstave" },
+      "group": "Git",
+      "words": "git commits history log branches worktrees diff"
+    },
+    {
+      "title": "Gitstave: Local Changes",
+      "command": "pane.split",
+      "args": { "direction": "right", "mod": "gitstave", "props": { "view": "changes" } },
+      "group": "Git",
+      "words": "git status stage unstage commit changes diff"
+    }
+  ]
+}
