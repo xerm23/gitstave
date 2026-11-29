@@ -4,7 +4,7 @@
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, Scrollbar, v_virtual_list } from "gpui-base";
 import { icon } from "./icons.js";
-import { graphCell, laneWidth } from "./lanes.js";
+import { graphCell, laneColor, laneWidth } from "./lanes.js";
 import { actionButton, iconButton, emptyState, chip, metricText, separator } from "./chrome.js";
 
 const ROW = 26, DIFF_ROW = 20;
@@ -28,14 +28,15 @@ function ago(seconds) {
   return d.getFullYear() === new Date().getFullYear() ? `${MONTHS[d.getMonth()]} ${d.getDate()}` : `${MONTHS[d.getMonth()]} ${d.getFullYear()}`;
 }
 
-const refColor = (kind, t) => kind === "tag" ? t.ansi3 : kind === "remote" ? t.ansi5 : kind === "detached" ? t.blocked : t.ansi4;
+const refColor = (kind, t, lane) => kind === "tag" ? t.ansi3 : kind === "detached" ? t.blocked : laneColor(t, lane);
 const statusColor = (status, t) => status === "A" ? t.ansi2 : status === "D" ? t.ansi1 : status === "R" ? t.ansi5 : status === "T" ? t.ansi3 : t.blocked;
 
-function refsCell(refs, t, max = 4, maxWidth = null) {
+function refsCell(refs, t, lane, max = 4, maxWidth = null) {
   const list = (refs ?? []).slice(0, max);
   return h_flex().flex_none().gap(3).items_center().overflow_hidden()
-    .children(list.map((ref) => chip(ref.name, refColor(ref.kind, t), t,
-      { active: ref.head, glyph: ref.kind === "tag" ? "tag" : ref.kind === "remote" ? "cloud" : "branch", maxWidth })))
+    .children(list.map((ref) => chip(ref.name, refColor(ref.kind, t, lane), t,
+      { active: ref.head, colored: ref.kind === "branch" || ref.kind === "remote",
+        glyph: ref.kind === "tag" ? "tag" : ref.kind === "remote" ? "cloud" : "branch", maxWidth })))
     .when((refs?.length ?? 0) > max, (e) => e.child(div().text_size(9.5).text_color(t.dim).child(`+${refs.length - max}`)));
 }
 
@@ -52,7 +53,7 @@ function commitRow(app, commit, row, width, t, mono) {
     .child(h_flex().flex_1().min_w(0).h_full().gap(4).items_center().overflow_hidden()
       // Below NO_COMMIT the hash column is gone; keep the hash as a prefix.
       .when(app.noCommit, (e) => e.child(div().flex_none().font_family(mono).text_size(9.5).text_color(t.dim).child(short)))
-      .child(refsCell(commit.refs, t, app.noCommit ? 1 : app.narrow ? 2 : 4, app.noCommit ? 88 : app.narrow ? 118 : null))
+      .child(refsCell(commit.refs, t, row?.lane, app.noCommit ? 1 : app.narrow ? 2 : 4, app.noCommit ? 88 : app.narrow ? 118 : null))
       .child(div().flex_1().min_w(0).truncate().text_color(fg).when(commit.head, (e) => e.font_semibold()).child(commit.subject)))
     .when(app.wide, (e) => e.child(div().w(112).flex_none().truncate().text_color(t.muted).text_size(11.5).child(commit.author ?? "")))
     .when(!app.noCommit, (e) => e.child(div().w(64).flex_none().font_family(mono).text_size(10.5).text_color(commit.head ? t.accent : t.dim).child(short)))
@@ -150,7 +151,7 @@ function fileRow(app, file, i, t, mono) {
 }
 
 function detailsBody(app, t, mono, cx, full) {
-  const h = app.history, inPage = h.commits.find((c) => c.hash === h.selected), d = h.details;
+  const h = app.history, index = app.historyIndex(), inPage = h.commits[index], d = h.details;
   const commit = inPage ?? (d ? { hash: d.sha, short: d.short, subject: d.subject } : null);
   if (!commit) return emptyState("Select a commit", "Choose a row to see its summary, files, and diff.", t, { glyph: "commit" });
   if (d && d.sha !== h.selected && !h.detailsLoading) return emptyState("Commit not found", "The selected commit is no longer in this page.", t, { glyph: "commit", error: true });
@@ -171,7 +172,7 @@ function detailsBody(app, t, mono, cx, full) {
     .child(metaLine("Author", `${d.author ?? ""}${d.email ? ` <${d.email}>` : ""}`, t))
     .child(metaLine("Date", `${stamp(d.time)} · ${ago(d.time)}`, t))
     .when(Boolean(d.committer && d.committer !== d.author), (e) => e.child(metaLine("Committer", d.committer, t)))
-    .when(Boolean(d.refs?.length), (e) => e.child(h_flex().gap(4).items_center().child(div().w(62).flex_none().text_color(t.dim).text_size(11).child("Refs")).child(refsCell(d.refs, t, 8))))
+    .when(Boolean(d.refs?.length), (e) => e.child(h_flex().gap(4).items_center().child(div().w(62).flex_none().text_color(t.dim).text_size(11).child("Refs")).child(refsCell(d.refs, t, h.rows[index]?.lane, 8))))
     .when(Boolean(d.message && d.message.split("\n").slice(1).join("\n").trim()), (e) => e.child(v_flex().pt(4).gap(1)
       .children(d.message.split("\n").slice(1).join("\n").trim().split("\n").map((line) => div().text_size(11).text_color(t.muted).child(line || " ")))))
     .child(h_flex().pt(6).pb(2).gap(7).items_center().text_size(10.5)
@@ -232,7 +233,7 @@ function diffPane(app, t, mono, full) {
 }
 
 export function renderDetail(app, t, mono, cx, full) {
-  const h = app.history, commit = h.commits.find((c) => c.hash === h.selected)
+  const h = app.history, commit = h.commits[app.historyIndex()]
     ?? (h.details ? { hash: h.details.sha, short: h.details.short, subject: h.details.subject } : null);
   const title = commit ? `${commit.short ?? commit.hash.slice(0, 8)} · ${commit.subject}` : "Commit";
   return v_flex().min_h(0)

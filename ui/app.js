@@ -12,10 +12,11 @@ import { readChanges, changeDiff, writeChanges } from "../changes.js";
 import { icon } from "./icons.js";
 import { WatchManager } from "../watch.js";
 import {
-  cachedChanges, cachedWorktrees, forgetRepo, hydrate, historySelection, lastRepo, patchChanges, patchHistorySelection,
+  cachedChanges, cachedWorktrees, forgetRepo, hydrate, historySelection, patchChanges, patchHistorySelection,
   putChanges, putHistory, putWorktrees, rememberRepo, rememberedRepo, sharedHistory, sharedHistoryFor,
 } from "./cache.js";
 import { actionButton, branchBadge, emptyState, iconButton, metricText, tab } from "./chrome.js";
+import { laneColor } from "./lanes.js";
 import { renderHistory } from "./history-view.js";
 import { renderChanges } from "./changes-view.js";
 import { parseDiffRows, diffWidth } from "./diff-rows.js";
@@ -30,7 +31,6 @@ const REF_ORDER = { detached: 0, branch: 0, tag: 1, remote: 2 };
 
 const norm = (p) => String(p ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
 const samePath = (a, b) => norm(a).toLowerCase() === norm(b).toLowerCase();
-const underPath = (p, root) => norm(p).toLowerCase().startsWith(`${norm(root).toLowerCase()}/`);
 const baseName = (p) => { const parts = norm(p).split("/"); return parts[parts.length - 1] || norm(p); };
 const shortSha = (sha) => String(sha ?? "").slice(0, 8);
 
@@ -67,7 +67,7 @@ function freshChanges() {
   return {
     snapshot: null, entries: [], groups: { unstaged: [], staged: [], conflicts: [] }, conflicts: [],
     selected: new Set(), primary: null, diff: null, diffKey: null, diffSignature: null, diffLoading: false,
-    error: null, loaded: false, stagedCount: 0, unstagedCount: 0, untrackedCount: 0, conflictCount: 0,
+    error: null, loaded: false, fileCount: 0, stagedCount: 0, unstagedCount: 0, untrackedCount: 0, conflictCount: 0,
     operation: null, canCommit: false, commitBlock: null, review: null, detached: false, unborn: false,
     branch: null, head: null, ahead: 0, behind: 0,
   };
@@ -113,9 +113,10 @@ function normalizeChanges(raw) {
     : null;
   const conflictCount = source.conflictCount ?? groups.conflicts.length;
   const stagedCount = source.stagedCount ?? groups.staged.length;
+  const entries = [...groups.conflicts, ...groups.unstaged, ...groups.staged];
   return {
     ...source, groups, conflicts: groups.conflicts,
-    entries: [...groups.conflicts, ...groups.unstaged, ...groups.staged],
+    entries, fileCount: new Set(entries.map((entry) => entry.path)).size,
     operation, conflictCount, stagedCount,
     unstagedCount: source.unstagedCount ?? groups.unstaged.filter((e) => !e.untracked).length,
     untrackedCount: source.untrackedCount ?? groups.unstaged.filter((e) => e.untracked).length,
@@ -160,7 +161,7 @@ export default class Gitstave extends View {
   init(_props, cx) {
     this.checkingMode = Boolean(checking());
     this.overlay = props()?.overlay ?? null;
-    this.folderProp = props()?.folder ?? null;
+    this.drafts = new Map();
     this.view = props()?.view === "changes" ? "changes" : "history";
     this.scope = "all";
     this.gen = 0;
@@ -169,7 +170,7 @@ export default class Gitstave extends View {
     this.width = 0; this.height = 0; this.narrow = false; this.wide = true;
     this.noDate = false; this.noCommit = false;
     this.repo = null; this.repoError = null; this.folderProblem = null;
-    this.switchingTo = null; this.resolving = false; this.validated = false; this.bootstrapRoot = null;
+    this.switchingTo = null; this.resolving = false; this.validated = false;
     this.worktrees = []; this.worktreesOpen = false; this.worktreesBusy = false; this.worktreesAgain = false;
     this.history = freshHistory(); this.changes = freshChanges();
     this.historyBusy = false; this.historyAgain = false; this.historySeq = 0;
@@ -221,14 +222,17 @@ export default class Gitstave extends View {
 
     if (this.checkingMode) return;
 
-    this.watch = new WatchManager();
-    const primed = this.bootstrap(cx);
-    this.loadInitial(cx);
+    this.space = this.spaceContext();
+    const path = this.space.machine ? null : props()?.folder || this.space.path;
+    const primed = this.bootstrap(path);
+    this.openPath(cx, path, { initial: true, primed });
     if (primed) this.primeCached(cx);
     cx.timer.every(10000, (cx) => this.poll(cx));
     // A wheel scroll hits the load-more row without any other event, so a
     // short pump converts the builder's flag into a fetch from a task context.
-    cx.timer.every(1000, (cx) => this.pumpMore(cx));
+    cx.timer.every(1000, (cx) => {
+      if (!this.syncSpace(cx)) this.pumpMore(cx);
+    });
     cx.spawn(async () => {
       for (;;) {
         let command;
@@ -264,30 +268,44 @@ export default class Gitstave extends View {
     this.changeDiffBusy = null; this.changeDiffAgain = false;
   }
 
-  inputCwd() {
-    const f = focused();
-    if (f?.cwd) return f.cwd;
-    const pane = f?.pane ? panes().find((p) => p.pane === f.pane) : null;
-    return pane?.cwd ?? spaces().find((s) => s.active)?.folder ?? null;
+  spaceContext() {
+    const space = spaces().find((s) => s.active);
+    let path = null;
+    if (!space?.machine) {
+      const f = focused();
+      if (f && (!space || f.space === space.id)) {
+        path = f?.cwd || (f?.pane && panes().find((p) => p.pane === f.pane)?.cwd);
+      }
+      if (!path && space) {
+        const tab = space.tabs?.find((item) => item.active);
+        if (tab) {
+          const candidates = panes().filter((pane) => pane.tab === tab.id && pane.cwd);
+          path = (candidates.find((pane) => pane.focused) ?? candidates[0])?.cwd;
+        }
+      }
+      path ||= space?.folder;
+    }
+    return { id: space?.id, machine: space?.machine, path: space?.machine ? null : path || null };
   }
 
-  loadInitial(cx) {
-    const path = this.folderProp || this.inputCwd() || this.repo?.root;
-    if (!path) { this.folderProblem = { path: null, message: "Focus a terminal in a folder, or choose a repository." }; cx.notify(); return; }
-    this.openPath(cx, path, { initial: true });
+  syncSpace(cx) {
+    if (this.closed) return false;
+    const next = this.spaceContext();
+    if (next.id === this.space.id && next.machine === this.space.machine && next.path === this.space.path) return false;
+    this.space = next;
+    this.openPath(cx, next.path);
+    return true;
   }
 
   // Paint the remembered table before resolveRepo returns. This is deliberately
   // synchronous: localStorage has the last validated repository, shared history
   // entry and per-root selection, so the first frame can use them. The async
   // resolve below is the validation; writes stay disabled until it agrees.
-  bootstrap() {
+  bootstrap(cwd) {
     hydrate();
-    const cwd = this.folderProp || this.inputCwd();
-    const remembered = cwd ? rememberedRepo(cwd) : lastRepo();
+    const remembered = rememberedRepo(cwd);
     if (!remembered?.root) return false;
     this.repo = { ...remembered, provisional: true };
-    this.bootstrapRoot = remembered.root;
     this.validated = false;
     this.applyRemembered(this.repo, remembered);
     this.metrics.firstCached = this.metrics.firstCached ?? (Date.now() - this.openAt);
@@ -320,24 +338,27 @@ export default class Gitstave extends View {
   }
 
   chooseFolder(cx) {
+    const gen = this.gen;
     cx.spawn(async (cx) => {
       let path = null;
       try { path = await pickFolder({ prompt: "Open repository" }); } catch {}
-      if (!path || this.closed) return;
-      this.folderProp = path;
+      if (!path || this.closed || gen !== this.gen || this.syncSpace(cx)) return;
       this.openPath(cx, path, { initial: true });
     });
   }
 
   openPath(cx, path, opts = {}) {
-    const remembered = rememberedRepo(path);
-    const keep = Boolean(this.repo?.root && (samePath(this.repo.root, path) || underPath(path, this.repo.root)
-      || (remembered?.root && samePath(this.repo.root, remembered.root))));
+    const keep = Boolean(opts.primed || (path && this.repo && samePath(this.repo.root, path)));
     const gen = ++this.gen;
+    this.resetLoads();
     if (!keep) {
       this.saveSelections();
+      this.storeDraft();
+      this.commitSubject.set_value("");
+      this.commitBody.set_value("");
+      this.lastMessage = null;
+      this.commitError = null;
       this.watch.cancel();
-      this.resetLoads();
       this.history = freshHistory(); this.changes = freshChanges();
       this.changesFingerprint = ""; this.changesRoot = null;
       this.worktrees = [];
@@ -348,16 +369,24 @@ export default class Gitstave extends View {
     this.switchingTo = keep || opts.initial ? null : path;
     this.worktreesOpen = false;
     if (!keep) this.pane = "list";
+    if (!path) {
+      this.resolving = false;
+      this.folderProblem = { path: null, message: this.space.machine
+        ? "Choose a local repository to browse this space." : "Focus a terminal in a folder, or choose a repository." };
+      cx.notify();
+      return;
+    }
     cx.notify();
     cx.spawn(async (cx) => {
       let repo = null;
       try { repo = await resolveRepo(path); }
-      catch (e) { this.repoError = String(e?.message ?? e); }
+      catch (e) { if (this.gen === gen) this.repoError = String(e?.message ?? e); }
       if (this.closed || this.gen !== gen) return;
       this.resolving = false;
       if (!repo) {
+        this.watch.cancel();
         this.switchingTo = null; this.validated = false;
-        const stale = this.repo?.root || this.bootstrapRoot;
+        const stale = this.repo?.provisional && this.repo.root;
         if (stale) forgetRepo(stale);
         this.repo = null; this.history = freshHistory(); this.changes = freshChanges();
         this.changesFingerprint = ""; this.changesRoot = null;
@@ -375,7 +404,7 @@ export default class Gitstave extends View {
     this.repo = repo;
     this.validated = true;
     this.repoError = null; this.folderProblem = null; this.switchingTo = null; this.resolving = false;
-    this.folderProp = repo.root;
+    if (!same) this.restoreDraft(repo.root);
     rememberRepo(repo.root, repo);
     if (!same) {
       this.history = freshHistory(); this.changes = freshChanges();
@@ -455,15 +484,15 @@ export default class Gitstave extends View {
   }
 
   loadActive(cx, opts = {}) {
-    const active = this.view;
+    const active = this.view, gen = this.gen;
     cx.spawn(async (cx) => {
-      if (this.closed) return;
+      if (this.closed || this.gen !== gen) return;
       if (active === "history") await this.refreshHistory(cx, { refresh: opts.refresh, quiet: Boolean(this.history.commits.length) });
       else await this.refreshChanges(cx, { refresh: opts.refresh, initial: opts.initial, validate: opts.validate, quiet: Boolean(this.changes.entries.length) });
-      if (this.closed) return;
+      if (this.closed || this.gen !== gen) return;
       if (active === "history") await this.refreshChanges(cx, { refresh: true, initial: true, validate: opts.validate, quiet: Boolean(this.changes.entries.length) });
       else await this.refreshHistory(cx, { refresh: true, quiet: Boolean(this.history.commits.length) });
-      if (this.closed) return;
+      if (this.closed || this.gen !== gen) return;
       // Worktrees, the cached commit's drawer, and a cached changes preview are
       // useful but must not compete with the active view's first rows.
       this.loadWorktrees(cx, false);
@@ -531,8 +560,7 @@ export default class Gitstave extends View {
 
   applyHistorySnapshot(snapshot) {
     const old = this.history;
-    const oldSelected = old.selected;
-    const selected = oldSelected && (snapshot.commits ?? []).some((c) => c.hash === oldSelected) ? oldSelected : oldSelected;
+    const selected = old.selected;
     // A new snapshot starts its own pagination: a latch left at the previous
     // snapshot's next offset would otherwise block every fetch at the same one.
     // `moreBusy`/`loadingMore` stay with the fetch that owns them; its finally
@@ -694,7 +722,14 @@ export default class Gitstave extends View {
   commitHashAt(index) { return this.history.commits[index]?.hash ?? null; }
 
   historyIndex(hash = this.history.selected) {
-    return hash ? this.history.commits.findIndex((c) => c.hash === hash) : -1;
+    if (!hash) return -1;
+    const commits = this.history.commits;
+    if (this.indexedCommits !== commits) {
+      this.commitIndices = new Map();
+      commits.forEach((commit, index) => this.commitIndices.set(commit.hash, index));
+      this.indexedCommits = commits;
+    }
+    return this.commitIndices.get(hash) ?? -1;
   }
 
   scrollHistoryTo(index) {
@@ -1212,6 +1247,7 @@ export default class Gitstave extends View {
     const repo = this.repo;
     if (!repo) return;
     if (!this.validated) { this.lastMessage = "Validating the worktree before writing…"; cx.notify(); return; }
+    if (this.syncSpace(cx)) return;
     const root = repo.root, gen = this.gen;
     const review = this.changes.review ?? null;
     const commitMessage = action === "commit" ? message : null;
@@ -1297,6 +1333,8 @@ export default class Gitstave extends View {
     this.worktreesOpen = false;
     if (!path || (this.repo && samePath(path, this.repo.root))) { cx.notify(); return; }
     this.saveSelections();
+    this.storeDraft();
+    this.restoreDraft(path);
     const gen = ++this.gen;
     this.watch.cancel();
     this.resetLoads();
@@ -1308,7 +1346,6 @@ export default class Gitstave extends View {
       head: wt?.head ?? null, name: wt?.name || baseName(path), provisional: true,
     };
     this.repo = { ...hint, provisional: true };
-    this.bootstrapRoot = path;
     this.validated = false;
     this.history = freshHistory(); this.changes = freshChanges();
     this.changesFingerprint = ""; this.changesRoot = null;
@@ -1326,7 +1363,7 @@ export default class Gitstave extends View {
     cx.spawn(async (cx) => {
       let repo = null;
       try { repo = await resolveRepo(path); }
-      catch (e) { this.repoError = String(e?.message ?? e); }
+      catch (e) { if (this.gen === gen) this.repoError = String(e?.message ?? e); }
       if (this.closed || this.gen !== gen) return;
       this.resolving = false;
       if (!repo) {
@@ -1339,6 +1376,19 @@ export default class Gitstave extends View {
       }
       this.activateRepo(cx, repo, { gen, initial: true, worktree: true });
     });
+  }
+
+  storeDraft() {
+    if (!this.repo) return;
+    const subject = this.commitSubject.value(), body = this.commitBody.value();
+    if (subject || body) this.drafts.set(this.repo.root, { subject, body });
+    else this.drafts.delete(this.repo.root);
+  }
+
+  restoreDraft(root) {
+    const draft = this.drafts.get(root);
+    this.commitSubject.set_value(draft?.subject ?? "");
+    this.commitBody.set_value(draft?.body ?? "");
   }
 
   saveSelections() {
@@ -1361,13 +1411,17 @@ export default class Gitstave extends View {
   refreshAll(cx) {
     if (!this.repo) return;
     if (!this.validated) { this.lastMessage = "Validating the worktree…"; cx.notify(); return; }
+    const gen = this.gen;
     this.loadWorktrees(cx, true);
     cx.spawn(async (cx) => {
+      if (this.gen !== gen) return;
       if (this.view === "history") {
         await this.refreshHistory(cx, { refresh: true, quiet: Boolean(this.history.commits.length) });
+        if (this.gen !== gen) return;
         await this.refreshChanges(cx, { refresh: true, quiet: Boolean(this.changes.entries.length), dirty: true });
       } else {
         await this.refreshChanges(cx, { refresh: true, quiet: Boolean(this.changes.entries.length), dirty: true });
+        if (this.gen !== gen) return;
         await this.refreshHistory(cx, { refresh: true, quiet: Boolean(this.history.commits.length) });
       }
     });
@@ -1437,10 +1491,10 @@ export default class Gitstave extends View {
     const target = this.switchingTo;
     const label = target ? baseName(target) : repo ? (repo.name ?? baseName(repo.root)) : "Gitstave";
     const branch = target ? "opening…" : repo ? (repo.branch || (repo.head ? `detached ${shortSha(repo.head)}` : "unborn")) : null;
-    const changeCount = new Set(this.changes.entries.map((e) => e.path)).size;
+    const changeCount = this.changes.fileCount;
     const selector = this.worktreeSelector(t, cx, label);
     const badge = branch
-      ? branchBadge(branch, t, { detached: Boolean(repo?.head && !repo?.branch), maxWidth: this.narrow ? 108 : 240 })
+      ? branchBadge(branch, t, { color: laneColor(t, this.history.rows[this.historyIndex(repo?.head)]?.lane), detached: Boolean(repo?.head && !repo?.branch), maxWidth: this.narrow ? 108 : 240 })
       : null;
     const controls = [
       Boolean(repo) ? iconButton("gc-refresh", "refresh", null, (cx) => this.refreshAll(cx), t,

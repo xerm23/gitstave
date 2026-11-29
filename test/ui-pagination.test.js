@@ -57,6 +57,83 @@ function renderAtBoundary(client, host, bench, { start = null, end = null } = {}
 
 const key = (client, host, name) => client.keyDown({ key: name, keystroke: name, modifiers: {} }, host.cx);
 
+test("the active space owns the repository, watches and commit draft across rapid switches", async () => {
+  const { client, host, bench, backend } = newClient();
+  try {
+    assert.equal(await host.settle(), true);
+    client.commitSubject.set_value("First project");
+    bench.space = { id: "second", folder: "C:/Users/fixture" };
+    bench.focus = { space: "second", cwd: "D:/second" };
+    // Let the registered host timer detect the first switch.
+    await sleep(1050);
+    assert.equal(await host.settle(), true);
+    assert.equal(client.repo.root, "D:/second");
+    assert.equal(client.commitSubject.value(), "");
+    const reads = backend.snapshotCalls;
+    assert.equal(client.syncSpace(host.cx), false);
+    assert.equal(backend.snapshotCalls, reads);
+
+    backend.resolveDelay = 40;
+    bench.space = { id: "third", folder: "C:/Users/fixture", tabs: [{ id: "tab3", active: true }] };
+    bench.panes = [{ tab: "other", cwd: "D:/second" }, { tab: "tab3", cwd: "D:/third" }];
+    client.syncSpace(host.cx);
+    assert.equal(client.space.path, "D:/third");
+    assert.equal(client.validated, false);
+    bench.space = { id: "empty", folder: "" };
+    client.syncSpace(host.cx);
+    assert.equal(await host.settle(), true);
+    assert.equal(client.repo, null);
+    assert.equal(client.history.commits.length, 0);
+    assert.equal(client.watch.started, false);
+
+    bench.space = undefined;
+    client.syncSpace(host.cx);
+    assert.equal(await host.settle(), true);
+    assert.equal(client.repo.root, bench.repo);
+    assert.equal(client.history.snapshot.root, bench.repo);
+    assert.equal(client.watch.dirs[0].path, bench.repo);
+    assert.equal(client.commitSubject.value(), "First project");
+    assert.deepEqual(bench.errors, []);
+  } finally {
+    host.shutdown();
+  }
+});
+
+test("branch capsules and graph strokes use their assigned lanes", async () => {
+  const { client, host, bench } = newClient();
+  const paint = window.paint_path;
+  try {
+    assert.equal(await host.settle(), true);
+    bench.theme = { ansi4: "#0011ff", ansi2: "#11ff00", foreground: "#ffffff" };
+    const commit = client.history.commits[0];
+    client.repo.head = commit.hash;
+    commit.refs = [{ name: "topic", kind: "branch" }, { name: "origin/topic", kind: "remote" }];
+    client.history.rows[0] = { lane: 1, segments: [[0, 0, 0, 1, 0], [1, 0, 1, 1, 1]] };
+    const strokes = [];
+    window.paint_path = (path, color) => { strokes.push(color); return paint(path, color); };
+    const frame = client.render(host.cx);
+    function labelStyle(node, label, inherited) {
+      if (node === label) return inherited;
+      const style = { ...inherited, ...node?.attrs };
+      for (const child of node?._children ?? []) {
+        const found = labelStyle(child, label, style);
+        if (found) return found;
+      }
+    }
+    for (const label of ["topic", "origin/topic"]) {
+      const style = labelStyle(frame, label);
+      assert.equal(style.background, bench.theme.ansi2 + "4d");
+      assert.equal(style.borderColor, bench.theme.ansi2);
+      assert.equal(style.color, bench.theme.foreground);
+    }
+    assert.equal(labelStyle(frame, client.repo.branch).color, bench.theme.ansi2);
+    assert.deepEqual(strokes, [bench.theme.ansi4, bench.theme.ansi2]);
+  } finally {
+    window.paint_path = paint;
+    host.shutdown();
+  }
+});
+
 test("the virtual-list builder records intent only; End starts the fetch from the event", async () => {
   const { client, host, bench, backend } = newClient();
   try {

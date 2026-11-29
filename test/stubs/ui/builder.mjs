@@ -20,6 +20,9 @@ export class El {
   self() { return this._proxy ?? this; }
   set(k, v) { this.attrs[k] = v; return this.self(); }
   child(c) { if (c !== undefined && c !== null) this._children.push(c); return this.self(); }
+  text_color(color) { return this.set("color", color); }
+  bg(color) { return this.set("background", color); }
+  border_color(color) { return this.set("borderColor", color); }
   children(list) { for (const c of list ?? []) this.child(c); return this.self(); }
   when(cond, fn) { if (cond) fn(this.self()); return this.self(); }
   hover(_fn) { return this.self(); }

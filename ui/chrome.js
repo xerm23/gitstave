@@ -42,9 +42,9 @@ export function tab(id, label, active, onClick, t, count = null) {
 }
 
 export function branchBadge(label, t, opts = {}) {
-  const { detached = false, ahead = 0, behind = 0, title = null, maxWidth = null } = opts;
+  const { color = t.accent, detached = false, ahead = 0, behind = 0, title = null, maxWidth = null } = opts;
   return h_flex().h(22).px(7).gap(5).min_w(0).flex_none().items_center().rounded(6)
-    .bg(detached ? t.raised : t.accent + "24").text_color(detached ? t.muted : t.accent)
+    .bg(detached ? t.raised : color + "24").text_color(detached ? t.muted : color)
     .when(Boolean(title), (e) => e.max_w(260))
     .when(Boolean(maxWidth), (e) => e.max_w(maxWidth))
     .child(svg(icon(detached ? "commit" : "branch")).size(11).flex_none())
@@ -54,10 +54,12 @@ export function branchBadge(label, t, opts = {}) {
 }
 
 export function chip(text, color, t, opts = {}) {
-  const { active = false, glyph = null, onClick = null, maxWidth = null } = opts;
+  const { active = false, colored = false, glyph = null, onClick = null, maxWidth = null } = opts;
   return h_flex().h(18).px(6).gap(3).flex_none().items_center().rounded(5).text_size(10.5)
-    .bg(active ? color + "2e" : t.raised).border_1().border_color(active ? color : t.border)
-    .text_color(active ? color : t.muted)
+    .bg(colored ? color + (active ? "66" : "4d") : active ? color + "2e" : t.raised)
+    .border_1().border_color(colored || active ? color : t.border)
+    .text_color(colored ? t.foreground : active ? color : t.muted)
+    .when(colored && active, (e) => e.font_semibold())
     .when(Boolean(maxWidth), (e) => e.max_w(maxWidth))
     .when(Boolean(onClick), (e) => e.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)))
     .when(Boolean(onClick), (e) => e.on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_e, cx) => onClick(cx)))
