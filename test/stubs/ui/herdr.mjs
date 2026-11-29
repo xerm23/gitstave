@@ -24,14 +24,14 @@ const THEME_NAMES = [
 export function theme() {
   const t = {};
   for (const name of THEME_NAMES) t[name] = "#aabbcc";
-  return t;
+  return { ...t, ...bench()?.theme };
 }
 
 export function spaces() {
-  return [{ id: "space", name: "test", folder: bench()?.repo ?? "", machine: null, active: true, tabs: [] }];
+  return [{ id: "space", name: "test", folder: bench()?.repo ?? "", machine: null, active: true, tabs: [], ...bench()?.space }];
 }
-export function panes() { return []; }
-export function focused() { return { pane: null, cwd: bench()?.repo ?? "", terminal: null }; }
+export function panes() { return bench()?.panes ?? []; }
+export function focused() { return bench()?.focus ?? { pane: null, cwd: bench()?.repo ?? "", terminal: null }; }
 export function window() { return { visible: bench()?.visible ?? true }; }
 export function layout() { return null; }
 export function machines() { return []; }
@@ -70,8 +70,9 @@ export function watchFolder(dir) {
   if (b?.holds) b.holds.count++;
   let released = false;
   const release = () => { if (!released) { released = true; if (b?.holds) b.holds.count--; } };
-  const promise = new Promise(() => {});
-  promise.cancel = () => release();
+  let finish;
+  const promise = new Promise((resolve) => { finish = resolve; });
+  promise.cancel = () => finish([]);
   b?.watches?.push({ dir, at: Date.now() });
   // The watch loop awaits the handle forever; a test never dispatches events.
   promise.then(release, release);
