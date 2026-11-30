@@ -57,9 +57,36 @@ const samePath = (a, b) => {
  *  {root, gitDir, commonDir, branch, head, bare}
  *  root/gitDir/commonDir are absolute with forward slashes. branch is null
  *  when detached; head is null in an unborn repository. For a bare repository
- *  root is its Git directory (there is no work tree). */
+ *  root is its Git directory (there is no work tree). One rev-parse answers a
+ *  normal checkout; bare, unborn and failing cases run the stepwise sequence. */
 export async function resolveRepo(cwd) {
   if (!cwd) return null;
+  return (await resolveInOne(cwd)) ?? resolveStepwise(cwd);
+}
+
+// Everything in one rev-parse: bare flag, root, git dir, common dir, HEAD's
+// id and its full name ("HEAD" when detached). Six lines or nothing. A bare
+// repository (no work tree), an unborn HEAD, a folder inside .git, a failed
+// safe.directory check and anything else unexpected fail or print a different
+// shape, and the caller then runs the stepwise sequence, which says why. The
+// branch is the plain short name even when a tag has the same one.
+async function resolveInOne(cwd) {
+  const result = await git(cwd, ["rev-parse", "--path-format=absolute", "--is-bare-repository",
+    "--show-toplevel", "--git-dir", "--git-common-dir", "HEAD", "--symbolic-full-name", "HEAD"]).catch(() => null);
+  if (!result || result.code !== 0) return null;
+  const lines = result.stdout.split(/\r?\n/);
+  if (lines.at(-1) === "") lines.pop();
+  if (lines.length !== 6 || lines[0] !== "false" || lines.slice(1, 4).some((line) => !line)) return null;
+  const [, root, gitDir, commonDir, head, full] = lines;
+  if (!objectId(head)) return null;
+  let branch = null;
+  if (full.startsWith("refs/heads/")) branch = full.slice(11) || null;
+  else if (full !== "HEAD") return null;
+  return { root: asPath(root), gitDir: asPath(gitDir), commonDir: asPath(commonDir), branch, head, bare: false };
+}
+
+// The stepwise sequence: bare flag, directories, then HEAD and the branch.
+async function resolveStepwise(cwd) {
   const bare = await git(cwd, ["rev-parse", "--is-bare-repository"]).catch(() => null);
   if (!bare || bare.code !== 0) return null;
   const isBare = bare.stdout.trim() === "true";

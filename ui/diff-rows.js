@@ -55,6 +55,12 @@ const decoCache = new WeakMap();
 // controller's timer pumps the rest between frames.
 export const DECO_SLICE = 400;
 
+// Each call also stops once it has worked this long, checked after every row,
+// so a slice of very long lines cannot outrun the budget either. The first
+// row of a call is always done, so every call makes progress. An interrupt
+// skips every catch and finally, so staying short is the only protection.
+export const DECO_BUDGET_MS = 8;
+
 export function decorateDiffRows(rows, path) {
   if (!Array.isArray(rows) || rows.length === 0) return null;
   const key = String(path ?? "");
@@ -68,22 +74,15 @@ export function decorateDiffRows(rows, path) {
   if (!entry) {
     entry = {
       path: key, deco: new Array(rows.length).fill(null),
-      i: 0, markAt: 0, oldState: null, newState: null, done: false, banned: false,
+      i: 0, markAt: 0, run: null, oldState: null, newState: null, done: false,
     };
     decoCache.set(rows, entry);
   }
-  if (entry.done || entry.banned) return entry.deco;
-  try {
-    lexRows(rows, entry);
-    markRows(rows, entry);
-    if (entry.i >= rows.length && entry.markAt >= rows.length) entry.done = true;
-  } catch {
-    // The host's interrupt reached the pass mid-run. Retrying the same work
-    // on every render would wedge the view, so this diff degrades to plain
-    // rows instead — undecorated beats unrenderable.
-    entry.banned = true;
-    entry.deco = null;
-  }
+  if (entry.done) return entry.deco;
+  const deadline = Date.now() + DECO_BUDGET_MS;
+  lexRows(rows, entry, deadline);
+  markRows(rows, entry, deadline);
+  if (entry.i >= rows.length && entry.markAt >= rows.length && !entry.run) entry.done = true;
   return entry.deco;
 }
 
@@ -94,21 +93,21 @@ export function decoPending(rows, path) {
   if (!Array.isArray(rows) || !rows.length || rows.length > WHOLE_FILE_LINES) return false;
   const entry = decoCache.get(rows);
   if (!entry || entry.path !== String(path ?? "")) return true;
-  return !entry.done && !entry.banned;
+  return !entry.done;
 }
 
-// Lexes up to DECO_SLICE more rows into the entry's deco. Whatever a line
-// leaves open (a block comment, a template string) colours the next line
+// Lexes up to DECO_SLICE more rows, or until the deadline, into the entry's
+// deco. Whatever a line leaves open (a block comment, a template string) colours the next line
 // too, so each side threads its own state through the rows it owns: the old
 // state walks removed and context rows, the new state added and context
 // rows. Both restart at a hunk header.
-function lexRows(rows, entry) {
+function lexRows(rows, entry, deadline) {
   const language = languageOf(entry.path);
   const end = Math.min(entry.i + DECO_SLICE, rows.length);
-  for (; entry.i < end; entry.i++) {
+  while (entry.i < end) {
     const row = rows[entry.i];
-    if (row.kind === "@") { entry.oldState = null; entry.newState = null; continue; }
-    if (row.kind === "-") {
+    if (row.kind === "@") { entry.oldState = null; entry.newState = null; }
+    else if (row.kind === "-") {
       const out = tokenizeLine(row.text ?? "", language, entry.oldState);
       entry.oldState = out.state;
       entry.deco[entry.i] = { runs: out.runs };
@@ -122,31 +121,46 @@ function lexRows(rows, entry) {
       entry.oldState = out.state;
       entry.deco[entry.i] = { runs: out.runs };
     }
+    entry.i++;
+    if (Date.now() >= deadline) return;
   }
 }
 
 // Word-marks the removed/added pairs inside the rows lexed so far. A run of
 // removed rows followed by a run of added ones is one edit, paired by
 // position, with just the differing words marked on both sides — the way
-// delta's word diff does. A pair whose runs straddle the lexed frontier
-// waits for the rows after it rather than marking half of it.
-function markRows(rows, entry) {
+// delta's word diff does. A run that touches the lexed frontier waits for the
+// rows after it rather than marking half of it. The run in progress lives on
+// the entry (`run`: where it starts, where its scan has reached, the next pair
+// to mark), so a call that hits the deadline, even in the middle of a long
+// run, resumes there: rows are scanned and marked once each.
+function markRows(rows, entry, deadline) {
   const limit = entry.i;
-  while (entry.markAt < limit) {
-    if (rows[entry.markAt].kind !== "-") { entry.markAt++; continue; }
-    let endOld = entry.markAt;
-    while (endOld < limit && rows[endOld].kind === "-") endOld++;
-    let endNew = endOld;
-    while (endNew < limit && rows[endNew].kind === "+") endNew++;
-    if (endNew === limit && limit < rows.length
-      && (rows[limit].kind === "-" || rows[limit].kind === "+")) return;
-    const pairs = Math.min(endOld - entry.markAt, endNew - endOld);
-    for (let p = 0; p < pairs; p++) {
-      const removed = rows[entry.markAt + p].text ?? "", added = rows[endOld + p].text ?? "";
-      markWords(entry.deco[entry.markAt + p], wordRange(removed, added));
-      markWords(entry.deco[endOld + p], wordRange(added, removed));
+  for (;;) {
+    let run = entry.run;
+    if (!run) {
+      while (entry.markAt < limit && rows[entry.markAt].kind !== "-") entry.markAt++;
+      if (entry.markAt >= limit) return;
+      run = entry.run = { start: entry.markAt, endOld: entry.markAt, endNew: -1, p: 0 };
     }
-    entry.markAt = Math.max(endNew, endOld);
+    if (run.endNew < 0) {
+      while (run.endOld < limit && rows[run.endOld].kind === "-") run.endOld++;
+      if (run.endOld === limit && limit < rows.length && rows[limit].kind === "-") return;
+      run.endNew = run.endOld;
+    }
+    while (run.endNew < limit && rows[run.endNew].kind === "+") run.endNew++;
+    if (run.endNew === limit && limit < rows.length && rows[limit].kind === "+") return;
+    const pairs = Math.min(run.endOld - run.start, run.endNew - run.endOld);
+    while (run.p < pairs) {
+      const removed = rows[run.start + run.p].text ?? "", added = rows[run.endOld + run.p].text ?? "";
+      markWords(entry.deco[run.start + run.p], wordRange(removed, added));
+      markWords(entry.deco[run.endOld + run.p], wordRange(added, removed));
+      run.p++;
+      if (Date.now() >= deadline) { if (run.p >= pairs) break; return; }
+    }
+    entry.markAt = Math.max(run.endNew, run.endOld);
+    entry.run = null;
+    if (Date.now() >= deadline) return;
   }
 }
 

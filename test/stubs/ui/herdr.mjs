@@ -61,7 +61,12 @@ export function hc() { return Promise.resolve({ code: 0, stdout: "", stderr: "" 
 export function home() { return ""; }
 export function appHome() { return ""; }
 export function readTextFile(path) {
-  return Promise.resolve(path === "/mods/gitstave/mod.json" ? bench()?.modManifest ?? null : null);
+  if (path === "/mods/gitstave/mod.json") return Promise.resolve(bench()?.modManifest ?? null);
+  // Anything else reads the real disk, as the host does: null when missing.
+  return import("node:fs/promises").then((fs) => fs.readFile(path, "utf8")).catch((error) => {
+    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return null;
+    throw error;
+  });
 }
 export function writeTextFile() { return Promise.resolve(null); }
 export function knownAgents() { return Promise.resolve([]); }
@@ -78,12 +83,14 @@ export function exec(command, args, options) {
 // not wait on them forever.
 export function nextCommand() {
   const b = bench();
+  if (b?.watchFails) return Promise.reject(new Error("watch failed"));
   if (b?.holds) b.holds.count++;
   return new Promise(() => {});
 }
 
 export function watchFolder(dir) {
   const b = bench();
+  if (b?.watchFails) return Promise.reject(new Error("watch failed"));
   if (b?.holds) b.holds.count++;
   let released = false;
   const release = () => { if (!released) { released = true; if (b?.holds) b.holds.count--; } };

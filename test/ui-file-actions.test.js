@@ -659,3 +659,46 @@ test("drop confirms against the reviewed stack and a stale rejection refreshes t
     host.shutdown();
   }
 });
+
+// ---- the staged token and the cache ------------------------------------------
+
+test("the persisted changes cache never holds the staged token, and a restored review has none", async () => {
+  const TOKEN = "T".repeat(300) + "-staged-token";
+  const { client, host } = newClient({ changeGroups: { unstaged: [unstaged("a.txt")] } });
+  try {
+    assert.equal(await host.settle(), true);
+    client.changes.review = { version: 1, root: "D:/fixture/repo", gitDir: "D:/fixture/repo/.git", head: OID(1), staged: TOKEN, keys: ["unstaged:a.txt"] };
+    const state = client.changesCacheState();
+    assert.equal(state.review.staged, undefined);
+    assert.equal(client.changes.review.staged, TOKEN, "the live review keeps its token");
+    const cache = await import(pathToFileURL(path.join(MOD_ROOT, "ui", "cache.js")).href);
+    cache.putChanges("D:/fixture/repo", state);
+    const stored = [...Array(localStorage.length).keys()].map((i) => localStorage.getItem(localStorage.key(i))).join("\n");
+    assert.ok(!stored.includes(TOKEN), "no stored value contains the token");
+    // a restored review has head and root but no token, so every guard comparison fails
+    client.applyChangesCache(JSON.parse(JSON.stringify(cache.cachedChanges("D:/fixture/repo"))), "D:/fixture/repo");
+    assert.equal(client.changes.review.staged, undefined);
+    assert.equal(client.changes.review.head, OID(1));
+  } finally {
+    host.shutdown();
+  }
+});
+
+test("the same rows with a different review token take the full apply path, not the unchanged shortcut", async () => {
+  const { client, host, backend } = newClient({ changeGroups: { unstaged: [unstaged("a.txt")] }, review: { version: 1, head: OID(1), staged: "one", keys: [] } });
+  try {
+    assert.equal(await host.settle(), true);
+    await client.refreshChanges(host.cx, { refresh: true });
+    assert.equal(client.changes.review.staged, "one");
+    const before = client.metrics.refreshes;
+    // an unchanged read keeps the shortcut
+    await client.refreshChanges(host.cx, { refresh: true, quiet: true });
+    assert.equal(client.metrics.refreshes, before);
+    backend.review = { version: 1, head: OID(1), staged: "two", keys: [] };
+    await client.refreshChanges(host.cx, { refresh: true, quiet: true });
+    assert.equal(client.metrics.refreshes, before + 1);
+    assert.equal(client.changes.review.staged, "two");
+  } finally {
+    host.shutdown();
+  }
+});

@@ -301,6 +301,31 @@ test("stash refuses conflicts, in-progress operations, unborn worktrees and stal
   assert.equal(refusedStale.code, "stale");
 });
 
+// ---- message ---------------------------------------------------------------
+
+test("a stash message with a literal backslash-zero is accepted, a real NUL is refused before Git runs", async () => {
+  const dir = newRepo("nul");
+  write(dir, "n.txt", "n\n");
+  const repo = repoOf(dir);
+  const changes = await readChanges(repo);
+  const entry = entryOf(changes, "unstaged:n.txt");
+
+  const refused = await createStash(repo, changes.review, [entry], "bad\u0000message", null);
+  assert.equal(refused.ok, false);
+  assert.equal(refused.code, "invalid");
+  assert.match(refused.message, /NUL/);
+  assert.equal((await listStashes(repo)).list.length, 0);
+  assert.equal(readFileSync(join(dir, "n.txt"), "utf8"), "n\n");
+
+  const fresh = await readChanges(repo);
+  const text = "path C:\\0dir";
+  const ok = await createStash(repo, fresh.review, [entryOf(fresh, "unstaged:n.txt")], text, null);
+  assert.equal(ok.ok, true, ok.message);
+  const { list } = await listStashes(repo);
+  assert.equal(list.length, 1);
+  assert.ok(list[0].message.includes(text), list[0].message);
+});
+
 // ---- previews --------------------------------------------------------------
 
 test("stashFiles lists tracked changes and saved untracked files, and the diff previews both", async () => {

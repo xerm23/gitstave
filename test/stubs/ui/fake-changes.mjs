@@ -8,17 +8,19 @@ export async function readChanges() {
   const c = ctl();
   c.changesCalls++;
   await sleep(c.changesDelay ?? 0);
+  if (c.changesGate) await c.changesGate();
   return {
     head: hash(c.total - 1), branch: "main", detached: false, unborn: Boolean(c.unborn),
     upstream: c.upstream ?? null, ahead: c.ahead ?? 0, behind: c.behind ?? 0,
     groups: { unstaged: [], staged: [], conflicts: [], ...c.changeGroups },
-    canCommit: true, review: null, operation: c.operation ?? null,
+    canCommit: true, review: c.review ?? null, operation: c.operation ?? null,
   };
 }
 
 // No rows: the controller's normalizeChangeDiff parses the stub's text, so a
-// test shapes the diff pane by setting backend.diffText.
-export function changeDiff() { return Promise.resolve({ text: ctl().diffText ?? "" }); }
+// test shapes the diff pane by setting backend.diffText, plus any other fields
+// of the read in backend.diffExtra (a note, a kind).
+export function changeDiff() { ctl().diffCalls = (ctl().diffCalls ?? 0) + 1; return Promise.resolve({ text: ctl().diffText ?? "", ...(ctl().diffExtra ?? {}) }); }
 export function writeChanges() { return Promise.resolve({ ok: true }); }
 
 // The row menu's commit actions, recorded for the UI-layer tests with the

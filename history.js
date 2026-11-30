@@ -28,6 +28,21 @@
 //     scope: "all" (local branches, tags, remote branches, HEAD) or
 //     "current" (HEAD only). options.pageSize (default 100, max 1000).
 //     Never null: an unborn repository returns an empty snapshot.
+//     options.known: a signature. Once refs and HEAD are read (2 processes),
+//     a matching signature returns { unchanged: true, head, branch, signature }
+//     with no tips and no log.
+//     options.count: commits for the first log call only, clamped to
+//     [pageSize, 2000]; hasMore/nextOffset/nextLanes describe that many, and
+//     later pages use pageSize again. A snapshot read with a longer first page
+//     also carries firstPage = { count, width, nextLanes, nextOffset,
+//     hasMore }: the boundary of its first pageSize commits, which the cache
+//     persists instead of the whole list.
+//     options.tipArgBytes: test hook, replaces MAX_TIP_ARG_BYTES.
+//     Scope "all" tips are HEAD plus every ref that is not an ancestor of it
+//     (one for-each-ref --no-merged=<head sha>), so a tip may be an ancestor
+//     of another tip. independentTips is the fallback when HEAD is unborn, the
+//     command fails or the list would not fit the command line.
+//     Commands given only full object ids carry core.warnAmbiguousRefs=false.
 //
 //     snapshot = {
 //       scope, root, commonDir, head, branch,    // HEAD at snapshot time
@@ -55,6 +70,7 @@
 //
 //   commitDetails(repo, sha, parent?, options?) -> Promise<details>
 //     parent is the merge parent to compare against (default: first parent).
+//     The file list is one `diff --raw --numstat -z`.
 //     A root commit is compared against Git's empty tree. Renames are detected.
 //     options.fileOffset (default 0) and options.fileLimit (default: every
 //     file, max 2000 when paging) page the changed-file list; files are never
@@ -73,8 +89,11 @@
 //       stats: { files, add, del, binary }       // over every file, not the slice
 //     }
 //
-//   commitDiff(repo, sha, parent, file) -> Promise<diff>
-//     file is a path string or a files[] entry from commitDetails. Pass the
+//   commitDiff(repo, sha, parent, file, options?) -> Promise<diff>
+//     options.parents: the parents commitDetails returned for this same sha
+//     (full ids, [] for a root). They replace the read of the parents when
+//     every one is a full id and the chosen parent is among them; otherwise
+//     they are ignored and the parents are read. file is a path string or a files[] entry from commitDetails. Pass the
 //     entry for a rename so both sides are compared; a bare string names the
 //     new side only. Paths are literal pathspecs, including [brackets] and
 //     wildcard characters.
@@ -131,6 +150,11 @@ const MAX_DIFF_BYTES = 512 * 1024;
 const MAX_BLOB_BYTES = 2 * 1024 * 1024; // preflight: never fetch a patch for a bigger side
 const MAX_LINE = 2000;
 const MAX_TIP_ARG_BYTES = 28000; // Windows' CreateProcess limit, with headroom
+const MAX_FIRST_PAGE = 2000; // most commits one refresh rereads in its first log call
+// Every command given only full object ids carries this: Git then skips the
+// lookup of refs named like the id (and the warning), and resolves the same
+// object. Not part of READ: short names would lose their warning.
+const FULL_IDS = ["-c", "core.warnAmbiguousRefs=false"];
 const FILE_HISTORY_LIMIT = 500;
 const FORMAT = "%H%x00%h%x00%P%x00%an%x00%ae%x00%at%x00%s";
 const METADATA = "%H%x00%h%x00%P%x00%an%x00%ae%x00%at%x00%cn%x00%ce%x00%ct%x00%D%x00%s%x00%B";
@@ -201,7 +225,7 @@ async function independentTips(root, tips) {
   while (list.length > chunk) {
     const next = [];
     for (let i = 0; i < list.length; i += chunk) {
-      const result = await git(root, [...READ, "merge-base", "--independent", ...list.slice(i, i + chunk)]);
+      const result = await git(root, [...READ, ...FULL_IDS, "merge-base", "--independent", ...list.slice(i, i + chunk)]);
       if (result.code !== 0) throw new Error(gitError(result, "git merge-base --independent failed"));
       next.push(...result.stdout.split(/\r?\n/).filter(Boolean));
     }
@@ -286,37 +310,71 @@ function pageSizeOf(snapshot) {
   return Math.min(MAX_PAGE_SIZE, Math.max(1, n));
 }
 
+// HEAD in one process. Attached prints the sha and refs/heads/<branch>,
+// detached the sha and "HEAD". Unborn fails, and only then is the branch name
+// read from the symbolic ref; head is null.
+async function readHead(root) {
+  const result = await git(root, ["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"]);
+  if (result.code === 0) {
+    const [sha, full] = result.stdout.split(/\r?\n/).map((line) => line.trim());
+    const head = objectId(sha) ? sha : null;
+    return { head, branch: full?.startsWith("refs/heads/") ? full.slice(11) || null : null };
+  }
+  const sym = await git(root, ["symbolic-ref", "-q", "HEAD"]);
+  const full = sym.code === 0 ? sym.stdout.trim() : "";
+  return { head: null, branch: full.startsWith("refs/heads/") ? full.slice(11) || null : null };
+}
+
+// Tips for the all-refs scope: head plus every ref that is not an ancestor of
+// it, from one for-each-ref pinned to the sha already read. Names map back to
+// the shas readRefs saw, so tips, refs and signature agree. A tip that is an
+// ancestor of another unmerged tip stays, which git log handles. Falls back to
+// independentTips when head is unknown, the command fails or the list would
+// not fit the command line.
+async function chooseTips(root, refs, head, limit) {
+  const all = () => [...refs.map((ref) => ref.sha), ...(head ? [head] : [])];
+  if (!head) return independentTips(root, all());
+  const result = await git(root, [...READ, "for-each-ref", "--format=%(refname)", `--no-merged=${head}`,
+    "refs/heads", "refs/tags", "refs/remotes"]);
+  if (result.code !== 0) return independentTips(root, all());
+  const prefix = { branch: "refs/heads/", tag: "refs/tags/", remote: "refs/remotes/" };
+  const shas = new Map();
+  for (const ref of refs) if (prefix[ref.kind]) shas.set(prefix[ref.kind] + ref.name, ref.sha);
+  const tips = new Set();
+  for (const line of result.stdout.split(/\r?\n/)) {
+    const sha = shas.get(line);
+    if (sha) tips.add(sha);
+  }
+  tips.add(head);
+  const list = [...tips];
+  if (list.reduce((n, sha) => n + sha.length + 1, 0) > limit) return independentTips(root, all());
+  return list;
+}
+
 /** The first page of a fixed view of the repository, plus the state that lets
  *  later pages continue it. See the contract at the top of this file. */
 export async function historySnapshot(repo, scope, options = {}) {
   if (scope !== "all" && scope !== "current") throw new Error('history scope must be "all" or "current"');
   const root = repo?.root;
   if (!root) throw new Error("historySnapshot needs a resolved repository");
-  const [refs, sym, headResult] = await Promise.all([
-    readRefs(root),
-    git(root, ["symbolic-ref", "-q", "--short", "HEAD"]),
-    git(root, ["rev-parse", "--verify", "-q", "HEAD"]),
-  ]);
-  const branch = sym.code === 0 ? sym.stdout.trim() || null : null;
-  const headValue = headResult.code === 0 ? headResult.stdout.trim() : "";
-  const head = objectId(headValue) ? headValue : null;
+  const [refs, headInfo] = await Promise.all([readRefs(root), readHead(root)]);
+  const { head, branch } = headInfo;
   for (const ref of refs) if (ref.kind === "branch" && ref.name === branch) ref.head = true;
   if (!branch && head) refs.push({ name: "HEAD", kind: "detached", sha: head, head: true });
 
-  const tips = [];
-  if (scope === "current") {
-    if (head) tips.push(head);
-  } else {
-    for (const ref of refs) tips.push(ref.sha);
-    if (head) tips.push(head);
+  const refKey = refs.map((ref) => `${ref.kind}\0${ref.name}\0${ref.sha}\0${ref.head ? 1 : 0}`).sort().join("\n");
+  const signature = ["v1", scope, branch ?? "", head ?? "", refKey].join("\0");
+  if (typeof options?.known === "string" && options.known === signature) {
+    return { unchanged: true, head, branch, signature };
   }
-  const fixedTips = await independentTips(root, tips);
+
+  const limit = options?.tipArgBytes ?? MAX_TIP_ARG_BYTES;
+  const fixedTips = scope === "current" ? (head ? [head] : []) : await chooseTips(root, refs, head, limit);
   const argBytes = fixedTips.reduce((n, sha) => n + sha.length + 1, 0);
-  if (argBytes > MAX_TIP_ARG_BYTES) {
+  if (argBytes > limit) {
     throw new Error(`This repository has too many independent ref tips to page safely (${fixedTips.length}).`);
   }
 
-  const refKey = refs.map((ref) => `${ref.kind}\0${ref.name}\0${ref.sha}\0${ref.head ? 1 : 0}`).sort().join("\n");
   const snapshot = {
     scope, root: asPath(root), commonDir: asPath(repo.commonDir),
     head, branch, refs,
@@ -329,13 +387,20 @@ export async function historySnapshot(repo, scope, options = {}) {
     const lanes = emptyLanes();
     return { ...snapshot, commits: [], rows: [], width: lanes.width, nextLanes: lanes, nextOffset: 0, hasMore: false };
   }
-  const first = await historyPage(repo, snapshot, 0, null);
+  const count = Math.floor(Number(options?.count));
+  const first = await readPage(repo, snapshot, 0, null,
+    count > snapshot.pageSize ? Math.min(MAX_FIRST_PAGE, count) : snapshot.pageSize, snapshot.pageSize);
   return { ...snapshot, ...first };
 }
 
 /** The next page of a snapshot. `priorLanes` is the previous page's nextLanes
  *  (null at offset 0). See the contract at the top of this file. */
 export async function historyPage(repo, snapshot, offset, priorLanes) {
+  return readPage(repo, snapshot, offset, priorLanes, null);
+}
+
+// One page of `size` commits (default: the snapshot's page size).
+async function readPage(repo, snapshot, offset, priorLanes, size, split = 0) {
   const root = repo?.root ?? snapshot?.root;
   if (!root) throw new Error("historyPage needs a resolved repository");
   if (!snapshot || !Array.isArray(snapshot.tips)) throw new Error("historyPage needs a history snapshot");
@@ -344,13 +409,25 @@ export async function historyPage(repo, snapshot, offset, priorLanes) {
     const lanes = priorLanes && typeof priorLanes === "object" ? priorLanes : emptyLanes();
     return { commits: [], rows: [], width: lanes.width ?? 1, nextLanes: lanes, nextOffset: start, hasMore: false };
   }
-  const limit = pageSizeOf(snapshot);
+  const limit = size ?? pageSizeOf(snapshot);
   const args = ["log", "-z", "--date-order", `--format=${FORMAT}`, `--skip=${start}`, `-n${limit + 1}`, ...snapshot.tips, "--"];
-  const result = await git(root, [...READ, ...args]);
+  const result = await git(root, [...READ, ...FULL_IDS, ...args]);
   if (result.code !== 0) throw new Error(gitError(result, "git log failed"));
   const parsed = parseLog(result.stdout);
   const hasMore = parsed.length > limit;
   const commits = decorate(hasMore ? parsed.slice(0, limit) : parsed, snapshot.refs ?? []);
+  // A page longer than `split` is laid out as the first `split` commits and then
+  // the rest, which gives the same rows; firstPage is the boundary of the first
+  // part, the page a cold start can show.
+  if (split > 0 && commits.length > split) {
+    const head = layoutPage(commits.slice(0, split), priorLanes);
+    const tail = layoutPage(commits.slice(split), head.state);
+    return {
+      commits, rows: [...head.rows, ...tail.rows], width: tail.state.width,
+      nextLanes: tail.state, nextOffset: start + commits.length, hasMore,
+      firstPage: { count: split, width: head.state.width, nextLanes: head.state, nextOffset: start + split, hasMore: true },
+    };
+  }
   const laid = layoutPage(commits, priorLanes);
   return {
     commits, rows: laid.rows, width: laid.state.width,
@@ -413,9 +490,25 @@ function parseFileList(statusText, numstatText) {
   return files;
 }
 
+// `--raw --numstat -z` prints every raw record first (":modes ids status",
+// then one path, or two for a rename or copy), then every numstat record.
+// Returns the name-status text and the numstat text parseFileList reads.
+function splitRawNumstat(text) {
+  const tokens = text.split("\0");
+  let status = "";
+  let i = 0;
+  for (; i < tokens.length && tokens[i].startsWith(":"); i++) {
+    const code = tokens[i].slice(tokens[i].lastIndexOf(" ") + 1);
+    const two = code[0] === "R" || code[0] === "C";
+    status += `${code}\0${tokens[i + 1] ?? ""}\0${two ? `${tokens[i + 2] ?? ""}\0` : ""}`;
+    i += two ? 2 : 1;
+  }
+  return { statusText: status, numstatText: tokens.slice(i).join("\0") };
+}
+
 async function parentSubjects(root, parents) {
   return Promise.all(parents.map(async (sha) => {
-    const result = await git(root, [...READ, "show", "-s", "--format=%H%x00%h%x00%s", sha, "--"]);
+    const result = await git(root, [...READ, ...FULL_IDS, "show", "-s", "--format=%H%x00%h%x00%s", sha, "--"]);
     const [full, short, subject] = result.code === 0 ? result.stdout.split("\0") : [];
     return { sha: full ?? sha, short: short ?? sha.slice(0, 8), subject: subject ?? "" };
   }));
@@ -426,13 +519,10 @@ async function parentSubjects(root, parents) {
 // commitDetails (commit against a parent) and compareDetails (any two
 // commits).
 async function readChangedFiles(root, base) {
-  const [statusResult, numstatResult] = await Promise.all([
-    git(root, [...READ, ...base, "--name-status", "--"]),
-    git(root, [...READ, ...base, "--numstat", "--"]),
-  ]);
-  if (statusResult.code !== 0) throw new Error(gitError(statusResult, "git diff failed"));
-  if (numstatResult.code !== 0) throw new Error(gitError(numstatResult, "git diff --numstat failed"));
-  const all = parseFileList(statusResult.stdout, numstatResult.stdout);
+  const result = await git(root, [...READ, ...FULL_IDS, ...base, "--raw", "--numstat", "--"]);
+  if (result.code !== 0) throw new Error(gitError(result, "git diff failed"));
+  const { statusText, numstatText } = splitRawNumstat(result.stdout);
+  const all = parseFileList(statusText, numstatText);
   const stats = { files: all.length, add: 0, del: 0, binary: 0 };
   for (const file of all) {
     stats.add += file.add;
@@ -460,7 +550,7 @@ export async function commitDetails(repo, sha, parent, options = {}) {
   const root = repo?.root;
   if (!root) throw new Error("commitDetails needs a resolved repository");
   if (!objectId(sha)) throw new Error("Invalid commit identity");
-  const meta = await git(root, [...READ, "show", "-s", "--decorate=full", `--format=${METADATA}`, sha, "--"]);
+  const meta = await git(root, [...READ, ...FULL_IDS, "show", "-s", "--decorate=full", `--format=${METADATA}`, sha, "--"]);
   if (meta.code !== 0) throw new Error(gitError(meta, "git show failed"));
   const fields = meta.stdout.split("\0");
   if (fields.length < 12) throw new Error("Invalid commit metadata");
@@ -520,7 +610,7 @@ async function verifyCommits(root, shas) {
 
 export async function commitAvailable(root, sha) {
   if (!objectId(sha)) return false;
-  const result = await git(root, [...READ, "rev-parse", "--verify", "-q", `${sha}^{commit}`]);
+  const result = await git(root, [...READ, ...FULL_IDS, "rev-parse", "--verify", "-q", `${sha}^{commit}`]);
   if (result.code !== 0 && result.code !== 1) throw new Error(gitError(result, "Could not check commit"));
   return result.code === 0 && result.stdout.trim() === sha;
 }
@@ -534,7 +624,7 @@ function sizeText(bytes) {
 const literal = (path) => `:(literal)${path}`;
 
 async function blobSize(root, rev, path) {
-  const result = await git(root, [...READ, "ls-tree", "-l", "-z", rev, "--", literal(path)]);
+  const result = await git(root, [...READ, ...FULL_IDS, "ls-tree", "-l", "-z", rev, "--", literal(path)]);
   if (result.code !== 0) return null;
   const record = result.stdout.split("\0")[0];
   const tab = record.indexOf("\t");
@@ -608,13 +698,20 @@ export async function fileHistory(repo, path) {
   return { path, commits };
 }
 
-export async function commitDiff(repo, sha, parent, file) {
+export async function commitDiff(repo, sha, parent, file, options = {}) {
   const root = repo?.root;
   if (!root) throw new Error("commitDiff needs a resolved repository");
   if (!objectId(sha)) throw new Error("Invalid commit identity");
-  const pResult = await git(root, [...READ, "show", "-s", "--format=%P", sha, "--"]);
-  if (pResult.code !== 0) throw new Error(gitError(pResult, "git show failed"));
-  const parents = pResult.stdout.trim() ? pResult.stdout.trim().split(" ").filter(Boolean) : [];
+  // options.parents: the sha's parents, already read by commitDetails for this
+  // same sha. Used only when every one is a full id and the chosen parent is
+  // among them; anything else reads the parents again, as before.
+  let parents = Array.isArray(options?.parents) && options.parents.every(objectId) ? options.parents : null;
+  if (parents && parent != null && parent !== "" && !parents.includes(String(parent))) parents = null;
+  if (!parents) {
+    const pResult = await git(root, [...READ, ...FULL_IDS, "show", "-s", "--format=%P", sha, "--"]);
+    if (pResult.code !== 0) throw new Error(gitError(pResult, "git show failed"));
+    parents = pResult.stdout.trim() ? pResult.stdout.trim().split(" ").filter(Boolean) : [];
+  }
   const chosen = parent == null || parent === "" ? (parents[0] ?? null) : String(parent);
   if (chosen && !objectId(chosen)) throw new Error("Invalid parent identity");
   if (chosen && !parents.includes(chosen)) throw new Error(`Commit ${sha.slice(0, 8)} has no parent ${chosen}.`);
@@ -647,7 +744,7 @@ async function snapshotFileDiff(root, base, sha, file) {
     ? ["diff", "--no-ext-diff", "--no-textconv", "-M", "-z", base, sha]
     : ["diff-tree", "--root", "--no-commit-id", "-r", "--no-ext-diff", "--no-textconv", "-M", "-z", sha];
   const [numstatResult, newSize, oldSize] = await Promise.all([
-    git(root, [...READ, ...diffBase, "--numstat", "--", ...paths]),
+    git(root, [...READ, ...FULL_IDS, ...diffBase, "--numstat", "--", ...paths]),
     blobSize(root, sha, path),
     base ? blobSize(root, base, oldPath ?? path) : null,
   ]);
@@ -688,7 +785,7 @@ async function snapshotFileDiff(root, base, sha, file) {
   const patch = base
     ? ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", "--unified=3", base, sha, "--", ...paths]
     : ["diff-tree", "--root", "--no-commit-id", "-r", "-p", "--no-color", "--no-ext-diff", "--no-textconv", "-M", "--unified=3", sha, "--", ...paths];
-  const result = await git(root, [...READ, ...patch]);
+  const result = await git(root, [...READ, ...FULL_IDS, ...patch]);
   if (result.code !== 0) throw new Error(gitError(result, "git diff failed"));
   const parsed = diffRows(result.stdout);
   let note = null, reason = null;
@@ -707,7 +804,7 @@ export async function commitAncestor(repo, base, tip) {
   const root = repo?.root;
   if (!root) throw new Error("commitAncestor needs a resolved repository");
   if (!objectId(base) || !objectId(tip)) return false;
-  const result = await git(root, [...READ, "merge-base", "--is-ancestor", base, tip]);
+  const result = await git(root, [...READ, ...FULL_IDS, "merge-base", "--is-ancestor", base, tip]);
   if (result.code !== 0 && result.code !== 1) throw new Error(gitError(result, "git merge-base failed"));
   return result.code === 0;
 }
@@ -718,7 +815,7 @@ export async function rebaseRange(repo, base, tip) {
   const root = repo?.root;
   if (!root) throw new Error("rebaseRange needs a resolved repository");
   if (!objectId(base) || !objectId(tip)) throw new Error("Invalid commit identity");
-  const result = await git(root, [...READ, "log", "-z", "--reverse", "--date-order",
+  const result = await git(root, [...READ, ...FULL_IDS, "log", "-z", "--reverse", "--date-order",
     "--format=%H%x00%h%x00%P%x00%s", `${base}..${tip}`, "--"]);
   if (result.code !== 0) throw new Error(gitError(result, "git log failed"));
   // Like parseLog: the format's own NULs separate the fields, -z NUL-terminates

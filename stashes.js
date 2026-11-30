@@ -141,7 +141,7 @@ export async function createStash(repo, reviewed, entries, message = "", isCurre
     if (!selected.size) return result(act, "nothing", "Nothing to stash.", before);
     if (![...selected].every(validPath)) return result(act, "invalid", "Invalid stash path.", before);
     const text = typeof message === "string" ? message : "";
-    if (text.includes("\\0")) return result(act, "invalid", "The stash message cannot contain NUL.", before);
+    if (text.includes("\0")) return result(act, "invalid", "The stash message cannot contain NUL.", before);
     const args = [...READ, LITERAL, "stash", "push"];
     const includeUntracked = before.groups.unstaged.some(e => e.untracked && selected.has(e.path));
     if (includeUntracked) args.push("--include-untracked");

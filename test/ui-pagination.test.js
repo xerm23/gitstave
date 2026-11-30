@@ -22,6 +22,7 @@ const { MIN_FILES_WIDTH, MIN_DIFF_WIDTH } = await import(pathToFileURL(path.join
 const { DECO_SLICE, decoPending, decorateDiffRows } = await import(pathToFileURL(path.join(MOD_ROOT, "ui", "diff-rows.js")).href);
 
 const HEADERS = 100;
+const hash = (n) => n.toString(16).padStart(40, "0");
 
 function newClient(overrides = {}) {
   const backend = {
@@ -588,10 +589,11 @@ test("a big diff's decoration is pumped to completion between renders", async ()
     assert.equal(rows.length, DECO_SLICE + 3);
 
     // The pane's render lexed one slice — the rest is pending, and a timer
-    // tick drains it within its own budget and repaints.
+    // tick starts the chain of short turns that drains it and repaints.
     assert.equal(decoPending(rows, entry.path), true);
     const notifies = bench.notifies;
     client.pumpDeco(host.cx);
+    assert.equal(await host.settle(), true);
     assert.equal(decoPending(rows, entry.path), false);
     assert.ok(bench.notifies > notifies);
 
@@ -609,7 +611,7 @@ test("folder changes and reconciliation keep Gitstave up to date without manual 
   const { client, host, bench, backend } = newClient();
   const file = "build/tracked.txt";
   const entry = { path: file, key: `unstaged:${file}`, code: "M" };
-  const emit = (paths) => bench.watches.at(-1).emit(paths);
+  const emit = (paths) => bench.watches.filter((w) => w.dir === bench.repo).at(-1).emit(paths);
   try {
     assert.equal(await host.settle(), true);
     backend.changeGroups = { unstaged: [entry] };
@@ -625,6 +627,7 @@ test("folder changes and reconciliation keep Gitstave up to date without manual 
     const scrollCalls = client.changeDiffScroll.calls.length;
     backend.diffText = "same status, new content";
     assert.equal(client.watch.healthy, true);
+    client.lastPoll = 0;
     client.poll(host.cx);
     assert.equal(await host.settle(), true);
     assert.equal(client.changes.diff.text, backend.diffText);
@@ -642,7 +645,7 @@ test("folder changes and reconciliation keep Gitstave up to date without manual 
     emit([]);
     assert.equal(await host.settle(), true);
     assert.equal(client.watch.healthy, false);
-    client.poll(host.cx);
+    client.housekeeping(host.cx);
     assert.equal(await host.settle(), true);
     assert.equal(client.watch.healthy, true);
     assert.deepEqual(bench.errors, []);
@@ -1133,6 +1136,176 @@ test("switching scope resets pagination state, and the new scope can page again"
     assert.equal(await host.settle(), true);
     assert.equal(client.history.commits.length, HEADERS * 2);
     assert.equal(client.history.commits[HEADERS].subject, `commit ${HEADERS}`);
+    assert.deepEqual(bench.errors, []);
+  } finally {
+    host.shutdown();
+  }
+});
+
+test("an unchanged refresh asks with the known signature and keeps the snapshot object", async () => {
+  const { client, host, bench, backend } = newClient();
+  try {
+    assert.equal(await host.settle(), true);
+    const snapshot = client.history.snapshot;
+    assert.equal(backend.snapshotOptions.at(-1).known, null, "nothing is known before the first read");
+
+    client.history.error = "an old failure";
+    client.repo = { ...client.repo, head: hash(1), branch: "stale" };
+    backend.snapshotOptions.length = 0;
+    await client.refreshHistory(host.cx, { refresh: true, quiet: true });
+    assert.deepEqual(backend.snapshotOptions, [{ known: snapshot.signature, count: HEADERS }]);
+    assert.equal(client.history.snapshot, snapshot, "the unchanged answer keeps the object");
+    assert.equal(client.history.error, null);
+    assert.equal(client.repo.head, hash(999), "head and branch still follow the answer");
+    assert.equal(client.repo.branch, "main");
+    assert.equal(client.historyBusy, false);
+    assert.deepEqual(bench.errors, []);
+  } finally {
+    host.shutdown();
+  }
+});
+
+test("a changed refresh keeps the loaded commits, selection, details and scroll", async () => {
+  const { client, host, bench, backend } = newClient();
+  try {
+    assert.equal(await host.settle(), true);
+    renderAtBoundary(client, host, bench);
+    key(client, host, "end");
+    assert.equal(await host.settle(), true);
+    assert.equal(client.history.commits.length, HEADERS * 2);
+
+    client.selectCommit(hash(5), host.cx, { immediate: true });
+    assert.equal(await host.settle(), true);
+    const details = client.history.details;
+    assert.equal(details?.sha, hash(5));
+    let scrolled = 0;
+    client.scrollHistoryTo = () => { scrolled++; };
+
+    backend.signatureVersion++;
+    backend.snapshotOptions.length = 0;
+    backend.pageCalls.length = 0;
+    await client.refreshHistory(host.cx, { refresh: true, quiet: true });
+    assert.equal(await host.settle(), true);
+    assert.equal(backend.snapshotOptions[0].count, HEADERS * 2);
+    assert.equal(client.history.commits.length, HEADERS * 2, "the loaded commits are read again");
+    assert.equal(client.history.nextOffset, HEADERS * 2);
+    assert.equal(client.history.selected, hash(5));
+    assert.equal(client.history.details?.sha, hash(5));
+    assert.equal(scrolled, 0, "the refresh never moves the list");
+
+    // Paging continues from the kept length, with the latches reset.
+    renderAtBoundary(client, host, bench);
+    key(client, host, "end");
+    assert.equal(await host.settle(), true);
+    assert.equal(backend.pageCalls.at(-1).offset, HEADERS * 2);
+    assert.equal(client.history.commits.length, HEADERS * 3);
+    assert.deepEqual(bench.errors, []);
+  } finally {
+    host.shutdown();
+  }
+});
+
+test("a page read for the old snapshot is dropped and paging continues after a changed refresh", async () => {
+  const { client, host, bench, backend } = newClient();
+  try {
+    assert.equal(await host.settle(), true);
+    backend.pageDelay = 200;
+    renderAtBoundary(client, host, bench);
+    client.pumpMore(host.cx);
+    await sleep(40);
+    assert.equal(client.moreBusy, true);
+
+    backend.signatureVersion++;
+    backend.pageDelay = 0;
+    await client.refreshHistory(host.cx, { refresh: true, quiet: true });
+    assert.equal(client.history.commits.length, HEADERS);
+    assert.equal(await host.settle(), true);
+    assert.equal(client.history.commits.length, HEADERS, "the stale page was dropped");
+    renderAtBoundary(client, host, bench);
+    key(client, host, "end");
+    assert.equal(await host.settle(), true);
+    assert.equal(client.history.commits.length, HEADERS * 2);
+    assert.equal(client.history.commits[HEADERS].subject, `commit ${HEADERS}`);
+    assert.deepEqual(bench.errors, []);
+  } finally {
+    host.shutdown();
+  }
+});
+
+test("a snapshot painted from the cache at start is kept by an unchanged answer", async () => {
+  const first = newClient();
+  try {
+    assert.equal(await first.host.settle(), true);
+  } finally {
+    first.host.shutdown();
+  }
+  // A second start with the same stores, no clearing.
+  const backend = { ...first.backend, snapshotCalls: 0, pageCalls: [], snapshotOptions: [], snapshotDelay: 50 };
+  globalThis.__gcBackend = backend;
+  const bench = makeBench("D:/fixture/repo");
+  const host = new Host(bench);
+  const client = new Gitstave();
+  try {
+    client.init({ folder: bench.repo }, host.cx);
+    assert.equal(client.history.loaded, true, "painted from the cache before Git answered");
+    const cached = client.history.snapshot;
+    assert.ok(cached);
+    assert.equal(await host.settle(), true);
+    assert.equal(backend.snapshotOptions[0].known, cached.signature, "the cached view is what the read is checked against");
+    assert.equal(client.history.snapshot, cached, "an unchanged answer validates it in place");
+    assert.equal(client.history.error, null);
+    assert.equal(client.loading.history, false);
+    assert.deepEqual(bench.errors, []);
+  } finally {
+    host.shutdown();
+  }
+});
+
+test("after a changed refresh with many commits, a cold start paints the new first page and pages on", async () => {
+  const first = newClient();
+  try {
+    assert.equal(await first.host.settle(), true);
+    renderAtBoundary(first.client, first.host, first.bench);
+    key(first.client, first.host, "end");
+    assert.equal(await first.host.settle(), true);
+    first.backend.total = 1001;
+    first.backend.signatureVersion++;
+    await first.client.refreshHistory(first.host.cx, { refresh: true, quiet: true });
+    assert.equal(await first.host.settle(), true);
+    assert.equal(first.client.history.commits.length, HEADERS * 2);
+    const signature = first.client.history.snapshot.signature;
+    // An append after the refresh must not replace the persisted first page.
+    renderAtBoundary(first.client, first.host, first.bench);
+    key(first.client, first.host, "end");
+    assert.equal(await first.host.settle(), true);
+    assert.equal(first.client.history.commits.length, HEADERS * 3);
+    assert.equal(first.client.history.snapshot.signature, signature);
+  } finally {
+    first.host.shutdown();
+  }
+  // Cold start: the in-memory store is gone, only localStorage remains.
+  delete globalThis.__herdrGitstaveCacheV2;
+  const backend = { ...first.backend, snapshotCalls: 0, pageCalls: [], snapshotOptions: [], snapshotDelay: 100 };
+  globalThis.__gcBackend = backend;
+  const bench = makeBench("D:/fixture/repo");
+  const host = new Host(bench);
+  const client = new Gitstave();
+  try {
+    client.init({ folder: bench.repo }, host.cx);
+    assert.equal(client.history.loaded, true, "painted from localStorage");
+    assert.equal(client.history.commits.length, HEADERS, "the first page, not the long list");
+    assert.equal(client.history.nextOffset, HEADERS);
+    assert.equal(client.history.hasMore, true);
+    assert.equal(client.history.snapshot.commits.length, HEADERS);
+    assert.equal(client.history.snapshot.firstPage, undefined);
+    assert.match(client.history.snapshot.signature, /r2$/);
+    assert.equal(await host.settle(), true);
+    renderAtBoundary(client, host, bench);
+    key(client, host, "end");
+    assert.equal(await host.settle(), true);
+    assert.equal(backend.pageCalls.at(-1).offset, HEADERS);
+    assert.equal(client.history.commits.length, HEADERS * 2);
+    assert.deepEqual(client.history.commits.map((c) => c.subject), Array.from({ length: HEADERS * 2 }, (_, i) => `commit ${i}`));
     assert.deepEqual(bench.errors, []);
   } finally {
     host.shutdown();

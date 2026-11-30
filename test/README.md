@@ -6,8 +6,8 @@ mod's `herdr` import to a small host that runs `git` with `execFile`.
 From the repository root:
 
 ```sh
-node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/details.test.js test/history.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs
-node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js
+node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs
+node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-refresh.test.js
 node --test test/diff-rows.test.mjs
 ```
 
@@ -20,8 +20,17 @@ node --test test/diff-rows.test.mjs
   lines, an unstage taking one hunk out of the index, and refusals when the
   displayed diff no longer matches or nothing is picked.
 
+- `changes-token.test.mjs`: the staged token and the operation probes, in real
+  repositories. Every step of each scenario (staged add, modify, delete, rename,
+  copy, mode and type change, intent-to-add, submodules, every unmerged code,
+  unborn branch, linked worktree, unusual paths) compares the new token with the
+  old `diff --cached --raw` one: new must change whenever old does, and may
+  change alone only where noted. Also the process counts, a token-less review
+  refused as stale, and each operation detected and cleared in the main and a
+  linked worktree.
 - `actions.test.mjs` and `stashes.test.mjs` exercise Changes actions and stash
   operations in disposable Git repositories.
+- `ui-refresh.test.js` covers the refresh policy: event backoff, the 20 s Changes poll, tab entry, hidden windows, unhealthy and failed watches, and the rested wait before commit details.
 - `ui-file-actions.test.js` covers Changes selection, filtering, file menus,
   amend, and the Stashes tab.
 - `commit-actions.test.js`: the History row menu's writes through
@@ -46,6 +55,19 @@ node --test test/diff-rows.test.mjs
   oldest-first with merge topology marked.
 - `history.test.js`: all-refs and current-branch snapshots, ref decorations,
   page boundaries against a one-shot lane layout, and refs moving mid-scroll.
+- `history-reads.test.js`: the cheap refresh, counting real processes: the
+  `known` unchanged answer (2 processes, no log), every ref/HEAD change giving
+  a full snapshot, HEAD in one process (unborn, detached, branch named like a
+  tag), tips from one `for-each-ref` against the old `independentTips` pages
+  (300 branches, annotated and blob tags, ancestor tips, the argument-length
+  fallback), the full-id flag with ref names spelled like ids, and `count`.
+- `opening.test.js`: the Phase 4 reads against the old algorithms kept in the
+  file as references: resolveRepo in one process (subfolder, linked, detached,
+  submodule, separate git dir, tag-named branch, unborn, bare, inside .git,
+  not a repository), changeDiff in one process for text rows and the two-step
+  fallback for binary or over-1-MiB sides, commitDetails with one
+  `--raw --numstat` over many shapes, commitDiff with known parents (and
+  wrong ones ignored), and no patch fetched for a blob over 2 MiB.
 - `worktrees.test.js`: raw `git()`, `resolveRepo()` for main/linked/detached/
   unborn checkouts, and `listWorktrees()` including locked and prunable ones.
 - `watch.test.mjs`: the dispatch layer. It drives `WatchManager.dispatch`
@@ -82,6 +104,10 @@ node --test test/diff-rows.test.mjs
   pair surviving pagination and ref-move refreshes but clearing on a scope
   switch, and the one-pane rules (first pick keeps the graph, Back retains
   the selection, Escape steps back to the single To).
+- `ui-recovery.test.js`: a read the host never finished (history, changes,
+  worktrees, stashes) is freed by `recoverStuckReads` once it is older than the
+  limit, with a stubbed clock; the next refresh runs, a late result or
+  rejection of the old read is ignored, writes and page fetches are untouched.
 - `ui-pagination.test.js`: the UI layer. It loads the real controller and views
   under stubs that enforce the layout rules (no `cx.notify()`/`cx.spawn()`
   inside a render/layout pass), with a controllable history backend. It covers
@@ -105,6 +131,14 @@ node --test test/diff-rows.test.mjs
   for a file's format, the delta-style word marks on a paired removed/added
   line, an open block comment carrying across rows and resetting at a hunk,
   unknown formats and oversized diffs staying plain, and the cache reusing the
-  same decoration per rows object. Pure module: no stubs, no Git.
+  same decoration per rows object, a call stopping at its time budget (stubbed
+  clock), also inside a long paired block, and resuming to the unbounded result.
+  Pure module: no stubs, no Git.
+- `ui-diff-render.test.js`: the UI layer's diff rendering work. The decoration
+  pump colouring the Changes, History, Stashes and file-history diffs in short
+  timer turns (yielding, few redraws, stopping when done or closed, restarting
+  a stuck chain), an unchanged re-read keeping the rows, hover and selection
+  without a redraw while a changed file, note or kind refreshes, and
+  `diffRowAt` under zoom 1, 1.1 and 1.5 with and without scroll.
 
 Fixtures live in the system temp folder and are removed when each file ends.

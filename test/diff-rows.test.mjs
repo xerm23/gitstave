@@ -4,7 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { parseDiffRows, decorateDiffRows, decoPending, DECO_SLICE, wordBand } from "../ui/diff-rows.js";
+import { parseDiffRows, decorateDiffRows, decoPending, DECO_SLICE, DECO_BUDGET_MS, wordBand } from "../ui/diff-rows.js";
 import { WHOLE_FILE_LINES } from "../ui/syntax.js";
 
 const runs = (rows, path, index) => decorateDiffRows(rows, path)[index]?.runs ?? null;
@@ -133,4 +133,76 @@ test("decoration is sliced and resumable, so no render outruns the host's script
   assert.equal(marked(done[DECO_SLICE - 1].runs), "beta");
   assert.equal(marked(done[DECO_SLICE + 1].runs), "delta");
   assert.equal(done[DECO_SLICE].runs.some((run) => run.word), false);
+});
+
+// ---- the deadline -----------------------------------------------------------
+
+// Runs `fn` with a clock that advances `step` ms on every read.
+function withClock(step, fn) {
+  const real = Date.now;
+  let now = 1e9;
+  Date.now = () => (now += step);
+  try { return fn(); } finally { Date.now = real; }
+}
+
+// Calls decorateDiffRows until nothing is pending; returns the call count.
+function drain(rows, path) {
+  let calls = 0;
+  while (decoPending(rows, path)) { decorateDiffRows(rows, path); assert.ok(++calls < 10000); }
+  return calls;
+}
+
+test("a slice of rows stops at the deadline and resumes to the unbounded result", () => {
+  const make = () => Array.from({ length: 300 }, (_, i) => ({ kind: " ", number: i + 1, text: `const v${i} = "x";` }));
+  const reference = make();
+  const unbounded = withClock(0, () => { const calls = drain(reference, "a.js"); assert.equal(calls, 1); return decorateDiffRows(reference, "a.js"); });
+
+  const rows = make();
+  withClock(DECO_BUDGET_MS / 2, () => {
+    const first = decorateDiffRows(rows, "a.js");
+    // Two rows fit in the budget: the first is always done, the clock ends the call.
+    assert.ok(first[0] && first[1]);
+    assert.equal(first[5], null);
+    assert.equal(decoPending(rows, "a.js"), true);
+    assert.ok(drain(rows, "a.js") > 10);
+  });
+  assert.deepEqual(decorateDiffRows(rows, "a.js"), unbounded);
+});
+
+test("a long paired block interrupted while marking resumes to the unbounded result", () => {
+  const make = () => {
+    const rows = [{ kind: "@", text: "@@ -1,900 +1,900 @@" }];
+    for (let i = 0; i < 900; i++) rows.push({ kind: "-", number: i + 1, text: `alpha ${i} beta` });
+    for (let i = 0; i < 900; i++) rows.push({ kind: "+", number: i + 1, text: `alpha ${i} gamma` });
+    rows.push({ kind: " ", number: 901, text: "tail" });
+    return rows;
+  };
+  const reference = make();
+  const unbounded = withClock(0, () => { drain(reference, "a.js"); return decorateDiffRows(reference, "a.js"); });
+  assert.equal(marked(unbounded[1].runs), "beta");
+  assert.equal(marked(unbounded[901].runs), "gamma");
+
+  const rows = make();
+  let calls = 0;
+  withClock(DECO_BUDGET_MS / 3, () => { calls = drain(rows, "a.js"); });
+  // Far more calls than the slice count alone: marking itself was cut short.
+  assert.ok(calls > Math.ceil(rows.length / DECO_SLICE) * 2, `${calls} calls`);
+  assert.deepEqual(decorateDiffRows(rows, "a.js"), unbounded);
+});
+
+test("the entry is done only when both lexing and marking have finished", () => {
+  const rows = [{ kind: "@", text: "@@" }];
+  for (let i = 0; i < 50; i++) rows.push({ kind: "-", number: i, text: `a ${i} x` });
+  for (let i = 0; i < 50; i++) rows.push({ kind: "+", number: i, text: `a ${i} y` });
+  // Each call lexes a row or two; the whole diff is lexed long before marking ends.
+  withClock(DECO_BUDGET_MS, () => {
+    let lexedAll = false;
+    while (decoPending(rows, "a.js")) {
+      decorateDiffRows(rows, "a.js");
+      const deco = decorateDiffRows(rows, "a.js");
+      if (deco[rows.length - 1]) lexedAll = true;
+    }
+    assert.equal(lexedAll, true);
+  });
+  assert.equal(marked(decorateDiffRows(rows, "a.js")[50].runs), "x");
 });

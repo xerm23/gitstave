@@ -18,10 +18,10 @@ Run from the repository root. The suites need different import hooks, so a bare 
 
 ```sh
 # Git-backed suites, real git in temp repositories (about 60 s)
-node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/details.test.js test/history.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs
+node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs
 
 # UI suites, real controller and views on a stub host (about 20 s)
-node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js
+node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-refresh.test.js test/ui-diff-render.test.js test/ui-recovery.test.js
 
 # Pure module, no hooks
 node --test test/diff-rows.test.mjs
@@ -63,7 +63,7 @@ The header comments of `history.js`, `changes.js` and `stashes.js` are the contr
 
 **Startup and cache.** `ui/cache.js` keeps snapshots on `globalThis`, mirrored to localStorage, so a reopen paints before Git answers. That cached repo is provisional: writes stay refused until `resolveRepo` confirms it (`this.validated`). History is keyed by common Git directory + scope + ref signature, so linked worktrees share it; changes, worktrees and selections are per root. Stashes are never persisted. Gitstave follows the active Herdr space (`syncSpace`), only for local ones. Only a terminal's folder moves it: focusing a mod (a file tab, Gitstave's own pane) keeps the space's last one, and a space's `folder` is only where it was created, so it is the last resort.
 
-**Reads.** Every async read captures `this.gen`, the root and usually a sequence number, and drops its result if they moved (`current(gen, root)`). Switching repositories bumps `gen`. Refreshes keep one read in flight and one queued; a 10 s poll covers dropped watch events.
+**Reads.** Every async read captures `this.gen`, the root and usually a sequence number, and drops its result if they moved (`current(gen, root)`). Switching repositories bumps `gen`. Refreshes keep one read in flight and one queued; a 20 s poll (`poll`, Changes only, plus the showing tab while the watch is unhealthy) covers dropped watch events, and entering a tab reads it at once. Watch-driven reads back off under load (`paceDelay`); `housekeeping` runs no Git.
 
 **Writes.** A write carries what the user was looking at: the `review` token from `readChanges`, or the state captured when a menu or dialog opened. It runs on a queue keyed by Git directory, re-reads the repository inside the queue, and refuses as `stale` if HEAD, the index or the picked rows moved. `isCurrent` is checked again right before the mutating command. Stash writes take the common-directory queue first, then the worktree's. Write functions return `{ ok, code, message, changes }`; reads throw. New write actions should follow this path.
 
@@ -87,4 +87,4 @@ The header comments of `history.js`, `changes.js` and `stashes.js` are the contr
 
 - `hooks.mjs` maps `herdr` to a host that runs real programs. `ui-hooks.mjs` stubs `herdr` and the gpui modules, and swaps `history.js` and `changes.js` for fakes, but only when `ui/app.js` imports them. A new export that `ui/app.js` uses also needs a fake in `test/stubs/ui/fake-history.mjs` or `fake-changes.mjs`, and a new builder method or component may need one in `builder.mjs`.
 - `stashes.js`, `outside.js` and `git.js` stay real in the UI suites. A UI test that reaches them must set `bench.exec`; the stub rejects otherwise.
-- `changes.test.mjs`, `actions.test.mjs` and `stashes.test.mjs` copy the module under test beside a small stub `git.js`. A new import in `changes.js` or `stashes.js` has to be added to those harnesses.
+- `changes.test.mjs`, `changes-token.test.mjs`, `actions.test.mjs` and `stashes.test.mjs` copy the module under test beside a small stub `git.js`. A new import in `changes.js` or `stashes.js` has to be added to those harnesses.

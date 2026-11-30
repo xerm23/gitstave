@@ -34,11 +34,33 @@ import { loadTheme, resolveTheme, appAppearance, refreshTheme } from "./theme.js
 import { followFileIcons } from "./file-icons.js";
 
 const NARROW = 620, WIDE = 740;
+// Decoration pump: work per turn, the longest between redraws, the pause between turns.
+const DECO_TURN_MS = 10, DECO_REDRAW_MS = 100, DECO_YIELD_MS = 4;
 // Fixed columns leave in this order as the list gets narrower: the date needs
 // the most room, then the short hash. Below NO_COMMIT the row is graph plus
 // description (with the hash folded into the description).
 const NO_DATE = 560, NO_COMMIT = 470;
 const CHANGE_CLICK_DELAY = 550;
+// exec allows 30 s per command and a read runs a handful in sequence.
+const READ_LIMIT_MS = 180000;
+// Refresh policy. The poll rereads Changes only, while it shows (see `poll`).
+// Housekeeping runs no Git. A watch-driven read waits CHANGE_DELAY_MS after
+// the first event of a quiet spell; while events keep arriving it waits
+// twice the last read's duration (clamped), and never starts closer to the
+// previous read than the Git processes that read costs allow.
+const POLL_MS = 20000, HOUSEKEEP_MS = 10000;
+const CHANGE_DELAY_MS = 140, BACKOFF_MAX_MS = 2000;
+// "Quiet" means no event for longer than the delay in force plus this margin:
+// by then the storm's reads have caught up, so the next save is not a storm.
+const QUIET_MARGIN_MS = 300;
+// Under 4 processes a second: the gap after a read start is its process cost
+// divided by 3. A Changes read is one process (`git status`), a reread of an
+// open diff adds 2; a History read costs 2 when nothing moved.
+const MAX_PROCS_PER_S = 3;
+const CHANGES_PROCS = 1, DIFF_PROCS = 2, HISTORY_PROCS = 2;
+// Details load once the selection has rested this long.
+const DETAILS_REST_MS = 120;
+const freshPace = () => ({ lastEvent: -Infinity, delay: CHANGE_DELAY_MS, lastStart: -Infinity, duration: 0, diff: false });
 
 const REF_ORDER = { detached: 0, branch: 0, tag: 1, remote: 2 };
 const REMOTE_ACTIONS = {
@@ -184,6 +206,16 @@ function changesFingerprint(raw) {
   return parts.join("|");
 }
 
+// Whether a re-read gave exactly what is on screen: every field
+// normalizeChangeDiff derives (rows and width follow from the text) must
+// match, and both sides must carry their patch text.
+function sameChangeDiff(old, next) {
+  if (!old || old.loading || typeof old.text !== "string" || typeof next.text !== "string") return false;
+  const keys = new Set([...Object.keys(old), ...Object.keys(next)]);
+  for (const k of keys) if (k !== "rows" && k !== "width" && old[k] !== next[k]) return false;
+  return true;
+}
+
 function normalizeChangeDiff(raw, entry) {
   const rows = Array.isArray(raw?.rows) ? raw.rows : parseDiffRows(raw?.text ?? "");
   const kind = raw?.kind ?? (raw?.binary ? "binary" : raw?.oversized ? "oversized" : rows.length ? "text" : "empty");
@@ -231,11 +263,12 @@ export default class Gitstave extends View {
     this.noDate = false; this.noCommit = false;
     this.repo = null; this.repoError = null; this.folderProblem = null;
     this.switchingTo = null; this.resolving = false; this.validated = false;
-    this.worktrees = []; this.worktreesOpen = false; this.worktreesBusy = false; this.worktreesAgain = false;
+    this.worktrees = []; this.worktreesOpen = false; this.worktreesBusy = false; this.worktreesAgain = false; this.worktreesSeq = 0; this.worktreesStart = 0;
     this.remoteOpen = false; this.remoteBusy = null;
     this.history = freshHistory(); this.changes = freshChanges();
     this.historyBusy = false; this.historyAgain = false; this.historySeq = 0;
     this.changesBusy = false; this.changesAgain = false; this.changesAgainDirty = false; this.changesSeq = 0;
+    this.historyStart = 0; this.changesStart = 0; this.stashSeq = 0; this.stashStart = 0;
     this.moreBusy = false; this.moreAsked = null; this.loadingMore = false;
     // Set by the virtual-list builder when its visible range reaches the
     // load-more row. The builder runs inside layout, where spawning and
@@ -288,7 +321,10 @@ export default class Gitstave extends View {
     this.watch = new WatchManager();
     this.historyTimer = false; this.changesTimer = false; this.worktreesTimer = false;
     this.pendingChangesDirty = false;
-    this.detailsTimer = false;
+    this.detailsWait = 0;
+    this.changesPace = freshPace(); this.historyPace = freshPace(); this.changesAgainNow = false; this.historyAgainNow = false; this.worktreesAgainNow = false; this.worktreesPace = freshPace(); this.watchRestarted = false;
+    this.lastPoll = Date.now(); this.wasVisible = true;
+    this.missed = { changes: false, history: false, meta: false, stash: false };
     this.detailsSeq = 0; this.commitDiffSeq = 0; this.changeDiffSeq = 0; this.compareSeq = 0;
     // The measured History content area (logical pixels, from the body's
     // on_size_change) with the split's own state: the user's preferred drawer
@@ -378,7 +414,7 @@ export default class Gitstave extends View {
     const primed = this.bootstrap(path);
     this.openPath(cx, path, { initial: true, primed });
     if (primed) this.primeCached(cx);
-    cx.timer.every(10000, (cx) => this.poll(cx));
+    cx.timer.every(HOUSEKEEP_MS, (cx) => this.housekeeping(cx));
     // A wheel scroll hits the load-more row without any other event, so a
     // short pump converts the builder's flag into a fetch from a task context.
     // The same tick follows a Herdr theme switch: when the window's palette
@@ -391,6 +427,8 @@ export default class Gitstave extends View {
       }
       if (!this.syncSpace(cx)) { this.pumpMore(cx); this.receiveMenuCommand(cx); }
       this.pumpDeco(cx);
+      this.watchVisibility(cx);
+      this.poll(cx);
     });
     cx.spawn(async () => {
       for (;;) {
@@ -435,13 +473,13 @@ export default class Gitstave extends View {
     this.rowMenu = null;
     this.dismissCommitDialog();
     this.historyDrag = false;
-    this.stashBusy = false; this.stashActionBusy = null;
-    this.historyBusy = false; this.historyAgain = false; this.historySeq++;
-    this.changesBusy = false; this.changesAgain = false; this.changesAgainDirty = false; this.changesSeq++;
+    this.stashBusy = false; this.stashActionBusy = null; this.stashSeq++;
+    this.historyBusy = false; this.historyAgain = false; this.historyAgainNow = false; this.historySeq++;
+    this.changesBusy = false; this.changesAgain = false; this.changesAgainDirty = false; this.changesAgainNow = false; this.changesSeq++;
     this.moreBusy = false; this.loadingMore = false; this.moreAsked = null; this.moreWanted = false; this.moreFailedAt = 0;
-    this.worktreesBusy = false; this.worktreesAgain = false;
+    this.worktreesBusy = false; this.worktreesAgain = false; this.worktreesSeq++;
     this.loading = { history: false, changes: false };
-    this.detailsSeq++; this.commitDiffSeq++; this.changeDiffSeq++; this.compareSeq++;
+    this.detailsSeq++; this.detailsWait++; this.commitDiffSeq++; this.changeDiffSeq++; this.compareSeq++;
     this.changeDiffBusy = null; this.changeDiffAgain = false;
   }
 
@@ -625,58 +663,180 @@ export default class Gitstave extends View {
     if (repo.commonDir && !samePath(repo.commonDir, repo.gitDir) && !samePath(repo.commonDir, standardGitDir)
       && !inside(repo.commonDir, repo.gitDir)) dirs.push({ path: repo.commonDir, scope: "shared" });
     this.watch.start(cx, dirs, {
-      changes: (cx) => this.queueChanges(cx, true),
-      refs: (cx) => { this.queueHistory(cx); this.queueChanges(cx, true); this.queueWorktrees(cx); },
-      meta: (cx) => this.queueWorktrees(cx),
+      changes: (cx) => this.watched("changes", () => this.queueChanges(cx, true)),
+      refs: (cx) => this.watched("history changes meta", () => { this.queueHistory(cx); this.queueChanges(cx, true); this.queueWorktrees(cx); }),
+      meta: (cx) => this.watched("meta", () => this.queueWorktrees(cx)),
       // A push or drop from another terminal wakes only the stash view: no
       // history, changes or worktree read is spent on a stack that moved.
-      stash: (cx) => this.queueStashes(cx),
+      stash: (cx) => this.watched("stash", () => this.queueStashes(cx)),
     });
+  }
+
+  // A hidden window runs no Git for watch events: they are remembered, and
+  // showing the window reads what was marked once (`onShown`).
+  hidden() { return hostWindow()?.visible === false; }
+
+  watched(kinds, run) {
+    if (this.closed) return;
+    if (this.hidden()) { for (const k of kinds.split(" ")) this.missed[k] = true; return; }
+    run();
+  }
+
+  // The wait before the next watch-driven read of one kind. `pace` keeps the
+  // last event, the delay handed out and the last read's start and duration.
+  paceDelay(pace, now, procs, base = CHANGE_DELAY_MS) {
+    const quiet = now - pace.lastEvent > pace.delay + QUIET_MARGIN_MS;
+    pace.lastEvent = now;
+    let delay = base;
+    if (!quiet) {
+      const backoff = Math.min(BACKOFF_MAX_MS, 2 * pace.duration);
+      const gap = pace.lastStart + (procs * 1000) / MAX_PROCS_PER_S - now;
+      delay = Math.max(base, backoff, gap);
+    }
+    pace.delay = delay;
+    return delay;
   }
 
   queueHistory(cx) {
     if (this.closed) return;
+    const delay = this.paceDelay(this.historyPace, Date.now(), HISTORY_PROCS);
     if (this.historyTimer) return;
     this.historyTimer = true;
-    cx.timer.after(140, (cx) => {
+    cx.timer.after(delay, (cx) => {
       this.historyTimer = false;
-      if (!this.closed) cx.spawn(async (cx) => this.refreshHistory(cx, { refresh: true, quiet: true }));
+      if (this.closed) return;
+      if (this.hidden()) { this.missed.history = true; return; }
+      cx.spawn(async (cx) => this.refreshHistory(cx, { refresh: true, quiet: true, watch: true }));
     });
   }
 
+  // Ignored folders are not told apart from the others: their events only
+  // meet the same backoff.
   queueChanges(cx, dirty = false) {
     if (this.closed) return;
     this.pendingChangesDirty = this.pendingChangesDirty || dirty;
+    const pace = this.changesPace;
+    const delay = this.paceDelay(pace, Date.now(), CHANGES_PROCS + (pace.diff ? DIFF_PROCS : 0));
     if (this.changesTimer) return;
     this.changesTimer = true;
-    cx.timer.after(140, (cx) => {
+    cx.timer.after(delay, (cx) => {
       this.changesTimer = false;
+      if (this.closed) return;
+      if (this.hidden()) { this.missed.changes = true; return; }
       const dirtyNow = this.pendingChangesDirty;
       this.pendingChangesDirty = false;
-      if (!this.closed) cx.spawn(async (cx) => this.refreshChanges(cx, { refresh: true, quiet: true, dirty: dirtyNow }));
+      cx.spawn(async (cx) => this.refreshChanges(cx, { refresh: true, quiet: true, dirty: dirtyNow, watch: true }));
     });
   }
 
   queueWorktrees(cx) {
     if (this.closed) return;
+    const delay = this.paceDelay(this.worktreesPace, Date.now(), 1, 240);
     if (this.worktreesTimer) return;
     this.worktreesTimer = true;
-    cx.timer.after(240, (cx) => {
+    cx.timer.after(delay, (cx) => {
       this.worktreesTimer = false;
-      if (!this.closed) this.loadWorktrees(cx, true);
+      if (this.closed) return;
+      if (this.hidden()) { this.missed.meta = true; return; }
+      this.loadWorktrees(cx, true, true);
     });
   }
 
-  poll(cx) {
-    if (this.closed || this.checkingMode || !this.repo || !this.validated || this.resolving) return;
+  // A read the host never finished (an interrupted script skips catch and
+  // finally) would keep its busy flag for good. Past READ_LIMIT_MS the flag is
+  // cleared and the sequence number bumped, so the late result and its late
+  // finally are ignored and the next refresh runs. Runs no Git and ignores
+  // visibility; writes (pendingWrites, stashActionBusy) and moreBusy are not
+  // touched.
+  recoverStuckReads(now = Date.now()) {
+    const stuck = (busy, start) => busy && now - start > READ_LIMIT_MS;
+    if (stuck(this.historyBusy, this.historyStart)) {
+      this.historyBusy = false; this.historyAgain = false; this.historySeq++; this.loading.history = false;
+    }
+    if (stuck(this.changesBusy, this.changesStart)) {
+      this.changesBusy = false; this.changesAgain = false; this.changesAgainDirty = false; this.changesAgainNow = false; this.changesSeq++; this.loading.changes = false;
+    }
+    if (stuck(this.worktreesBusy, this.worktreesStart)) {
+      this.worktreesBusy = false; this.worktreesAgain = false; this.worktreesSeq++;
+    }
+    if (stuck(this.stashBusy, this.stashStart)) {
+      this.stashBusy = false; this.stashSeq++; this.stashesStale = true;
+      if (this.stashes.loading) this.stashes = { ...this.stashes, loading: false };
+    }
+  }
+
+  readable() {
+    return !this.closed && !this.checkingMode && Boolean(this.repo) && this.validated && !this.resolving;
+  }
+
+  // Runs in every tab and runs no Git: frees stuck read flags, restarts a
+  // failed watch (and then reads what it may have missed) and keeps paging
+  // going.
+  housekeeping(cx) {
+    if (!this.closed) this.recoverStuckReads();
+    if (!this.readable()) return;
     if (this.moreWanted) this.askMore(cx);
-    if (hostWindow()?.visible === false) return;
-    // Reconcile even with a running watch: a dropped event can leave Git
-    // status or a same-status diff stale.
-    if (!this.watch.healthy) this.startWatches(cx);
-    this.queueHistory(cx);
-    this.queueChanges(cx, this.view === "changes");
-    if (this.worktreesOpen) this.queueWorktrees(cx);
+    if (this.watch.started && !this.watch.healthy) {
+      this.startWatches(cx);
+      // start() reports healthy at once, even if it fails again. The read of
+      // what was missed goes through the poll, so a watch that keeps failing
+      // costs one read per POLL_MS, not one per restart.
+      this.watchRestarted = true;
+      if (this.hidden()) for (const k of Object.keys(this.missed)) this.missed[k] = true;
+    }
+  }
+
+  // Changes only, while it shows and the window is visible: one read per
+  // POLL_MS, rereading an open diff once (the host offers no cheap file stat,
+  // so a same-status poll cannot tell whether the file changed). With an
+  // unhealthy watch whichever tab shows is polled instead. The open worktree
+  // list is refreshed at the same pace.
+  poll(cx) {
+    if (!this.readable() || this.hidden()) return;
+    const now = Date.now();
+    if (now - this.lastPoll < POLL_MS) return;
+    if (this.view === "changes") cx.spawn(async (cx) => this.refreshChanges(cx, { refresh: true, quiet: true, dirty: true }));
+    else if (this.watch.healthy && !this.watchRestarted) { this.lastPoll = now; return this.pollWorktrees(cx); }
+    else this.readTab(cx);
+    this.lastPoll = now; this.watchRestarted = false;
+    this.pollWorktrees(cx);
+  }
+
+  pollWorktrees(cx) {
+    if (this.worktreesOpen) this.loadWorktrees(cx, true);
+  }
+
+  // Reads the showing tab, quietly once it has loaded.
+  readTab(cx) {
+    if (this.view === "stashes") this.refreshStashes(cx, { quiet: this.stashes.loaded });
+    else if (this.view === "history") cx.spawn(async (cx) => this.refreshHistory(cx, { refresh: true, quiet: this.history.loaded }));
+    else cx.spawn(async (cx) => this.refreshChanges(cx, { refresh: true, initial: !this.changes.loaded, quiet: this.changes.loaded, dirty: true }));
+  }
+
+  // The tab was entered, or the window came back: read it at once (Changes
+  // without the watch delay) and restart the poll interval.
+  enterTab(cx) {
+    if (!this.readable()) return;
+    this.lastPoll = Date.now(); this.watchRestarted = false;
+    this.readTab(cx);
+  }
+
+  watchVisibility(cx) {
+    const visible = !this.hidden();
+    const shown = visible && !this.wasVisible;
+    this.wasVisible = visible;
+    if (shown) this.onShown(cx);
+  }
+
+  onShown(cx) {
+    if (!this.readable()) return;
+    const m = this.missed;
+    this.missed = { changes: false, history: false, meta: false, stash: false };
+    this.enterTab(cx);
+    if (m.changes && this.view !== "changes") cx.spawn(async (cx) => this.refreshChanges(cx, { refresh: true, quiet: true, dirty: true }));
+    if (m.history && this.view !== "history") cx.spawn(async (cx) => this.refreshHistory(cx, { refresh: true, quiet: true }));
+    if (m.meta) this.loadWorktrees(cx, true);
+    if (m.stash && this.view !== "stashes") this.stashesStale = true;
   }
 
   loadActive(cx, opts = {}) {
@@ -705,17 +865,23 @@ export default class Gitstave extends View {
   async refreshHistory(cx, opts = {}) {
     const repo = this.repo;
     if (!repo) return;
-    if (this.historyBusy) { this.historyAgain = true; return; }
+    if (this.historyBusy) { this.historyAgain = true; this.historyAgainNow = this.historyAgainNow || !opts.watch; return; }
     const gen = this.gen, root = repo.root, scope = this.scope;
     const seq = ++this.historySeq;
-    this.historyBusy = true;
+    this.historyBusy = true; this.historyStart = Date.now();
+    this.historyPace.lastStart = this.historyStart;
     const wasLoading = !opts.quiet || !this.history.loaded;
     if (wasLoading) { this.loading.history = true; cx.notify(); }
     const started = Date.now();
     let changed = false;
     try {
-      const snapshot = await historySnapshot(repo, scope);
-      if (!this.current(gen, root) || this.scope !== scope) return;
+      // A loaded view of this scope and repository lets Git stop after the refs
+      // when nothing moved, and a changed one keeps as many commits as showed.
+      const prior = this.history.loaded ? this.history.snapshot : null;
+      const ours = prior && repo.commonDir && prior.scope === scope && samePath(prior.commonDir, repo.commonDir);
+      const snapshot = await historySnapshot(repo, scope,
+        ours ? { known: prior.signature, count: this.history.commits.length } : undefined);
+      if (this.historySeq !== seq || !this.current(gen, root) || this.scope !== scope) return;
       if (this.repo && (this.repo.head !== snapshot.head || this.repo.branch !== snapshot.branch)) {
         this.repo = { ...this.repo, head: snapshot.head, branch: snapshot.branch, detached: Boolean(snapshot.head && !snapshot.branch) };
         rememberRepo(root, this.repo);
@@ -736,7 +902,7 @@ export default class Gitstave extends View {
         const ends = [pair.from, pair.to].filter(Boolean);
         const available = await Promise.all(ends.map((sha) =>
           this.historyIndex(sha) >= 0 || commitAvailable(root, sha)));
-        if (!this.current(gen, root) || this.scope !== scope) return;
+        if (this.historySeq !== seq || !this.current(gen, root) || this.scope !== scope) return;
         if (this.history.pair === pair && available.includes(false)) {
           const keep = ends[available.indexOf(true)];
           this.closeDetails();
@@ -750,7 +916,7 @@ export default class Gitstave extends View {
       if (this.history.selected) this.scheduleDetails(cx, true);
       changed = true;
     } catch (e) {
-      if (this.current(gen, root) && this.scope === scope) {
+      if (this.historySeq === seq && this.current(gen, root) && this.scope === scope) {
         this.history.error = String(e?.message ?? e);
         this.history.loaded = true;
         this.lastMessage = this.history.error;
@@ -760,8 +926,14 @@ export default class Gitstave extends View {
       if (this.historySeq === seq && this.current(gen, root) && this.scope === scope) {
         this.loading.history = false;
         this.historyBusy = false;
+        this.historyPace.duration = Date.now() - started;
         if (wasLoading || changed) cx.notify();
-        if (this.historyAgain) { this.historyAgain = false; this.refreshHistory(cx, { refresh: true, quiet: true }); }
+        if (this.historyAgain) {
+          const now = this.historyAgainNow;
+          this.historyAgain = false; this.historyAgainNow = false;
+          if (now) this.refreshHistory(cx, { refresh: true, quiet: true });
+          else this.queueHistory(cx);
+        }
       }
     }
   }
@@ -792,7 +964,7 @@ export default class Gitstave extends View {
     if (scope === this.scope) { cx.notify(); return; }
     this.saveHistorySelection();
     this.scope = scope;
-    this.detailsSeq++; this.commitDiffSeq++; this.compareSeq++;
+    this.detailsSeq++; this.detailsWait++; this.commitDiffSeq++; this.compareSeq++;
     this.rowMenu = null;
     this.dismissCommitDialog();
     this.historyBusy = false; this.historyAgain = false; this.historySeq++;
@@ -853,23 +1025,52 @@ export default class Gitstave extends View {
   }
 
   // A big diff's decoration is sliced — see diff-rows.js — so no render can
-  // outrun the host's script budget; every render advances one slice, and a
-  // tick with slices left drains the rest in its own budget so the colouring
-  // finishes without waiting for the pointer to cause renders.
+  // outrun the host's script budget; every render advances one slice. The
+  // one-second tick starts a chain of short turns that colours the rest
+  // between frames, so it finishes without waiting for the pointer to cause
+  // renders. Each turn works about DECO_TURN_MS, then yields through a timer;
+  // the screen is redrawn at most every DECO_REDRAW_MS, plus once at the end.
+  // The rows and path are exactly what each view hands decorateDiffRows.
+  decoDiffs() {
+    const list = [];
+    const add = (d) => {
+      if (d && !d.loading && Array.isArray(d.rows) && d.rows.length) list.push([d.rows, d.path]);
+    };
+    add(this.changes.diff); add(this.history.diff);
+    add(this.stashes?.diff); add(this.fileHistory?.diff);
+    return list.filter(([rows, path]) => decoPending(rows, path));
+  }
+
   pumpDeco(cx) {
     if (this.closed || this.checkingMode) return;
-    const deadline = Date.now() + 120;
-    let advanced = false;
-    for (const d of [this.changes.diff, this.history.diff]) {
-      const rows = d?.rows;
-      if (!Array.isArray(rows) || !rows.length || d.loading) continue;
-      while (decoPending(rows, d.path)) {
-        decorateDiffRows(rows, d.path);
-        advanced = true;
-        if (Date.now() >= deadline) break;
-      }
+    // An interrupt skips finally, so a turn cannot clear its own flag: the
+    // chain records when its next turn was scheduled, and one that has not
+    // turned for over a second is dead and restarted.
+    if (this.decoChainAt && Date.now() - this.decoChainAt < 1000) return;
+    if (!this.decoDiffs().length) return;
+    this.decoRedrawAt = 0; this.decoDirty = false;
+    this.decoTurn(cx);
+  }
+
+  decoTurn(cx) {
+    if (this.closed) return;
+    const deadline = Date.now() + DECO_TURN_MS;
+    let pending = this.decoDiffs();
+    while (pending.length) {
+      for (const [rows, path] of pending) decorateDiffRows(rows, path);
+      this.decoDirty = true;
+      if (Date.now() >= deadline) break;
+      pending = this.decoDiffs();
     }
-    if (advanced) cx.notify();
+    const now = Date.now();
+    pending = this.decoDiffs();
+    if (this.decoDirty && (!pending.length || now - (this.decoRedrawAt ?? 0) >= DECO_REDRAW_MS)) {
+      this.decoDirty = false; this.decoRedrawAt = now;
+      cx.notify();
+    }
+    if (!pending.length) { this.decoChainAt = 0; return; }
+    this.decoChainAt = now;
+    cx.timer.after(DECO_YIELD_MS, (cx) => this.decoTurn(cx));
   }
 
   askMore(cx) {
@@ -1176,14 +1377,18 @@ export default class Gitstave extends View {
   firstHistory(cx) { if (this.history.commits[0]) this.selectCommit(this.history.commits[0].hash, cx, { scroll: true }); }
   lastHistory(cx) { if (this.history.commits.length) this.selectCommit(this.history.commits[this.history.commits.length - 1].hash, cx, { scroll: true }); }
 
+  // Details load once the selection has rested DETAILS_REST_MS: each call
+  // restarts the wait (timers cannot be cancelled, so the token voids the older
+  // ones), and holding a key loads only the last commit. A repository switch
+  // bumps the token through resetLoads, a scope switch fails the scope check.
   scheduleDetails(cx, immediate = false) {
     if (!this.history.selected) return;
+    const token = ++this.detailsWait;
     if (immediate) { cx.spawn(async (cx) => this.loadDetails(cx)); return; }
-    if (this.detailsTimer) return;
-    this.detailsTimer = true;
-    cx.timer.after(120, (cx) => {
-      this.detailsTimer = false;
-      if (!this.closed) cx.spawn(async (cx) => this.loadDetails(cx));
+    const gen = this.gen, scope = this.scope;
+    cx.timer.after(DETAILS_REST_MS, (cx) => {
+      if (this.closed || token !== this.detailsWait || gen !== this.gen || scope !== this.scope) return;
+      cx.spawn(async (cx) => this.loadDetails(cx));
     });
   }
 
@@ -1239,7 +1444,9 @@ export default class Gitstave extends View {
     cx.spawn(async (cx) => {
       const started = Date.now();
       try {
-        const diff = await commitDiff(repo, sha, parent, file);
+        // The parents commitDetails read for this very commit spare a git round.
+        const known = this.history.details?.sha === sha ? this.history.details.parents : null;
+        const diff = await commitDiff(repo, sha, parent, file, known ? { parents: known.map((p) => p.sha) } : {});
         if (!this.current(gen, root) || this.commitDiffSeq !== seq || this.history.diffKey !== key) return;
         this.history.diff = { ...diff, width: diffWidth(diff.rows ?? []) };
         this.history.diffLoading = false;
@@ -1694,17 +1901,22 @@ export default class Gitstave extends View {
   async refreshChanges(cx, opts = {}) {
     const repo = this.repo;
     if (!repo) return;
-    if (this.changesBusy) { this.changesAgain = true; this.changesAgainDirty = this.changesAgainDirty || Boolean(opts.dirty); return; }
+    if (this.changesBusy) {
+      this.changesAgain = true; this.changesAgainDirty = this.changesAgainDirty || Boolean(opts.dirty);
+      this.changesAgainNow = this.changesAgainNow || !opts.watch;
+      return;
+    }
     const gen = this.gen, root = repo.root;
     const seq = ++this.changesSeq;
-    this.changesBusy = true;
+    this.changesBusy = true; this.changesStart = Date.now();
+    this.changesPace.lastStart = this.changesStart;
     const wasLoading = !opts.quiet || !this.changes.loaded;
     if (wasLoading) { this.loading.changes = true; cx.notify(); }
     const started = Date.now();
-    let changed = false;
+    let changed = false, reread = false;
     try {
       const raw = await readChanges(repo);
-      if (!this.current(gen, root)) return;
+      if (this.changesSeq !== seq || !this.current(gen, root)) return;
       const oldKey = this.changes.diffKey, oldSig = this.changes.diffSignature;
       this.metrics.changesRead = Date.now() - started;
       const normalized = normalizeChanges(raw);
@@ -1716,7 +1928,7 @@ export default class Gitstave extends View {
         this.changes.error = null;
         if (oldKey && opts.dirty) {
           const entry = this.findChangeEntry(oldKey);
-          if (entry) this.openChangeDiff(cx, entry, { force: true });
+          if (entry) { reread = true; this.openChangeDiff(cx, entry, { force: true }); }
         }
         putChanges(root, this.changesCacheState());
         return;
@@ -1731,7 +1943,7 @@ export default class Gitstave extends View {
       this.metrics.firstUsable = this.metrics.firstUsable ?? (Date.now() - this.openAt);
       if (oldKey) {
         const entry = this.findChangeEntry(oldKey);
-        if (entry && (opts.dirty || this.changeEntrySignature(entry) !== oldSig)) this.openChangeDiff(cx, entry, { force: true });
+        if (entry && (opts.dirty || this.changeEntrySignature(entry) !== oldSig)) { reread = true; this.openChangeDiff(cx, entry, { force: true }); }
         else if (!entry) { this.changes.diff = null; this.changes.diffKey = null; this.changes.diffSignature = null; }
       } else if (firstLoad && this.changes.primary) {
         const entry = this.findChangeEntry(this.changes.primary);
@@ -1741,7 +1953,7 @@ export default class Gitstave extends View {
       if (this.view === "changes") cx.notify();
       changed = true;
     } catch (e) {
-      if (this.current(gen, root)) {
+      if (this.changesSeq === seq && this.current(gen, root)) {
         this.changes.error = String(e?.message ?? e);
         this.changes.loaded = true;
         this.lastMessage = this.changes.error;
@@ -1752,11 +1964,16 @@ export default class Gitstave extends View {
       if (this.changesSeq === seq && this.current(gen, root)) {
         this.loading.changes = false;
         this.changesBusy = false;
+        this.changesPace.duration = Date.now() - started;
+        // The cost of the round just run decides the gap before the next one.
+        this.changesPace.diff = reread;
         if (wasLoading || changed) cx.notify();
         if (this.changesAgain) {
-          const dirty = this.changesAgainDirty;
-          this.changesAgain = false; this.changesAgainDirty = false;
-          this.refreshChanges(cx, { refresh: true, quiet: true, dirty });
+          const dirty = this.changesAgainDirty, now = this.changesAgainNow;
+          this.changesAgain = false; this.changesAgainDirty = false; this.changesAgainNow = false;
+          // An entry reads at once; a watch event waits its backoff.
+          if (now) this.refreshChanges(cx, { refresh: true, quiet: true, dirty });
+          else this.queueChanges(cx, dirty);
         }
       }
     }
@@ -1800,6 +2017,9 @@ export default class Gitstave extends View {
     const c = this.changes;
     const state = { ...c, selected: [...c.selected], diff: null, diffKey: null, diffSignature: null, diffLoading: false };
     delete state.snapshot;
+    // The staged token is long and a restored review must not carry it: a
+    // write with a token-less review is refused as stale.
+    if (state.review) { state.review = { ...state.review }; delete state.review.staged; }
     return state;
   }
 
@@ -2021,8 +2241,16 @@ export default class Gitstave extends View {
         const raw = await changeDiff(repo, entry);
         if (!this.current(gen, root) || this.changeDiffSeq !== seq || this.changes.diffKey !== key) return;
         const diff = normalizeChangeDiff(raw, entry);
-        this.changes.diff = diff;
         this.changes.diffLoading = false;
+        if (samePreview && this.changes.diff === old && sameChangeDiff(old, diff)) {
+          // Nothing changed: keep the rows (and their colours), the hover
+          // and the selection, and draw nothing.
+          if (this.changeDiffBusy?.seq === seq) this.changeDiffBusy = null;
+          this.metrics.diffRead = Date.now() - started;
+          this.rerunChangeDiff(cx, key, gen, root);
+          return;
+        }
+        this.changes.diff = diff;
         // The rows are new: a hover or a selection pointing into the old ones
         // would mark lines that are no longer there.
         this.diffSelect = null; this.diffHover = null; this.diffDrag = null;
@@ -2259,8 +2487,7 @@ export default class Gitstave extends View {
     const y = Number(e?.local_position?.y) / (Number(settings().zoom) || 1);
     if (!Number.isFinite(y)) return -1;
     const offset = this.diffScrollY();
-    const zoom = Number(settings().zoom) || 1;
-    const row = Math.floor((y / zoom + offset) / DIFF_ROW);
+    const row = Math.floor((y + offset) / DIFF_ROW);
     return row >= 0 && row < rows.length ? row : -1;
   }
 
@@ -3065,13 +3292,14 @@ export default class Gitstave extends View {
     if (!repo || !this.validated) return;
     if (this.stashBusy) { this.stashesStale = true; return; }
     this.stashesStale = false;
-    this.stashBusy = true;
+    this.stashBusy = true; this.stashStart = Date.now();
+    const seq = ++this.stashSeq;
     if (!opts.quiet) this.stashes = { ...this.stashes, loading: true };
     const gen = this.gen, root = repo.root;
     cx.spawn(async (cx) => {
       try {
         const { list } = await listStashes(repo);
-        if (!this.current(gen, root)) return;
+        if (this.stashSeq !== seq || !this.current(gen, root)) return;
         const prev = this.stashes;
         // The selection follows the entry's object id, not its number: an
         // external command may have renumbered the whole stack.
@@ -3085,12 +3313,12 @@ export default class Gitstave extends View {
         if (selected) this.loadStashFiles(cx, selected, { keep: false });
         cx.notify();
       } catch (e) {
-        if (this.current(gen, root)) {
+        if (this.stashSeq === seq && this.current(gen, root)) {
           this.stashes = { ...this.stashes, loading: false, loaded: true, error: String(e?.message ?? e) };
           cx.notify();
         }
       } finally {
-        if (this.current(gen, root)) {
+        if (this.stashSeq === seq && this.current(gen, root)) {
           this.stashBusy = false;
           if (this.stashesStale && this.view === "stashes") this.refreshStashes(cx, { quiet: true });
         }
@@ -3418,27 +3646,35 @@ export default class Gitstave extends View {
 
   // ---- worktrees -------------------------------------------------------
 
-  loadWorktrees(cx, force = false) {
+  loadWorktrees(cx, force = false, watch = false) {
     const repo = this.repo;
     if (!repo) return;
-    if (this.worktreesBusy) { this.worktreesAgain = true; return; }
+    if (this.worktreesBusy) { this.worktreesAgain = true; this.worktreesAgainNow = this.worktreesAgainNow || !watch; return; }
     const gen = this.gen, root = repo.root;
     const cached = cachedWorktrees(root);
     if (cached && !this.worktrees.length) this.worktrees = cached.list;
-    this.worktreesBusy = true;
+    this.worktreesBusy = true; this.worktreesStart = Date.now();
+    this.worktreesPace.lastStart = this.worktreesStart;
+    const seq = ++this.worktreesSeq;
     cx.spawn(async (cx) => {
       try {
         const list = await listWorktrees(root);
-        if (!this.current(gen, root)) return;
+        if (this.worktreesSeq !== seq || !this.current(gen, root)) return;
         this.worktrees = list;
         putWorktrees(root, list);
         cx.notify();
       } catch (e) {
-        if (this.current(gen, root)) this.lastMessage = String(e?.message ?? e);
+        if (this.worktreesSeq === seq && this.current(gen, root)) this.lastMessage = String(e?.message ?? e);
       } finally {
-        if (this.current(gen, root)) {
+        if (this.worktreesSeq === seq && this.current(gen, root)) {
           this.worktreesBusy = false;
-          if (this.worktreesAgain) { this.worktreesAgain = false; this.loadWorktrees(cx, true); }
+          this.worktreesPace.duration = Date.now() - this.worktreesStart;
+          if (this.worktreesAgain) {
+            const now = this.worktreesAgainNow;
+            this.worktreesAgain = false; this.worktreesAgainNow = false;
+            if (now) this.loadWorktrees(cx, true);
+            else this.queueWorktrees(cx);
+          }
         }
       }
     });
@@ -3524,16 +3760,9 @@ export default class Gitstave extends View {
     this.fileHistory = null;
     cx.notify();
     if (!this.repo) return;
-    if (view === "stashes") {
-      // Tab entry refreshes the stack: the watcher keeps it fresh only
-      // while the tab is shown, and a stale flag means another terminal
-      // moved the stack since the tab was last seen.
-      this.refreshStashes(cx);
-      return;
-    }
-    if (view === "history" && !this.history.loaded) cx.spawn(async (cx) => this.refreshHistory(cx, { refresh: true, quiet: false }));
-    if (view === "changes" && !this.changes.loaded) cx.spawn(async (cx) => this.refreshChanges(cx, { refresh: true, initial: true, quiet: false }));
-    else if (view === "changes") this.queueChanges(cx, true);
+    // Entering reads the tab at once: the stack (the watcher keeps it fresh
+    // only while shown), the refs, or Changes with its open diff.
+    this.enterTab(cx);
   }
 
   refreshAll(cx) {

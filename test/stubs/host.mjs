@@ -1,8 +1,11 @@
 // The slice of Herdr's API the history fixtures need: exec, backed by a real
 // git child process in the requested folder.
 import { execFile } from "node:child_process";
+import { readFile } from "node:fs/promises";
 
 export function exec(command, args = [], options = {}) {
+  // A test may count real processes by setting this list.
+  globalThis.__gcExecLog?.push([command, ...args]);
   return new Promise((resolve, reject) => {
     execFile(command, args, {
       cwd: options.cwd,
@@ -32,4 +35,17 @@ export function window() {
 // WatchManager.dispatch directly and never start a real folder watch.
 export function watchFolder() {
   throw new Error("watchFolder is not stubbed for fixtures");
+}
+
+// Like the host: the text of a file, null when the file or its folder is missing.
+// Any other failure rejects.
+export async function readTextFile(path) {
+  const failing = globalThis.__gcReadFail?.(path);
+  if (failing) throw new Error(failing);
+  try {
+    return await readFile(path, "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return null;
+    throw error;
+  }
 }

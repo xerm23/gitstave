@@ -969,7 +969,8 @@ test("pair preview survives a ref refresh, returns to the To commit's own parent
     assert.equal(client.history.pair, null);
     clickRow(client, host, 90, { control: true });
     await host.settle();
-    backend.pageSize = 20;
+    // The commit left the history, so the refresh no longer lists it either.
+    backend.total = 90;
     backend.signatureVersion++;
     backend.unavailable = [hash(90)];
     await client.refreshHistory(host.cx);

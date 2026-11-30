@@ -32,27 +32,40 @@ export async function resolveRepo(root) {
 
 export function listWorktrees(root) {
   const c = ctl();
-  return Promise.resolve([{
-    path: root, branch: "main", head: hash(c.total - 1), name: "fixture",
+  return Promise.resolve(c.worktreesGate?.()).then(() => [{
+    path: root, branch: "main", head: hash(c.total - 1), name: c.worktreeName ?? "fixture",
     current: true, locked: null, prunable: null, bare: false, detached: false,
   }]);
 }
 
-export async function historySnapshot(repo, scope) {
+export async function historySnapshot(repo, scope, options = {}) {
   const c = ctl();
   c.snapshotCalls++;
   await sleep(c.snapshotDelay ?? 0);
-  const commits = commitsBetween(0, Math.min(c.pageSize, c.total));
+  if (c.snapshotGate) await c.snapshotGate();
+  const signature = ["v1", scope, "main", hash(c.total - 1), `r${c.signatureVersion}`].join("\0");
+  (c.snapshotOptions ??= []).push({ known: options?.known ?? null, count: options?.count ?? null });
+  // Same as the real module: a matching signature answers without a page.
+  if (typeof options?.known === "string" && options.known === signature) {
+    return { unchanged: true, head: hash(c.total - 1), branch: "main", signature };
+  }
+  const count = Math.floor(Number(options?.count));
+  const first = count > c.pageSize ? Math.min(2000, count) : c.pageSize;
+  const commits = commitsBetween(0, Math.min(first, c.total));
   return {
     scope, root: repo.root, commonDir: repo.commonDir,
     head: hash(c.total - 1), branch: "main", refs: [], tips: [hash(c.total - 1)],
     // The reference signature is what the controller uses to decide whether a
     // refresh is the same fixed view.
-    signature: ["v1", scope, "main", hash(c.total - 1), `r${c.signatureVersion}`].join("\0"),
+    signature,
     pageSize: c.pageSize, empty: false,
     commits, rows: rowsFor(commits), width: 1,
     nextLanes: { width: 1, lanes: [] }, nextOffset: commits.length,
     hasMore: c.total > commits.length,
+    // Same as the real module: a longer first read names its first page.
+    ...(commits.length > c.pageSize ? {
+      firstPage: { count: c.pageSize, width: 1, nextLanes: { width: 1, lanes: [] }, nextOffset: c.pageSize, hasMore: true },
+    } : {}),
   };
 }
 
@@ -96,9 +109,9 @@ export async function commitDetails(repo, sha, parent) {
   };
 }
 
-export async function commitDiff(repo, sha, parent, file) {
+export async function commitDiff(repo, sha, parent, file, options = {}) {
   const c = ctl();
-  (c.diffCalls ??= []).push({ sha, parent: parent ?? null });
+  (c.diffCalls ??= []).push({ sha, parent: parent ?? null, parents: options?.parents ?? null });
   await sleep(c.diffDelay ?? 0);
   return c.diffResult ?? { path: file?.path ?? "", rows: [], text: "", add: 0, del: 0 };
 }

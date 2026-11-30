@@ -50,7 +50,9 @@
 //
 // Review (readChanges -> writeChanges):
 //   { version: 1, root, gitDir, head, staged, keys: string[] }
-//   `head` and `staged` (a fingerprint of the index against HEAD) must still
+//   `head` and `staged` (a plain string built from HEAD and the index side of
+//   the staged and unmerged status records; it can be long, so it is kept out
+//   of the persisted cache and a review restored from it is always stale) must still
 //   match, and each acted-on row must still be present, or the write is refused
 //   as stale so the person can look again. Pass null only when the caller has
 //   no reviewed selection to protect. Working-tree content is deliberately not
@@ -58,7 +60,9 @@
 //   refreshes the open preview on its own; hashing every untracked file merely
 //   to list status would cost more than it protects.
 //
-// Diff (changeDiff):
+// Diff (changeDiff): one `diff --numstat --patch` process for a text file, run
+// with core.bigFileThreshold=1 MiB so Git itself withholds the patch of any
+// bigger side (it then reads as binary and the numstat-then-patch path runs).
 //   {
 //     key, side, path, origPath,
 //     kind: "text" | "binary" | "oversized" | "empty",
@@ -121,7 +125,7 @@
 //   bytes and line endings, skipping paths already ignored, and reporting
 //   paths a nested ignore file keeps visible after the write.
 import { git } from "./git.js";
-import { appHome } from "herdr";
+import { appHome, readTextFile } from "herdr";
 // The one filesystem touch in this layer: the rebuilt patch has to reach
 // `git apply` as a file, since Herdr's exec takes no stdin. The host's
 // filesystem sandbox grants exactly one write root for it — the mod's own
@@ -201,18 +205,6 @@ function gitMessage(result) {
   return firstLine(result?.stderr) || firstLine(result?.stdout) || `git exited with code ${result?.code ?? "?"}`;
 }
 
-// A 64-bit FNV-1a digest of a string, hex. Only compares snapshots taken by
-// this module, so a fast non-cryptographic hash is enough.
-function digest(text) {
-  let hash = 0xcbf29ce484222325n;
-  const prime = 0x100000001b3n;
-  for (let i = 0; i < text.length; i++) {
-    hash ^= BigInt(text.charCodeAt(i));
-    hash = (hash * prime) & 0xffffffffffffffffn;
-  }
-  return hash.toString(16).padStart(16, "0");
-}
-
 // Splits a porcelain record into `count` single-space fields followed by the
 // rest (the path), because a path may contain spaces.
 function splitFields(record, count) {
@@ -270,6 +262,7 @@ export function parseStatus(text) {
   const result = {
     head: null, branch: null, detached: false, unborn: true,
     upstream: null, ahead: 0, behind: 0, entries: [],
+    index: [], // the index side of staged and unmerged records, for stagedFingerprint
   };
   const fields = text.split("\0");
   for (let i = 0; i < fields.length; i++) {
@@ -329,6 +322,20 @@ export function parseStatus(text) {
       }
       const indexCode = xy[0] ?? ".";
       const worktreeCode = xy[1] ?? ".";
+      if (indexCode !== "." && indexCode !== " ") {
+        // Mode and id columns, no worktree ones. A rename moves its HEAD side
+        // to the source path, so it is written as the delete and add that
+        // `diff --no-renames` shows; a copy leaves its source alone.
+        const mH = parts[3], hH = parts[6];
+        if (indexCode === "R") {
+          result.index.push(`D ${mH} 000000 ${hH} ${"0".repeat(hI.length)} ${origPath}\0`);
+          result.index.push(`A 000000 ${mI} ${"0".repeat(hI.length)} ${hI} ${path}\0`);
+        } else if (indexCode === "C") {
+          result.index.push(`A 000000 ${mI} ${"0".repeat(hI.length)} ${hI} ${path}\0`);
+        } else {
+          result.index.push(`${indexCode} ${mH} ${mI} ${hH} ${hI} ${path}\0`);
+        }
+      }
       // Only the intent-to-add shape, "1 .A N...", has no index side. The N
       // flag also rides on ordinary added and deleted worktree entries.
       const intentToAdd = indexCode === "." && worktreeCode === "A" && sub.includes("N");
@@ -376,6 +383,7 @@ export function parseStatus(text) {
       const sub = parts[2] ?? "...";
       const h1 = parts[7], h2 = parts[8], h3 = parts[9];
       const path = parts[10];
+      result.index.push(`u ${xy} ${parts[3]} ${parts[4]} ${parts[5]} ${h1} ${h2} ${h3} ${path}\0`);
       result.entries.push(makeEntry({
         key: `conflict:${path}`,
         group: "conflict",
@@ -399,16 +407,15 @@ export function parseStatus(text) {
   return result;
 }
 
-// A fingerprint of what a commit would record: HEAD plus the staged diff. A
-// conflict leaves an unmerged index that `git diff --cached` still prints, so
-// this also notices conflict resolutions. Falls back to the index entries if
-// that diff cannot be read.
-async function stagedFingerprint(root, head) {
-  const raw = await git(root, [...READ, LITERAL, "diff", "--cached", "--raw", "-z", "--no-renames"]);
-  if (raw.code === 0) return digest(`${head ?? "(unborn)"}\n${raw.stdout}`);
-  const list = await git(root, [...READ, "ls-files", "--stage", "-z"]);
-  if (list.code !== 0) throw new Error(`git index read failed: ${gitMessage(list)}`);
-  return digest(`${head ?? "(unborn)"}\n${list.stdout}`);
+// A fingerprint of what a commit would record: HEAD plus the index side of
+// every staged and unmerged record, as one plain string built from the status
+// output (no process, no hashing). Worktree columns, submodule dirty flags and
+// untracked files are left out, so an unstaged edit never makes a review stale.
+// The records come from parseStatus. Renames and copies are written as the
+// delete and add `diff --cached --no-renames` shows, and the records are
+// sorted, so rename pairing cannot change the token.
+function stagedFingerprint(head, records) {
+  return `${head ?? "(unborn)"}\n${[...records].sort().join("")}`;
 }
 
 // ---- partial writes ----------------------------------------------------------
@@ -529,16 +536,14 @@ export function filterPatch(text, picked, contextSide) {
 
 // ---- operations ------------------------------------------------------------
 
-async function refPresent(root, ref) {
-  const result = await git(root, ["rev-parse", "--verify", "--quiet", ref]);
-  return result.code === 0;
-}
-
-// Existence probe for state files inside the worktree's Git directory
-// (hash-object is happy to read a file there and fails when it is absent).
-async function filePresent(root, file) {
-  const result = await git(root, ["hash-object", "--no-filters", "--", file]);
-  return result.code === 0;
+// A state file in the worktree's own Git directory is present when it reads
+// at all, empty or not; the host answers null for a missing file or folder.
+// A read that fails (a branch name that is not UTF-8, a file over 1 MiB, a
+// lock) means something is there, so it counts as present: hiding an
+// operation would let a commit conclude it.
+function stateFile(dir, root, rest) {
+  const base = /^([a-zA-Z]:)?[\\/]/.test(dir) ? dir : joinInside(root, dir);
+  return readTextFile(joinInside(base, rest)).then((text) => text !== null, () => true);
 }
 
 /**
@@ -548,24 +553,21 @@ async function filePresent(root, file) {
 export async function detectOperation(repo) {
   const root = rootOf(repo);
   const dir = gitDirOf(repo);
-  const probes = await Promise.all([
-    refPresent(root, "MERGE_HEAD").then((yes) => ["merge", yes]).catch(() => ["merge", false]),
-    refPresent(root, "CHERRY_PICK_HEAD").then((yes) => ["cherry-pick", yes]).catch(() => ["cherry-pick", false]),
-    refPresent(root, "REVERT_HEAD").then((yes) => ["revert", yes]).catch(() => ["revert", false]),
-    filePresent(root, joinInside(dir, "rebase-merge/head-name")).then((yes) => ["rebase", yes]).catch(() => ["rebase", false]),
-    filePresent(root, joinInside(dir, "rebase-apply/next")).then((yes) => ["apply", yes]).catch(() => ["apply", false]),
+  const [merge, pick, revert, rebase, apply, applying] = await Promise.all([
+    stateFile(dir, root, "MERGE_HEAD"),
+    stateFile(dir, root, "CHERRY_PICK_HEAD"),
+    stateFile(dir, root, "REVERT_HEAD"),
+    stateFile(dir, root, "rebase-merge/head-name"),
+    stateFile(dir, root, "rebase-apply/next"),
+    stateFile(dir, root, "rebase-apply/applying"),
   ]);
-  const found = new Set(probes.filter(([, yes]) => yes).map(([name]) => name));
   const operation = (name) => ({ name, label: OPERATION_LABELS[name] ?? `a ${name}` });
-  if (found.has("merge")) return operation("merge");
-  if (found.has("rebase")) return operation("rebase");
-  if (found.has("cherry-pick")) return operation("cherry-pick");
-  if (found.has("revert")) return operation("revert");
-  if (found.has("apply")) {
-    // `git am` and `git rebase --apply` share the directory; `applying` marks am.
-    const applying = await filePresent(root, joinInside(dir, "rebase-apply/applying")).catch(() => false);
-    return operation(applying ? "am" : "rebase");
-  }
+  if (merge) return operation("merge");
+  if (rebase) return operation("rebase");
+  if (pick) return operation("cherry-pick");
+  if (revert) return operation("revert");
+  // `git am` and `git rebase --apply` share the directory; `applying` marks am.
+  if (apply) return operation(applying ? "am" : "rebase");
   return null;
 }
 
@@ -583,13 +585,13 @@ export async function readChanges(repo) {
 
   const [statusResult, operation] = await Promise.all([
     git(root, STATUS_ARGS),
-    detectOperation(repo).catch(() => null),
+    detectOperation(repo),
   ]);
   if (statusResult.code !== 0) {
     throw new Error(`git status failed: ${gitMessage(statusResult)}`);
   }
   const parsed = parseStatus(statusResult.stdout);
-  const staged = await stagedFingerprint(root, parsed.head);
+  const staged = stagedFingerprint(parsed.head, parsed.index);
 
   const groups = { unstaged: [], staged: [], conflicts: [] };
   for (const entry of parsed.entries) {
@@ -673,6 +675,44 @@ function diffBase(root, extra) {
   return git(root, [...READ, LITERAL, "-c", "core.quotePath=false", "diff", ...extra]);
 }
 
+// The counts of a plain (not -z) numstat: one "added<TAB>removed<TAB>path" line
+// per file, "-" for binary. Null when any line is not that shape.
+function countRows(text) {
+  const rows = [];
+  for (const line of text.split("\n")) {
+    if (!line) continue;
+    const m = /^(\d+|-)\t(\d+|-)\t/.exec(line);
+    if (!m) return null;
+    rows.push(numstatRow(m[1] === "-" ? null : Number(m[1]), m[2] === "-" ? null : Number(m[2]), ""));
+  }
+  return rows;
+}
+
+// Files over this many bytes (on disk, in the index or in HEAD) are binary to
+// Git while the combined read below runs, so it can never print a patch for
+// them; that read then hands over to the two-step path.
+const SMALL_FILE = 1024 * 1024;
+
+// The numstat and the patch of a tracked or untracked file in ONE process.
+// Safe only because core.bigFileThreshold makes Git itself withhold the patch
+// of any side over SMALL_FILE, so the output is bounded by two small blobs
+// (the preflight's job in the two-step path). Returns {code, numstat, patch},
+// or null when the output isn't the expected "numstat, then the patch from its
+// first `diff --git`" shape, so the caller runs the two-step path. Numstat is
+// read without -z: Git quotes a path holding a newline or tab, so no record
+// can contain the patch's first line, and only the counts are used.
+async function combinedDiff(root, args, expected) {
+  const result = await git(root, [...READ, LITERAL, "-c", "core.quotePath=false", "-c", `core.bigFileThreshold=${SMALL_FILE}`,
+    "diff", "--numstat", "--patch", ...args]);
+  if (!expected.includes(result.code)) return null;
+  const out = result.stdout;
+  if (!out) return { numstat: "", patch: "" };
+  const at = out.startsWith("diff --git ") ? 0 : out.indexOf("\ndiff --git ");
+  if (at < 0) return null;
+  const cut = at === 0 ? 0 : at + 1;
+  return { numstat: out.slice(0, cut), patch: out.slice(cut) };
+}
+
 function pathsOf(entry) {
   const paths = [];
   if (typeof entry.path === "string" && entry.path) paths.push(entry.path);
@@ -715,19 +755,32 @@ export async function changeDiff(repo, entry) {
   const untracked = Boolean(entry.untracked) || (side === "unstaged" && entry.code === "?");
   let added = 0;
   let removed = 0;
+  // --no-index exits 1 when the files differ, which is the normal case here.
+  const expected = untracked ? [0, 1] : [0];
+  let rows = null;
+  let combined = null;
   if (!entry.unmerged) {
-    const args = untracked
-      ? ["--no-index", "--numstat", "-z", "--", NULL_DEVICE, ...paths]
-      : side === "staged"
-        ? ["--cached", "--find-renames", "--numstat", "-z", "--", ...paths]
-        : ["--find-renames", "--numstat", "-z", "--", ...paths];
-    const numstat = await diffBase(root, args);
-    // --no-index exits 1 when the files differ, which is the normal case here.
-    const expected = untracked ? [0, 1] : [0];
-    if (!expected.includes(numstat.code)) {
-      return { ...base, kind: "empty", note: gitMessage(numstat) };
+    // One process for numstat and patch. A binary (or over-1-MiB) answer, an
+    // error or an unexpected shape drops to the two commands, unchanged.
+    const where = untracked ? ["--no-index", "--", NULL_DEVICE, ...paths]
+      : side === "staged" ? ["--cached", "--find-renames", "--", ...paths] : ["--find-renames", "--", ...paths];
+    combined = await combinedDiff(root, where, expected);
+    rows = combined ? countRows(combined.numstat) : null;
+    if (!rows || rows.some((row) => row.added === null || row.removed === null)) { combined = null; rows = null; }
+  }
+  if (!entry.unmerged) {
+    if (!rows) {
+      const args = untracked
+        ? ["--no-index", "--numstat", "-z", "--", NULL_DEVICE, ...paths]
+        : side === "staged"
+          ? ["--cached", "--find-renames", "--numstat", "-z", "--", ...paths]
+          : ["--find-renames", "--numstat", "-z", "--", ...paths];
+      const numstat = await diffBase(root, args);
+      if (!expected.includes(numstat.code)) {
+        return { ...base, kind: "empty", note: gitMessage(numstat) };
+      }
+      rows = parseNumstat(numstat.stdout);
     }
-    const rows = parseNumstat(numstat.stdout);
     const binary = rows.some((row) => row.added === null || row.removed === null);
     added = rows.reduce((sum, row) => sum + (row.added ?? 0), 0);
     removed = rows.reduce((sum, row) => sum + (row.removed ?? 0), 0);
@@ -744,7 +797,9 @@ export async function changeDiff(repo, entry) {
   }
 
   let patch;
-  if (untracked) {
+  if (combined) {
+    patch = { code: 0, stdout: combined.patch };
+  } else if (untracked) {
     patch = await diffBase(root, ["--no-index", "--", NULL_DEVICE, ...paths]);
     if (patch.code !== 0 && patch.code !== 1) {
       return { ...base, kind: "empty", added, removed, note: gitMessage(patch) };

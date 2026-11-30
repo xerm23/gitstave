@@ -217,10 +217,22 @@ export function putHistory(commonDir, root, scope, state) {
   for (const key of keys.slice(0, Math.max(0, keys.length - 2))) s.history.delete(key);
   persistLatest();
   // The first page is the bootstrap copy; appending pages only grows memory.
-  const bootstrappable = (state.commits?.length ?? 0) <= MAX_BOOTSTRAP_COMMITS
-    && (state.nextOffset ?? state.commits?.length ?? 0) <= MAX_BOOTSTRAP_COMMITS;
+  // A snapshot read with a longer first page names where its first page ends:
+  // that page is what gets persisted, in the state and in its snapshot copy.
+  const fp = state.snapshot?.firstPage;
+  let stored = sharedState;
+  if (fp && (state.commits?.length ?? 0) >= fp.count) {
+    const first = {
+      commits: state.commits.slice(0, fp.count), rows: state.rows.slice(0, fp.count), width: fp.width,
+      nextLanes: fp.nextLanes, nextOffset: fp.nextOffset, hasMore: fp.hasMore,
+    };
+    const { firstPage, ...snapshot } = state.snapshot;
+    stored = { ...sharedState, ...first, snapshot: { ...snapshot, ...first } };
+  }
+  const bootstrappable = (stored.commits?.length ?? 0) <= MAX_BOOTSTRAP_COMMITS
+    && (stored.nextOffset ?? stored.commits?.length ?? 0) <= MAX_BOOTSTRAP_COMMITS;
   if (bootstrappable) {
-    lsSet(`history.${hash(entryKey)}`, { key: entryKey, commonDir, scope, signature, at: Date.now(), state: sharedState });
+    lsSet(`history.${hash(entryKey)}`, { key: entryKey, commonDir, scope, signature, at: Date.now(), state: stored });
   }
   touch(root);
 }
