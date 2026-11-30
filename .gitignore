@@ -1,0 +1,5 @@
+/deploy.ps1
+gpui-kit.d.ts
+herdr.d.ts
+/.patches/
+node_modules/

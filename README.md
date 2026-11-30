@@ -2,9 +2,15 @@
 
 Gitstave is a Herdr Git client for browsing commit history, switching worktrees, and staging and committing local changes. Open **Gitstave: History** or **Gitstave: Local Changes** from the Herdr command palette.
 
+## Installation
+
+Copy the runtime files (the root JavaScript files, `mod.json`, `gpui-shell.json`, `icons/`, and `ui/`) into `mods/gitstave` under the Herdr app home. Herdr uses `~/.config/herdr-app` by default and honors `HERDR_APP_HOME`.
+
+If you have the local PowerShell deploy script, run `./deploy.ps1` from this checkout. Use `-HerdrAppHome` to target a specific installation or `-WhatIf` to preview the files. Deployment copies the source manifest over the installed `mod.json`, including its settings.
+
 ## File icons
 
-The Local Changes rows show each file's icon on the left of its name. With the [Better Icons](../better-icons) mod installed, they are its Material Icon Theme pictures, in their light or dark set to match Gitstave's palette; without it, each row falls back to Gitstave's own tinted glyph. Installing, updating or removing Better Icons takes effect without restarting Gitstave.
+The Local Changes rows show each file's icon on the left of its name. With the Better Icons mod installed, they are its Material Icon Theme pictures, in their light or dark set to match Gitstave's palette; without it, each row falls back to Gitstave's own tinted glyph. Installing, updating or removing Better Icons takes effect without restarting Gitstave.
 
 ## Folder grouping
 

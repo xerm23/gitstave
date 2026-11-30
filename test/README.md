@@ -3,7 +3,7 @@
 The checks drive the real Git CLI through disposable repositories and map the
 mod's `herdr` import to a small host that runs `git` with `execFile`.
 
-From `mods/gitstave`:
+From the repository root:
 
 ```sh
 node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/details.test.js test/history.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs
