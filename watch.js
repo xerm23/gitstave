@@ -6,7 +6,9 @@
 // working-tree paths are ignored. Another checkout's `worktrees/` folder below
 // the common directory is sorted by path: only its identity files and HEAD
 // wake the refs and worktree sets; an index or operation file there (a
-// sibling's `git add`) wakes nothing.
+// sibling's `git add`) wakes nothing, and neither do directory reports — a
+// bare entry name or a bare ref folder — because a real change always
+// reports the file itself.
 import { watchFolder } from "herdr";
 
 // Windows watchers may hand out verbatim names — \\?\C:\... or \\?\UNC\server\... —
@@ -23,15 +25,26 @@ const norm = (p) => plain(String(p ?? "").replace(/\\/g, "/").replace(/\/+$/, ""
 const lower = (p) => norm(p).toLowerCase();
 
 const GIT_NOISE = /^(objects|lfs|logs|hooks|modules)(\/|$)/i;
-const REF = /^(HEAD|packed-refs|refs\/)/i;
+// A loose or packed ref, or the lock a replace writes first. A bare
+// directory name below refs — `refs` itself, `refs/heads`, `refs/remotes`,
+// `refs/tags` — is not a ref change: every ref write also reports the ref
+// file, while Windows persists directory mtimes lazily, so a bare
+// `refs/heads` report can surface in any later batch (recorded in a
+// sibling's first `git add`, long after the branch was created). The folder
+// names wake nothing; anything deeper below refs/ is taken to be the ref.
+const REF = /^(HEAD|packed-refs|refs\/.+)/i;
+const REF_FOLDER = /^refs\/(heads|remotes|tags)$/i;
 const OPERATION = /^(MERGE_HEAD|CHERRY_PICK_HEAD|REVERT_HEAD|BISECT_LOG|sequencer\/|rebase-merge\/|rebase-apply\/)/i;
 const META = /^(config$|HEAD$|packed-refs$)/i;
 // Another checkout's administrative folder below the common directory. Its
-// entry, identity files and HEAD are this repository's refs and meta; the
-// rest inside — an index write, its logs, an operation file — is that
-// checkout's own state (a linked checkout's own folder is watched separately
-// as `git`). A report naming only the `worktrees` folder cannot be sorted,
-// so it refreshes both.
+// identity files (gitdir, locked) and its HEAD are this repository's refs and
+// meta; the rest inside — an index write, its logs, an operation file — is
+// that checkout's own state (a linked checkout's own folder is watched
+// separately as `git`). The bare entry name is a directory report: every
+// write inside moves the directory's mtime, and Windows flushes directory
+// mtimes late, so one travels with a sibling's `git add` and wakes nothing.
+// A report naming only the `worktrees` folder cannot be sorted, so it
+// refreshes both.
 const WT_ENTRY = /^worktrees\/([^/]+)(?:\/(.*))?$/i;
 // A stash push or drop touches both of these: the ref the stack hangs from
 // and the reflog that numbers it. `logs/` is Git noise for every other ref,
@@ -113,13 +126,18 @@ export class WatchManager {
       const wt = WT_ENTRY.exec(rel);
       if (wt) {
         // Replacing HEAD writes HEAD.lock first and renames it over HEAD;
-        // the watcher may report either name, so both wake the same sets.
+        // recordings show the watcher may report only the lock name, so both
+        // wake the same sets. An entry appearing or going reports its
+        // identity files and HEAD, and the `worktrees` folder above them, so
+        // the bare entry name itself wakes nothing: a sibling's index or
+        // operation write moves the same directory mtime.
         const below = wt[2] ?? "";
-        if (!below || below === "head" || below === "head.lock" || below === "gitdir" || below === "locked") refs = meta = true;
+        if (below === "head" || below === "head.lock" || below === "gitdir" || below === "locked") refs = meta = true;
         continue;
       }
       if (GIT_NOISE.test(rel)) continue;
       if (rel === "index" || rel === "info/exclude" || OPERATION.test(rel)) { index = true; continue; }
+      if (REF_FOLDER.test(rel)) continue;
       if (REF.test(rel)) { refs = true; meta = meta || META.test(rel); continue; }
       if (META.test(rel)) meta = true;
     }

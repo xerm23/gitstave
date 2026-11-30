@@ -87,17 +87,25 @@ node --test test/diff-rows.test.mjs test/cache.test.mjs
   and compared first, reports `unknown` when nothing landed, and resolves as
   complete when the ref moved behind the rejection (a slow `post-receive` on
   the remote).
-- `watch.test.mjs`: the dispatch layer. It drives `WatchManager.dispatch`
-  directly with the path spellings Windows delivers — verbatim drive
-  (`//?/C:/...`) and UNC (`//?/UNC/server/share/...`) names folding onto
-  plain-spelled roots and vice versa, in both directions — so branch and stash
-  events still land, the root-overflow event still fires everything, events
-  under unrelated roots stay silent, and POSIX and plain paths are untouched.
-  It also covers the `worktrees/` filter: a sibling checkout's index, logs and
-  operation files wake nothing from the main or a linked checkout's watches,
-  while its HEAD (or the HEAD.lock a replace writes first), its gitdir,
-  locked, the entry itself and a report naming only the `worktrees` folder
-  wake refs and meta. Pure dispatch: no folder watch is started.
+- `watch.test.mjs`: the dispatch layer, plus one live check. It drives
+  `WatchManager.dispatch` directly with the path spellings Windows delivers —
+  verbatim drive (`//?/C:/...`) and UNC (`//?/UNC/server/share/...`) names
+  folding onto plain-spelled roots and vice versa, in both directions — so
+  branch and stash events still land, the root-overflow event still fires
+  everything, events under unrelated roots stay silent, and POSIX and plain
+  paths are untouched. It also covers the `worktrees/` filter: a sibling
+  checkout's index, logs and operation files wake nothing from the main or a
+  linked checkout's watches, while its HEAD (or the HEAD.lock a replace
+  writes first), its gitdir, its locked and a report naming only the
+  `worktrees` folder wake refs and meta; the bare entry name and the bare
+  ref folders (`refs/heads` and its kin) are directory reports — Windows
+  flushes directory mtimes late, so one travels with a sibling's `git add` —
+  and wake nothing, since a real change always reports the file itself. The
+  recorded real Windows sequences (sibling add, commit, switch and rebase;
+  worktree add, lock, unlock, move, remove and prune; the main's own add; a
+  linked checkout's own add and commit) are dispatched whole and one path per
+  batch. One test, Windows and macOS only, runs real Git under a real
+  recursive fs.watch and counts what a sibling's `git add` wakes: nothing.
 - `ui-history.test.js`: the UI layer of the History improvements, on the same
   stub host and controllable backends. Phase 1: the split divider's one-press
   drag clamping at both limits and ending on the first button-less move, the

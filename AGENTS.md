@@ -55,7 +55,7 @@ herdr-app check .
 - `history.js`: read-only paged log with graph lanes, commit details, comparisons, file history.
 - `changes.js`: status, previews and every index, working-tree and commit write.
 - `stashes.js`: the stash stack, built on `changes.js` queues and checks.
-- `watch.js`: turns folder events into changes, refs, meta and stash invalidations, sorting `worktrees/` paths so a sibling checkout's own writes wake nothing.
+- `watch.js`: turns folder events into changes, refs, meta and stash invalidations, sorting `worktrees/` paths so a sibling checkout's own writes wake nothing. Directory reports — a bare entry name, a bare `refs/heads` — wake nothing either: a real change always reports the file itself, and Windows flushes directory mtimes late.
 
 The header comments of `history.js`, `changes.js` and `stashes.js` are the contracts for their data shapes and guarantees. Read them first and keep them in step with the code.
 
