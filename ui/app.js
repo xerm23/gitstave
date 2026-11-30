@@ -20,11 +20,12 @@ import { WatchManager } from "../watch.js";
 import { renderMenu } from "./menu.js";
 import {
   cachedChanges, cachedWorktrees, forgetRepo, hydrate, historySelection, patchChanges, patchHistorySelection,
-  putChanges, putHistory, putWorktrees, rememberRepo, rememberedRepo, sharedHistory, sharedHistoryFor,
+  putChanges, putHistory, putWorktrees, rememberRepo, rememberedRepo, sharedHistory, sharedHistoryFor, sweepStorage,
 } from "./cache.js";
 import { actionButton, branchBadge, chip, emptyState, metricText, tab } from "./chrome.js";
 import { laneColor } from "./lanes.js";
 import { renderHistory } from "./history-view.js";
+import { heldView } from "./held.js";
 import { ROW, DETAIL_DIVIDER_H, DETAIL_MIN_H, GRAPH_MIN_ROWS, HISTORY_CHROME_H } from "./history-view.js";
 import { renderChanges, DIFF_ROW, DIFF_BUTTON_RIGHT, DIFF_BUTTON_GAP, DIFF_BUTTON_H, DIFF_BUTTON_TOP_PAD } from "./changes-view.js";
 import { renderStashes } from "./stashes-view.js";
@@ -266,6 +267,9 @@ export default class Gitstave extends View {
     this.worktrees = []; this.worktreesOpen = false; this.worktreesBusy = false; this.worktreesAgain = false; this.worktreesSeq = 0; this.worktreesStart = 0;
     this.remoteOpen = false; this.remoteBusy = null;
     this.history = freshHistory(); this.changes = freshChanges();
+    // The graph that stays on screen until the next one has loaded, and the
+    // top row each repository and scope was left at (see holdHistory).
+    this.heldHistory = null; this.historyTops = new Map();
     this.historyBusy = false; this.historyAgain = false; this.historySeq = 0;
     this.changesBusy = false; this.changesAgain = false; this.changesAgainDirty = false; this.changesSeq = 0;
     this.historyStart = 0; this.changesStart = 0; this.stashSeq = 0; this.stashStart = 0;
@@ -421,6 +425,8 @@ export default class Gitstave extends View {
     this.space = this.spaceContext();
     const path = this.space.machine ? null : props()?.folder || this.space.path;
     const primed = this.bootstrap(path);
+    // A full store refuses every write, so make room before the first one.
+    sweepStorage();
     this.openPath(cx, path, { initial: true, primed });
     if (primed) this.primeCached(cx);
     cx.timer.every(HOUSEKEEP_MS, (cx) => this.housekeeping(cx));
@@ -438,6 +444,7 @@ export default class Gitstave extends View {
       this.pumpDeco(cx);
       this.watchVisibility(cx);
       this.poll(cx);
+      sweepStorage();
     });
     cx.spawn(async () => {
       for (;;) {
@@ -596,6 +603,7 @@ export default class Gitstave extends View {
       this.commitError = null;
       this.resetViewLocalState();
       this.watch.cancel();
+      this.holdHistory();
       this.history = freshHistory(); this.changes = freshChanges();
       this.changesFingerprint = ""; this.changesRoot = null;
       this.worktrees = [];
@@ -609,6 +617,7 @@ export default class Gitstave extends View {
     if (!keep) this.pane = "list";
     if (!path) {
       this.resolving = false;
+      this.heldHistory = null;
       this.folderProblem = { path: null, message: this.space.machine
         ? "Choose a local repository to browse this space." : "Focus a terminal in a folder, or choose a repository." };
       cx.notify();
@@ -627,6 +636,7 @@ export default class Gitstave extends View {
         const stale = this.repo?.provisional && this.repo.root;
         if (stale) forgetRepo(stale);
         this.repo = null; this.history = freshHistory(); this.changes = freshChanges();
+        this.heldHistory = null;
         this.changesFingerprint = ""; this.changesRoot = null;
         this.folderProblem = { path, message: this.repoError || `${path} is not inside a Git repository.` };
         cx.notify();
@@ -645,17 +655,17 @@ export default class Gitstave extends View {
     if (!same) this.restoreDraft(repo.root);
     rememberRepo(repo.root, repo);
     if (!same) {
+      this.holdHistory();
       this.history = freshHistory(); this.changes = freshChanges();
       this.moreBusy = false; this.loadingMore = false; this.moreAsked = null; this.moreWanted = false; this.moreFailedAt = 0;
       this.changesFingerprint = ""; this.changesRoot = null;
       this.resetViewLocalState();
-      const shared = this.cachedHistoryFor(repo, repo);
-      if (shared) this.applyHistoryCache(shared, repo.root, repo);
+      this.pane = "list";
+      this.replaceHistory(repo);
       const cachedC = cachedChanges(repo.root);
       if (cachedC) this.applyChangesCache(cachedC, repo.root);
       const cachedW = cachedWorktrees(repo.root);
       if (cachedW) this.worktrees = cachedW.list;
-      this.pane = "list";
     }
     if (!same || !this.watch.started) this.startWatches(cx);
     this.loadActive(cx, { refresh: true, initial: !same || opts.initial || opts.worktree, validate: Boolean(opts.worktree) });
@@ -761,6 +771,7 @@ export default class Gitstave extends View {
     const stuck = (busy, start) => busy && now - start > READ_LIMIT_MS;
     if (stuck(this.historyBusy, this.historyStart)) {
       this.historyBusy = false; this.historyAgain = false; this.historySeq++; this.loading.history = false;
+      this.heldHistory = null;
     }
     if (stuck(this.changesBusy, this.changesStart)) {
       this.changesBusy = false; this.changesAgain = false; this.changesAgainDirty = false; this.changesAgainNow = false; this.changesSeq++; this.loading.changes = false;
@@ -861,7 +872,7 @@ export default class Gitstave extends View {
       // Worktrees, the cached commit's drawer, and a cached changes preview are
       // useful but must not compete with the active view's first rows.
       this.loadWorktrees(cx, false);
-      if (this.history.selected) this.scheduleDetails(cx, true);
+      this.readDrawer(cx);
       if (this.changes.primary) {
         const entry = this.findChangeEntry(this.changes.primary);
         if (entry && (this.view === "changes" || this.changes.diff)) this.openChangeDiff(cx, entry, { initial: true });
@@ -888,8 +899,10 @@ export default class Gitstave extends View {
       // when nothing moved, and a changed one keeps as many commits as showed.
       const prior = this.history.loaded ? this.history.snapshot : null;
       const ours = prior && repo.commonDir && prior.scope === scope && samePath(prior.commonDir, repo.commonDir);
+      const held = this.heldHistory;
       const snapshot = await historySnapshot(repo, scope,
-        ours ? { known: prior.signature, count: this.history.commits.length } : undefined);
+        ours ? { known: prior.signature, count: this.history.commits.length }
+          : this.heldFrom(repo) ? { count: held.history.commits.length } : undefined);
       if (this.historySeq !== seq || !this.current(gen, root) || this.scope !== scope) return;
       if (this.repo && (this.repo.head !== snapshot.head || this.repo.branch !== snapshot.branch)) {
         this.repo = { ...this.repo, head: snapshot.head, branch: snapshot.branch, detached: Boolean(snapshot.head && !snapshot.branch) };
@@ -922,12 +935,13 @@ export default class Gitstave extends View {
       this.metrics.firstUsable = this.metrics.firstUsable ?? this.metrics.firstRows;
       putHistory(repo.commonDir || repo.gitDir, root, scope, this.historyCacheState());
       patchHistorySelection(root, scope, { selected: this.history.selected, parent: this.history.parent });
-      if (this.history.selected) this.scheduleDetails(cx, true);
+      this.readDrawer(cx);
       changed = true;
     } catch (e) {
       if (this.historySeq === seq && this.current(gen, root) && this.scope === scope) {
         this.history.error = String(e?.message ?? e);
         this.history.loaded = true;
+        this.heldHistory = null;
         this.lastMessage = this.history.error;
         changed = true;
       }
@@ -950,6 +964,7 @@ export default class Gitstave extends View {
   applyHistorySnapshot(snapshot) {
     const old = this.history;
     const selected = old.selected;
+    const top = this.heldHistory ? null : this.historyTop();
     // A new snapshot starts its own pagination: a latch left at the previous
     // snapshot's next offset would otherwise block every fetch at the same one.
     // `moreBusy`/`loadingMore` stay with the fetch that owns them; its finally
@@ -967,11 +982,120 @@ export default class Gitstave extends View {
     if (!this.history.pair?.to && this.history.diffKey && this.history.diff && this.history.details?.sha !== selected) {
       this.history.diff = null; this.history.diffKey = null;
     }
+    if (this.heldHistory) this.settleHeld();
+    else this.keepHistoryTop(top);
+  }
+
+  // ---- the held graph ---------------------------------------------------
+  //
+  // Emptying `history` for a switch must not empty the screen. The frame that
+  // was showing is held, and drawn by ui/held.js, until the replacement has
+  // loaded (cached rows, a snapshot or an error) or there is nothing to load.
+  // A second switch before that keeps holding the same frame.
+
+  holdHistory() {
+    const history = this.history;
+    if (!history.commits.length) return;
+    const common = history.snapshot?.commonDir ?? this.repo?.commonDir, top = this.historyTop();
+    if (common) this.historyTops.set(this.topKey(common), top?.hash ?? null);
+    this.heldHistory = { history, scope: this.scope, pane: this.pane, common, root: this.repo?.root, top };
+  }
+
+  topKey(common) { return `${norm(common).toLowerCase()}|${this.scope}`; }
+
+  heldFrom(repo, held = this.heldHistory) {
+    const common = repo?.commonDir || repo?.gitDir;
+    return Boolean(held?.common && common && samePath(held.common, common));
+  }
+
+  // Fills an emptied history for `repo`. The held graph itself carries on when
+  // it shows the same thing: the same checkout, or every ref of the same
+  // repository, where only the HEAD mark differs. The refresh that follows
+  // then replaces it in place. Otherwise the cache, and with neither the held
+  // frame stays up until the read arrives.
+  replaceHistory(repo, hint = repo) {
+    const held = this.heldHistory;
+    if (held && held.scope === this.scope && this.heldFrom(repo)
+      && (this.scope === "all" || samePath(held.root, repo.root))) {
+      const h = held.history;
+      this.history = {
+        ...h, ...this.settledReads(h), error: null,
+        commits: redecorateCommits(h.commits, hint?.head ?? null, hint?.branch ?? null),
+      };
+      if (this.view === "history") this.pane = held.pane;
+      this.heldHistory = null;
+      this.saveHistorySelection();
+      return;
+    }
+    const cached = this.cachedHistoryFor(repo, hint);
+    if (cached) this.applyHistoryCache(cached, repo.root, hint);
+  }
+
+  // The switch dropped the reads in flight for the drawer, so what they were
+  // loading is marked unread: it is read again instead of waited for.
+  settledReads(h) {
+    return {
+      detailsLoading: false, detailsKey: h.detailsLoading ? null : h.detailsKey,
+      compareLoading: false, compareKey: h.compareLoading ? null : h.compareKey,
+      diffLoading: false, diff: h.diffLoading ? null : h.diff, diffKey: h.diffLoading ? null : h.diffKey,
+    };
+  }
+
+  // A replacement has loaded: the held frame goes, and its selection, drawer
+  // and scroll position move over when it is the same repository and the
+  // commits are there. Otherwise the remembered ones of what loaded apply.
+  settleHeld() {
+    const held = this.heldHistory, h = this.history;
+    if (!held) return;
+    this.heldHistory = null;
+    const old = held.history, has = (sha) => this.historyIndex(sha) >= 0;
+    if (this.heldFrom(h.snapshot, held)) {
+      const ends = old.pair ? [old.pair.from, old.pair.to].filter(Boolean) : [old.selected];
+      if (ends.length && ends.every(has)) {
+        Object.assign(h, {
+          selected: old.selected, parent: old.parent, details: old.details, detailsError: old.detailsError,
+          pair: old.pair, compare: old.compare, compareError: old.compareError, ...this.settledReads(old),
+        });
+        if (this.view === "history") this.pane = held.pane;
+      }
+      this.keepHistoryTop(held.top);
+    } else {
+      const index = this.historyIndex(this.historyTops.get(this.topKey(h.snapshot?.commonDir)));
+      try { this.historyScroll.scroll_to_item(Math.max(0, index), "top"); } catch {}
+    }
+    if (!h.selected && !h.pair) {
+      const saved = historySelection(this.repo?.root, this.scope);
+      if (saved?.selected && has(saved.selected)) Object.assign(h, { selected: saved.selected, parent: saved.parent ?? null });
+    }
+  }
+
+  // Reads whatever the drawer shows that is not loaded yet.
+  readDrawer(cx) {
+    if (this.history.pair?.to) { if (!this.history.compareLoading) this.loadComparison(cx); }
+    else if (this.history.selected) this.scheduleDetails(cx, true);
+  }
+
+  // The commit in the list's top row, null at the very top: there new commits
+  // should come into view.
+  historyTop() {
+    let y = 0;
+    try { y = Number(this.historyScroll.offset().y) || 0; } catch {}
+    const index = Math.floor(y / ROW), hash = index > 0 ? this.commitHashAt(index) : null;
+    return hash ? { hash, index } : null;
+  }
+
+  // The scroll offset survives a replacement by itself; it only has to move
+  // when the commit it was showing has.
+  keepHistoryTop(top) {
+    const index = top ? this.historyIndex(top.hash) : -1;
+    if (index < 0 || index === top.index) return;
+    try { this.historyScroll.scroll_to_item(index, "top"); } catch {}
   }
 
   setScope(scope, cx) {
     if (scope === this.scope) { cx.notify(); return; }
     this.saveHistorySelection();
+    this.holdHistory();
     this.scope = scope;
     this.detailsSeq++; this.detailsWait++; this.commitDiffSeq++; this.compareSeq++;
     this.rowMenu = null;
@@ -983,9 +1107,12 @@ export default class Gitstave extends View {
     this.moreBusy = false; this.loadingMore = false; this.moreAsked = null; this.moreWanted = false; this.moreFailedAt = 0;
     const root = this.repo?.root;
     const shared = root && this.repo ? this.cachedHistoryFor(this.repo, this.repo) : null;
-    if (shared) this.applyHistoryCache(shared, root, this.repo);
-    else this.history = freshHistory();
     this.pane = "list";
+    this.history = freshHistory();
+    if (shared) {
+      this.applyHistoryCache(shared, root, this.repo);
+      this.readDrawer(cx);
+    }
     cx.notify();
     if (root) cx.spawn(async (cx) => this.refreshHistory(cx, { refresh: true, quiet: Boolean(this.history.commits.length) }));
   }
@@ -1003,6 +1130,7 @@ export default class Gitstave extends View {
       parent: selected && commits.some((c) => c.hash === selected) ? parent : null, loaded: Boolean(cached.snapshot),
     };
     this.metrics.firstCached = this.metrics.firstCached ?? (Date.now() - this.openAt);
+    if (this.history.loaded) this.settleHeld();
   }
 
   historyCacheState() {
@@ -1785,7 +1913,8 @@ export default class Gitstave extends View {
 
   saveHistorySelection() {
     const root = this.repo?.root;
-    if (!root) return;
+    // An emptied history waiting for its read has no selection to remember.
+    if (!root || !this.history.loaded) return;
     patchHistorySelection(root, this.scope, { selected: this.history.selected, parent: this.history.parent });
   }
 
@@ -3740,6 +3869,7 @@ export default class Gitstave extends View {
     this.watch.cancel();
     this.resetLoads();
     this.resetViewLocalState();
+    this.holdHistory();
     const wt = this.worktrees.find((entry) => samePath(entry.path, path));
     const known = rememberedRepo(path);
     const common = known?.commonDir || this.repo?.commonDir || this.repo?.gitDir;
@@ -3751,16 +3881,14 @@ export default class Gitstave extends View {
     this.validated = false;
     this.history = freshHistory(); this.changes = freshChanges();
     this.changesFingerprint = ""; this.changesRoot = null;
-    if (common) {
-      const shared = this.cachedHistoryFor({ commonDir: common, gitDir: hint.gitDir }, hint);
-      if (shared) this.applyHistoryCache(shared, path, hint);
-    }
+    this.pane = "list";
+    if (common) this.replaceHistory({ root: path, commonDir: common, gitDir: hint.gitDir }, hint);
     const cachedC = cachedChanges(path);
     if (cachedC) this.applyChangesCache(cachedC, path);
     const cachedW = cachedWorktrees(path);
     if (cachedW) this.worktrees = cachedW.list ?? this.worktrees;
     this.repoError = null; this.folderProblem = null; this.switchingTo = null; this.resolving = true;
-    this.pane = "list"; this.commitError = null;
+    this.commitError = null;
     cx.notify();
     cx.spawn(async (cx) => {
       let repo = null;
@@ -3772,6 +3900,7 @@ export default class Gitstave extends View {
         this.validated = false; this.repo = null;
         forgetRepo(path);
         this.history = freshHistory(); this.changes = freshChanges();
+        this.heldHistory = null;
         this.folderProblem = { path, message: this.repoError || `${path} could not be opened as a worktree.` };
         cx.notify();
         return;
@@ -4080,6 +4209,7 @@ export default class Gitstave extends View {
   }
 
   body(t, mono, cx) {
+    if (this.view === "history" && this.heldHistory) return renderHistory(heldView(this), t, mono, cx);
     if (this.switchingTo || (this.resolving && !this.repo)) {
       return emptyState(this.switchingTo ? `Opening ${baseName(this.switchingTo)}…` : "Finding repository…", "The cached view appears as soon as the worktree is resolved.", t, { glyph: "folder" });
     }

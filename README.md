@@ -8,6 +8,10 @@ Copy the runtime files (the root JavaScript files, `mod.json`, `gpui-shell.json`
 
 If you have the local PowerShell deploy script, run `./deploy.ps1` from this checkout. Use `-HerdrAppHome` to target a specific installation or `-WhatIf` to preview the files. Deployment copies the source manifest over the installed `mod.json`, including its settings.
 
+## Switching
+
+Gitstave follows the terminal you work in. When it moves to another worktree, space or scope, the graph on screen stays until the next one has been read, and is then replaced at once. Between worktrees of one repository the selected commit, its drawer and the scroll position stay.
+
 ## File icons
 
 The Local Changes rows show each file's icon on the left of its name. With the Better Icons mod installed, they are its Material Icon Theme pictures, in their light or dark set to match Gitstave's palette; without it, each row falls back to Gitstave's own tinted glyph. Installing, updating or removing Better Icons takes effect without restarting Gitstave.

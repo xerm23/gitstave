@@ -246,11 +246,15 @@ export function putHistory(commonDir, root, scope, state) {
   const sharedState = { ...state };
   delete sharedState.selected;
   delete sharedState.parent;
+  // Deleted first: a rewritten entry would otherwise keep its old place in the
+  // map and be evicted below as the oldest, while `latest` still names it.
+  s.history.delete(entryKey);
   s.history.set(entryKey, sharedState);
   s.latest.set(base, { signature, short });
   // Keep only the newest few signatures for this common directory and scope.
   const keys = [...s.history.keys()].filter((key) => key.startsWith(`${base}|`));
   for (const key of keys.slice(0, Math.max(0, keys.length - 2))) s.history.delete(key);
+  s.swept = false;
   persistLatest();
   // The first page is the bootstrap copy; appending pages only grows memory.
   // A snapshot read with a longer first page names where its first page ends:
@@ -273,6 +277,30 @@ export function putHistory(commonDir, root, scope, state) {
     lsSet(`history.${hash(entryKey)}`, { key: entryKey, commonDir, scope, at: Date.now(), state: stored });
   }
   touch(root);
+}
+
+/** Removes saved history entries nothing can load any more: those the map has
+ *  dropped, and everything of another storage version. The host caps the store
+ *  at 8 MB, and at the cap every write fails while each still costs about 15 ms
+ *  of script. A call stops after SWEEP_MS and the next one carries on. */
+const SWEEP_MS = 20;
+export function sweepStorage() {
+  const s = hydrate();
+  if (s.swept) return;
+  try {
+    const live = new Set([...s.history.keys()].map((key) => `${LS}history.${hash(key)}`));
+    const stale = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key?.startsWith(LS) ? key.startsWith(`${LS}history.`) && !live.has(key) : key?.startsWith("gitstave.v")) stale.push(key);
+    }
+    const end = Date.now() + SWEEP_MS;
+    while (stale.length) {
+      localStorage.removeItem(stale.pop());
+      if (Date.now() >= end) break;
+    }
+    s.swept = stale.length === 0;
+  } catch { s.swept = true; }
 }
 
 export function patchHistorySelection(root, scope, patch) {
