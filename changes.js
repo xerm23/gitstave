@@ -25,7 +25,9 @@
 //     unstagedCount: number,        // tracked changes in the working tree
 //     untrackedCount: number,
 //     conflictCount: number,
-//     operation: { name, label } | null,  // merge/rebase/cherry-pick/revert/am in progress
+//     operation: { name, label } | null,  // merge/rebase/cherry-pick/revert/am
+//                                      // in progress ("sequencer" when only
+//                                      // sequencer/todo answers)
 //     canCommit: boolean,
 //     commitBlock: string | null,   // why canCommit is false
 //     review: Review,               // pass back to writeChanges
@@ -77,14 +79,18 @@
 //     ok: boolean,
 //     action: "stage" | "unstage" | "commit" | string,
 //     code: "ok" | "nothing" | "empty" | "stale" | "operation" | "conflict"
-//         | "cancelled" | "invalid" | "git-error" | "commit-failed",
+//         | "cancelled" | "invalid" | "git-error" | "commit-failed" | "unknown",
 //     message: string,              // human-readable; Git's first error line
 //     changes: Changes | null,      // fresh status after either outcome
 //     stderr?: string,
 //   }
 //   A failed commit keeps its draft in the caller: this module never stores the
 //   message, and always refreshes status so hooks or another terminal's edits
-//   are visible.
+//   are visible. `unknown` is the host rejecting the command (a timeout while a
+//   hook runs): the action may have completed behind it, so the fresh
+//   repository state decides between "ok" and "unknown" — never a plain
+//   failure — and the message says Git may still be running; no caller retries
+//   it by itself.
 //
 // Writes
 //
@@ -111,7 +117,9 @@
 //   `git rm --cached` so the working file survives.
 // - Commit refuses while a merge/rebase/cherry-pick/revert/am is in progress or
 //   while conflicts remain, and runs plain `git commit -m`, leaving hooks and
-//   signing exactly as configured. With opts.amend it appends `--amend`
+//   signing exactly as configured. It and the commit actions below pass the
+//   host's maximum timeout (HOOK_TIMEOUT_MS in git.js), since a hook may take
+//   minutes by design. With opts.amend it appends `--amend`
 //   instead: the message always comes from the form (no editor), the tree is
 //   rewritten from the index, and an empty index rewrites only the message.
 // - Discard (action "discard") restores tracked unstaged rows from the index
@@ -124,7 +132,7 @@
 //   untracked path to the worktree's root .gitignore, preserving the file's
 //   bytes and line endings, skipping paths already ignored, and reporting
 //   paths a nested ignore file keeps visible after the write.
-import { git } from "./git.js";
+import { git, HOOK_TIMEOUT_MS } from "./git.js";
 import { appHome, readTextFile } from "herdr";
 // The one filesystem touch in this layer: the rebuilt patch has to reach
 // `git apply` as a file, since Herdr's exec takes no stdin. The host's
@@ -542,33 +550,68 @@ export function filterPatch(text, picked, contextSide) {
 // lock) means something is there, so it counts as present: hiding an
 // operation would let a commit conclude it.
 function stateFile(dir, root, rest) {
-  const base = /^([a-zA-Z]:)?[\\/]/.test(dir) ? dir : joinInside(root, dir);
-  return readTextFile(joinInside(base, rest)).then((text) => text !== null, () => true);
+  return readTextFile(statePath(dir, root, rest)).then((text) => text !== null, () => true);
 }
 
+// A state file's full path: an absolute Git directory is used as is, anything
+// else is read from the root, the way the host is handed relative forms.
+function statePath(dir, root, rest) {
+  const base = /^([a-zA-Z]:)?[\\/]/.test(dir) ? dir : joinInside(root, dir);
+  return joinInside(base, rest);
+}
+
+// The sequencer's todo names the operation when its HEAD files are gone (V3):
+// a cherry-pick or revert whose conflicted step was committed by hand keeps
+// only sequencer/. The first command names it, and a todo that cannot be
+// read — or whose first command is neither pick nor revert — still counts as
+// present, like any other state file, under a name that blocks committing
+// without guessing which of the two it is. One readTextFile, no process.
+async function sequencerOperation(root, dir) {
+  let text;
+  try {
+    text = await readTextFile(statePath(dir, root, "sequencer/todo"));
+  } catch {
+    text = ""; // unreadable, but something is there
+  }
+  if (text === null) return null;
+  for (const line of String(text).split(/\r?\n/)) {
+    const word = line.trim().split(/\s+/)[0];
+    if (!word || word.startsWith("#")) continue;
+    if (word === "pick" || word === "p") return operation("cherry-pick");
+    if (word === "revert") return operation("revert");
+    break;
+  }
+  return { name: "sequencer", label: "a cherry-pick or revert" };
+}
+
+const operation = (name) => ({ name, label: OPERATION_LABELS[name] ?? `a ${name}` });
+
 /**
- * The Git operation currently in progress, or null.
+ * The Git operation currently in progress, or null. Rebase is tested before
+ * merge: a `rebase --rebase-merges` that stops inside a replayed merge has
+ * both state files, and aborting only the merge would leave the rebase
+ * running (V2). When no state file answers, the sequencer's todo still names
+ * a cherry-pick or revert whose conflicted step was committed by hand (V3).
  * @returns {Promise<{name: string, label: string} | null>}
  */
 export async function detectOperation(repo) {
   const root = rootOf(repo);
   const dir = gitDirOf(repo);
-  const [merge, pick, revert, rebase, apply, applying] = await Promise.all([
+  const [rebase, merge, pick, revert, apply, applying] = await Promise.all([
+    stateFile(dir, root, "rebase-merge/head-name"),
     stateFile(dir, root, "MERGE_HEAD"),
     stateFile(dir, root, "CHERRY_PICK_HEAD"),
     stateFile(dir, root, "REVERT_HEAD"),
-    stateFile(dir, root, "rebase-merge/head-name"),
     stateFile(dir, root, "rebase-apply/next"),
     stateFile(dir, root, "rebase-apply/applying"),
   ]);
-  const operation = (name) => ({ name, label: OPERATION_LABELS[name] ?? `a ${name}` });
-  if (merge) return operation("merge");
   if (rebase) return operation("rebase");
+  if (merge) return operation("merge");
   if (pick) return operation("cherry-pick");
   if (revert) return operation("revert");
   // `git am` and `git rebase --apply` share the directory; `applying` marks am.
   if (apply) return operation(applying ? "am" : "rebase");
-  return null;
+  return sequencerOperation(root, dir);
 }
 
 // ---- readChanges -----------------------------------------------------------
@@ -1080,7 +1123,26 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
       }
       // `--amend` with an empty index rewrites only the message: the tree
       // comes back identical, so no staged files are required for it.
-      const commit = await git(root, ["--no-pager", "commit", ...(amend ? ["--amend"] : []), "-m", text]);
+      // Hooks run here (pre-commit, commit-msg, post-commit, signing), so the
+      // host's maximum timeout applies.
+      let commit;
+      try {
+        commit = await git(root, ["--no-pager", "commit", ...(amend ? ["--amend"] : []), "-m", text],
+          { timeout: HOOK_TIMEOUT_MS });
+      } catch {
+        // The host rejected the command — a timeout while a hook still runs,
+        // or the program could not start. The commit may have been made
+        // anyway, and Git may still be running: the fresh repository decides
+        // what is reported, never a plain failure, and with its own code so
+        // no caller retries it by itself.
+        const changes = await refresh(repo);
+        if (changes && (changes.head ?? null) !== (before.head ?? null)) {
+          return writeResult(act, "ok", amend ? "Amended HEAD." : "", changes);
+        }
+        return writeResult(act, "unknown",
+          "The commit result is unknown. Git may still be running — check the repository before trying again.",
+          changes);
+      }
       const changes = await refresh(repo);
       if (commit.code === 0) return writeResult(act, "ok", amend ? "Amended HEAD." : "", changes);
       return writeResult(act, "commit-failed", gitMessage(commit), changes, commit.stderr);
@@ -1357,7 +1419,34 @@ export async function writeCommitAction(repo, action, plan = {}, isCurrent, open
     if (!current()) {
       return writeResult(act, "cancelled", "The worktree is no longer the selected one.", before);
     }
-    const result = await git(root, [...READ, ...args]);
+    // Hooks run here too (post-merge, post-checkout), so the host's maximum
+    // timeout applies.
+    let result;
+    try {
+      result = await git(root, [...READ, ...args], { timeout: HOOK_TIMEOUT_MS });
+    } catch {
+      // The host rejected the command — a timeout while a hook still runs.
+      // The action may have completed behind it and Git may still be
+      // running, so the fresh repository decides: what it proves happened is
+      // reported as done, everything else as "unknown" — never a failure, so
+      // no caller retries it by itself.
+      const changes = await refresh(repo);
+      const head = changes?.head ?? null;
+      const moved = head !== (before.head ?? null);
+      // For a merge, cherry-pick or revert, a moved HEAD with no conflicts
+      // left behind is the action concluded — even if its state files linger,
+      // because the host cut Git mid-hook and it may still be running just
+      // to clean them up. State without a moved HEAD (a stop on conflicts,
+      // half of a checkout or reset) proves nothing, and a branch or tag
+      // cannot be told from HEAD at all: both stay "unknown".
+      const done = Boolean(changes && changes.conflictCount === 0 && (
+        (act === "merge" || act === "cherry-pick" || act === "revert") ? moved
+        : (act === "checkout" || act === "reset") ? head === sha && moved : false));
+      if (done) return writeResult(act, "ok", "", changes);
+      return writeResult(act, "unknown",
+        `The ${act} result is unknown. Git may still be running — check the repository before trying again.`,
+        changes);
+    }
     const changes = await refresh(repo);
     if (result.code === 0) return writeResult(act, "ok", "", changes);
     const message = gitMessage(result);

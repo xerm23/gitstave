@@ -26,8 +26,13 @@ node --test test/diff-rows.test.mjs test/cache.test.mjs
   unborn branch, linked worktree, unusual paths) compares the new token with the
   old `diff --cached --raw` one: new must change whenever old does, and may
   change alone only where noted. Also the process counts, a token-less review
-  refused as stale, and each operation detected and cleared in the main and a
-  linked worktree.
+  refused as stale, each operation detected and cleared in the main and a linked
+  worktree, the detection precedence (rebase before merge, so a `rebase
+  --rebase-merges` stop inside a replayed merge names the rebase, with a real
+  repro of both state files), and a cherry-pick or revert sequence whose
+  conflicted step was committed by hand — only `sequencer/todo` answers then,
+  and its first command names the operation, an unreadable one still blocking
+  commits as "a cherry-pick or revert".
 - `actions.test.mjs` and `stashes.test.mjs` exercise Changes actions and stash
   operations in disposable Git repositories.
 - `ui-held.test.js` draws every frame of a worktree, space or scope switch with delayed reads: the old graph stays until the new one has loaded, with its selection, drawer and scroll position. Also the eviction and sweep of saved graphs.
@@ -43,7 +48,12 @@ node --test test/diff-rows.test.mjs test/cache.test.mjs
   and of merges by mainline, detached checkout with Git's blocking-changes
   error passed through, a conflicted revert reporting its resolvable
   operation state, isCurrent cancellation, queued interactive rebase launch, same-commit branch switches, replaced worktree identities, and a linked worktree whose
-  writes leave the main checkout untouched.
+  writes leave the main checkout untouched. Also commits and commit actions
+  under hooks: a slow pre-commit hook is given the host's maximum timeout,
+  and a command the host rejects (a hook sleeping past a lowered exec cap)
+  is decided from the fresh repository — a commit, merge or checkout that
+  completed reports `ok`, a commit that was not made reports `unknown` with
+  the wording that Git may still be running.
 - `details.test.js`: root and merge comparisons, file paging after the first
   500, literal `[bracket]` paths, rename old/new sides, binary and oversized
   previews, and multi-megabyte single-line preflight.
@@ -71,6 +81,12 @@ node --test test/diff-rows.test.mjs test/cache.test.mjs
   wrong ones ignored), and no patch fetched for a blob over 2 MiB.
 - `worktrees.test.js`: raw `git()`, `resolveRepo()` for main/linked/detached/
   unborn checkouts, and `listWorktrees()` including locked and prunable ones.
+  Its remote actions cover fetch, fast-forward pull and push through a linked
+  worktree, and a push under a slow hook: the host's rejection (a hook
+  sleeping past a lowered exec cap) carries the maximum timeout, is fetched
+  and compared first, reports `unknown` when nothing landed, and resolves as
+  complete when the ref moved behind the rejection (a slow `post-receive` on
+  the remote).
 - `watch.test.mjs`: the dispatch layer. It drives `WatchManager.dispatch`
   directly with the path spellings Windows delivers — verbatim drive
   (`//?/C:/...`) and UNC (`//?/UNC/server/share/...`) names folding onto
@@ -128,7 +144,10 @@ node --test test/diff-rows.test.mjs test/cache.test.mjs
   pill is de-duplicated — staging or discarding exactly its lines, the
   discard confirmation, a dragged selection aiming the buttons at its range,
   the pills clamped a row below the header, and a leaked press-on-button not
-  swallowing the action. It also covers following the active space: switches
+  swallowing the action. It also covers the header's remote actions (a failed
+  push and fetch refreshing upstream counts, and a push the host rejects
+  reported as unknown — never failed — with the conservative wording and a
+  warning toast) and following the active space: switches
   between spaces, a file tab or other mod in focus keeping the terminal's
   repository, and a space first seen on a file tab. No Git is spawned; the
   suite runs in seconds.

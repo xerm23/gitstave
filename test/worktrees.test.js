@@ -2,7 +2,7 @@
 // Run: node --import ./test/stubs/hooks.mjs --test test/worktrees.test.js
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { rmSync } from "node:fs";
+import { chmodSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { git, resolveRepo, listWorktrees, runRemote } from "../git.js";
 import { readChanges } from "../changes.js";
@@ -66,6 +66,77 @@ test("remote actions fetch, fast-forward and push using a linked worktree", asyn
   await assert.rejects(runRemote(repo, "pull"), /fast-forward/i);
   assert.equal(sh(linked, ["rev-parse", "HEAD"]).trim(), local);
   assert.deepEqual(await counts(), [1, 1]);
+});
+
+// A push the host rejected — a timeout while a pre-push hook still runs — is
+// never a plain failure: Git may have landed it, and Git may still be
+// running. The tests lower the stub host's exec cap (Herdr's own rejection
+// comes at ten minutes) so a hook sleeping past it produces a real rejection.
+function slowHook(dir, file, seconds, fail = false) {
+  const path = join(dir, ...file.split("/"));
+  // `fail` makes the hook refuse the action once its sleep ends, so a Git
+  // process the host cut off mid-hook — which on Windows then finishes and
+  // resumes — can never make the push the test says was not made.
+  writeFileSync(path, `#!/bin/sh\nsleep ${seconds}${fail ? "\nexit 1" : ""}\n`);
+  chmodSync(path, 0o755);
+}
+
+// A Git process the host cut off mid-hook holds the fixture folder until its
+// hook's sleep ends and it exits, so a test that caused that waits it out
+// before finishing: the file's cleanup must be able to remove the folder.
+const waitHook = (ms = 1200) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("a slow pre-push hook gets the maximum timeout, and an unlabeled push is unknown", async () => {
+  const origin = temp("gitstave-hook-origin-");
+  sh(origin, ["init", "-q", "--bare", "-b", "main"]);
+  const dir = initRepo(temp("gitstave-hook-push-"));
+  commit(dir, "base", { files: { "base.txt": "base\n" } });
+  sh(dir, ["remote", "add", "origin", origin]);
+  sh(dir, ["push", "-qu", "origin", "main"]);
+  commit(dir, "outgoing", { files: { "outgoing.txt": "outgoing\n" } });
+  slowHook(dir, ".git/hooks/pre-push", 5, true);
+  const repo = await resolveRepo(dir);
+  globalThis.__gcExecCalls = [];
+  globalThis.__gcExecTimeoutCap = 2_500;
+  try {
+    await assert.rejects(() => runRemote(repo, "push"), (error) => {
+      assert.equal(error.code, "unknown");
+      assert.match(error.message, /may still be running/);
+      return true;
+    });
+    const pushCall = globalThis.__gcExecCalls.find((call) => call.args[0] === "push");
+    assert.equal(pushCall?.options?.timeout, 600_000, "the push passes the host's maximum");
+    assert.notEqual(sh(origin, ["rev-parse", "main"]).trim(), sh(dir, ["rev-parse", "HEAD"]).trim(),
+      "nothing was pushed");
+    await waitHook(3000);
+  } finally {
+    globalThis.__gcExecCalls = null;
+    delete globalThis.__gcExecTimeoutCap;
+  }
+});
+
+test("a push the host rejected that landed is reported as complete", async () => {
+  const origin = temp("gitstave-hook-origin2-");
+  sh(origin, ["init", "-q", "--bare", "-b", "main"]);
+  const dir = initRepo(temp("gitstave-hook-push2-"));
+  commit(dir, "base", { files: { "base.txt": "base\n" } });
+  sh(dir, ["remote", "add", "origin", origin]);
+  sh(dir, ["push", "-qu", "origin", "main"]);
+  const outgoing = commit(dir, "outgoing", { files: { "outgoing.txt": "outgoing\n" } });
+  // The remote's own post-receive holds the push open after its ref is
+  // already updated, exactly a push that landed behind a rejection. The cap
+  // leaves room for the whole transfer even on a busy machine, and the hook
+  // sleeps well past it.
+  slowHook(origin, "hooks/post-receive", 10);
+  const repo = await resolveRepo(dir);
+  globalThis.__gcExecTimeoutCap = 8_000;
+  try {
+    await runRemote(repo, "push");
+    assert.equal(sh(origin, ["rev-parse", "main"]).trim(), outgoing);
+    await waitHook(4000);
+  } finally {
+    delete globalThis.__gcExecTimeoutCap;
+  }
 });
 
 test("resolveRepo() finds the worktree, Git dir and common dir", async () => {

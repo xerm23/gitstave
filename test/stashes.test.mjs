@@ -27,6 +27,7 @@ globalThis.__gcAppHome = harness;
 writeFileSync(join(harness, "git.js"), `
 import { execFile } from "node:child_process";
 export const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
+export const HOOK_TIMEOUT_MS = 600_000;
 export function gitError(result, fallback = "git failed") {
   const lines = (result?.stderr || result?.stdout || "").split(/\\r?\\n/)
     .map((line) => line.trimEnd()).filter((line) => line && !line.startsWith("hint:"));

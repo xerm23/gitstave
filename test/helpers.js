@@ -14,7 +14,12 @@ export function temp(prefix = "gitstave-") {
 }
 
 export function cleanup() {
-  for (const dir of created.splice(0)) rmSync(dir, { recursive: true, force: true });
+  // A test may cut a Git process off mid-hook (the host-timeout fixtures):
+  // on Windows its handles can outlive the test by a second or two, so the
+  // removal retries instead of failing the whole file's cleanup.
+  for (const dir of created.splice(0)) {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
+  }
 }
 
 export function sh(cwd, args, env = {}) {

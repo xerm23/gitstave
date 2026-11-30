@@ -828,6 +828,39 @@ test("remote actions stay available in the header and refresh upstream counts", 
   }
 });
 
+test("a push the host rejected is reported as unknown, not failed", async () => {
+  const { client, host, bench } = newClient({ upstream: "origin/main", ahead: 1 });
+  // The host cuts the push off — a slow pre-push hook — and the fetch that
+  // would compare it is cut off too, so nothing can be shown to have landed.
+  bench.exec = async (command, args) => {
+    if (args[0] === "push" || args[0] === "fetch") throw new Error("timed out");
+    if (args[0] === "remote") return { code: 0, stdout: "origin\n" };
+    return { code: 0 };
+  };
+  const header = () => client.header({}, host.cx);
+  function findLabel(node, label) {
+    if (node?._children?.includes(label)) return node;
+    for (const child of node?._children ?? []) {
+      const found = findLabel(child, label);
+      if (found) return found;
+    }
+  }
+  const click = (label) => findLabel(header(), label).attrs.on_click(null, host.cx);
+  try {
+    assert.equal(await host.settle(), true);
+    click("Push");
+    assert.equal(await host.settle(), true);
+    assert.match(client.lastMessage, /may still be running.*push result is unknown/);
+    assert.doesNotMatch(client.lastMessage, /failed/);
+    assert.equal(client.remoteBusy, null);
+    const warned = (bench.notifications ?? []).find((n) => /unknown/.test(n.title ?? ""));
+    assert.equal(warned?.level, "warning");
+    assert.deepEqual(bench.errors, []);
+  } finally {
+    host.shutdown();
+  }
+});
+
 test("branch capsules and graph strokes use their assigned lanes", async () => {
   const theme = { ansi4: "#0011ff", ansi2: "#11ff00", foreground: "#ffffff", background: "invalid" };
   const modManifest = JSON.stringify({ settings: { theme } });

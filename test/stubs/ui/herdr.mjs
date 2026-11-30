@@ -47,7 +47,7 @@ export function openOverlay(spec) {
   (b.overlays ??= []).push(spec);
   return `ov-${b.overlays.length}`;
 }
-export function notify() {}
+export function notify(spec) { const b = bench(); if (b) (b.notifications ??= []).push({ ...spec }); }
 export function run(command, args) {
   const b = bench();
   if (b) (b.runs ??= []).push([command, args]);

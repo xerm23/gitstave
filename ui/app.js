@@ -3804,14 +3804,28 @@ export default class Gitstave extends View {
     this.writeQueues.set(repo.root, tail);
     cx.spawn(async (cx) => {
       let error = null;
+      let unknown = false;
       try { await task; }
-      catch (e) { error = String(e?.message ?? e); }
+      catch (e) {
+        error = String(e?.message ?? e);
+        unknown = e?.code === "unknown";
+      }
       if (this.writeQueues.get(repo.root) === tail) this.writeQueues.delete(repo.root);
       this.remoteBusy = null;
       if (this.closed) return;
       if (this.current(gen, repo.root)) {
-        this.lastMessage = error ? `${label} failed. ${error}` : `${label} complete.`;
-        if (error) notify({ title: `Gitstave · ${label} failed`, body: error, level: "error" });
+        if (unknown) {
+          // The command was cut off by the host, not refused by Git: it may
+          // have completed and Git may still be running, so nothing is said
+          // about failure and the wording is left conservative.
+          this.lastMessage = error;
+          notify({ title: `Gitstave · ${label} result unknown`, body: error, level: "warning" });
+        } else if (error) {
+          this.lastMessage = `${label} failed. ${error}`;
+          notify({ title: `Gitstave · ${label} failed`, body: error, level: "error" });
+        } else {
+          this.lastMessage = `${label} complete.`;
+        }
       }
       // Fetch and push can also update refs shared with a sibling worktree.
       if (this.validated && this.repo &&

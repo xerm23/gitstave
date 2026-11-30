@@ -6,12 +6,18 @@ import { readFile } from "node:fs/promises";
 export function exec(command, args = [], options = {}) {
   // A test may count real processes by setting this list.
   globalThis.__gcExecLog?.push([command, ...args]);
+  // A test may record whole invocations, options included, by setting this
+  // one; the process-count list above holds only argv.
+  globalThis.__gcExecCalls?.push({ command, args, options: { ...options } });
+  // A test may lower the cap so a command the host would time out after ten
+  // minutes is cut off in seconds instead, and the rejection is real.
+  const timeout = Math.min(options.timeout ?? 60_000, globalThis.__gcExecTimeoutCap ?? Number.POSITIVE_INFINITY);
   return new Promise((resolve, reject) => {
     execFile(command, args, {
       cwd: options.cwd,
       encoding: "utf8",
       maxBuffer: 32 * 1024 * 1024,
-      timeout: options.timeout ?? 60_000,
+      timeout,
       windowsHide: true,
     }, (error, stdout, stderr) => {
       if (error && typeof error.code !== "number") return reject(error);

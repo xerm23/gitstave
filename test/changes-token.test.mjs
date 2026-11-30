@@ -8,7 +8,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
-  cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync,
+  cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -28,6 +28,7 @@ globalThis.__gcAppHome = harness;
 globalThis.__gitCalls = [];
 writeFileSync(join(harness, "git.js"), `
 import { execFile } from "node:child_process";
+export const HOOK_TIMEOUT_MS = 600_000;
 export function git(cwd, args) {
   globalThis.__gitCalls.push(args);
   return new Promise((resolve, reject) => {
@@ -433,13 +434,151 @@ test("an empty state file counts as present, a missing folder as absent", async 
   write(gitDir, "REVERT_HEAD", "");
   assert.equal((await detectOperation(repo))?.name, "revert");
   rmSync(join(gitDir, "REVERT_HEAD"));
-  // precedence: merge, then rebase, then cherry-pick, then revert
+  // precedence: rebase first, then merge, cherry-pick, revert. A rebase that
+  // stops inside a replayed merge (rebase --rebase-merges) also has MERGE_HEAD,
+  // and aborting only the merge would leave the rebase running (V2).
   for (const f of ["REVERT_HEAD", "CHERRY_PICK_HEAD", "rebase-merge/head-name", "MERGE_HEAD"]) write(gitDir, f, "");
-  assert.equal((await detectOperation(repo))?.name, "merge");
-  rmSync(join(gitDir, "MERGE_HEAD"));
   assert.equal((await detectOperation(repo))?.name, "rebase");
   rmSync(join(gitDir, "rebase-merge"), { recursive: true });
+  assert.equal((await detectOperation(repo))?.name, "merge");
+  rmSync(join(gitDir, "MERGE_HEAD"));
   assert.equal((await detectOperation(repo))?.name, "cherry-pick");
+  rmSync(join(gitDir, "CHERRY_PICK_HEAD"));
+  assert.equal((await detectOperation(repo))?.name, "revert");
+  rmSync(join(gitDir, "REVERT_HEAD"));
+  assert.equal(await detectOperation(repo), null);
+});
+
+// A sequence (two picks or two reverts) whose conflicted first step was
+// resolved and committed by hand: Git clears the operation's HEAD file but
+// keeps the sequencer, so only sequencer/todo names it (V3).
+function sequencedPick(name) {
+  const dir = newRepo(name, { commit: false });
+  write(dir, "c.txt", "base\n");
+  run(dir, "add", "-A");
+  run(dir, "commit", "-qm", "c base");
+  run(dir, "checkout", "-q", "-b", "other");
+  write(dir, "c.txt", "one\n");
+  run(dir, "commit", "-qam", "one");
+  write(dir, "c.txt", "two\n");
+  run(dir, "commit", "-qam", "two");
+  const first = run(dir, "rev-parse", "HEAD~1").trim();
+  const second = run(dir, "rev-parse", "HEAD").trim();
+  run(dir, "checkout", "-q", "main");
+  write(dir, "c.txt", "main\n");
+  run(dir, "commit", "-qam", "main");
+  return { dir, first, second };
+}
+
+test("a cherry-pick sequence whose step was committed by hand is still a cherry-pick", async () => {
+  const { dir, first, second } = sequencedPick("seq-pick");
+  const repo = repoOf(dir);
+  tryRun(dir, "cherry-pick", first, second); // stops on the first conflict
+  assert.ok(existsSync(join(repo.gitDir, "CHERRY_PICK_HEAD")), "the conflict is live");
+  write(dir, "c.txt", "one\n");
+  run(dir, "add", "-A");
+  run(dir, "commit", "-qm", "one by hand"); // by hand, not --continue
+  assert.ok(!existsSync(join(repo.gitDir, "CHERRY_PICK_HEAD")), "the HEAD file is gone (V3)");
+  assert.ok(existsSync(join(repo.gitDir, "sequencer/todo")), "the sequencer is still there");
+  assert.equal((await detectOperation(repo))?.name, "cherry-pick");
+  const during = await readChanges(repo);
+  assert.equal(during.operation?.name, "cherry-pick");
+  assert.equal(during.canCommit, false);
+  run(dir, "cherry-pick", "--quit");
+  assert.equal((await readChanges(repo)).operation, null);
+});
+
+test("a revert sequence whose step was committed by hand is still a revert", async () => {
+  const dir = newRepo("seq-revert", { commit: false });
+  write(dir, "c.txt", "base\n");
+  run(dir, "add", "-A");
+  run(dir, "commit", "-qm", "c0");
+  write(dir, "c.txt", "a\n");
+  run(dir, "commit", "-qam", "A");
+  write(dir, "c.txt", "b\n");
+  run(dir, "commit", "-qam", "B");
+  const b = run(dir, "rev-parse", "HEAD").trim();
+  write(dir, "c.txt", "c\n");
+  run(dir, "commit", "-qam", "C");
+  const a = run(dir, "rev-parse", `${b}~1`).trim();
+  const repo = repoOf(dir);
+  tryRun(dir, "revert", "--no-edit", b, a); // reverting B conflicts with C
+  assert.ok(existsSync(join(repo.gitDir, "REVERT_HEAD")), "the conflict is live");
+  write(dir, "c.txt", "resolved\n");
+  run(dir, "add", "-A");
+  run(dir, "commit", "-qm", "B reverted by hand");
+  assert.ok(!existsSync(join(repo.gitDir, "REVERT_HEAD")), "the HEAD file is gone (V3)");
+  assert.ok(existsSync(join(repo.gitDir, "sequencer/todo")), "the sequencer is still there");
+  assert.equal((await detectOperation(repo))?.name, "revert");
+  const during = await readChanges(repo);
+  assert.equal(during.operation?.name, "revert");
+  assert.equal(during.canCommit, false);
+  run(dir, "revert", "--quit");
+  assert.equal((await readChanges(repo)).operation, null);
+});
+
+test("a sequencer todo that cannot be read still blocks committing", async () => {
+  const { dir, first, second } = sequencedPick("seq-unreadable");
+  const repo = repoOf(dir);
+  tryRun(dir, "cherry-pick", first, second);
+  write(dir, "c.txt", "one\n");
+  run(dir, "add", "-A");
+  run(dir, "commit", "-qm", "one by hand");
+  try {
+    // A commit subject that is not UTF-8 makes the host's read fail; the
+    // sequence is still there, so it counts as present without guessing
+    // which of the two kinds it is.
+    globalThis.__gcReadFail = (path) => (path.endsWith("sequencer/todo") ? "not UTF-8" : null);
+    const op = await detectOperation(repo);
+    const during = await readChanges(repo);
+    assert.equal(during.operation?.name, op?.name);
+    assert.equal(during.canCommit, false);
+    assert.ok(op?.label.includes("cherry-pick"), op?.label);
+  } finally {
+    globalThis.__gcReadFail = null;
+  }
+  assert.equal((await detectOperation(repo))?.name, "cherry-pick");
+  run(dir, "cherry-pick", "--quit");
+});
+
+test("a rebase --rebase-merges stop inside a merge is a rebase, not a merge", async () => {
+  const dir = newRepo("rebase-merges", { commit: false });
+  // Three lines: main rewrites l1, side rewrites l3, feature rewrites l3 too,
+  // so the replayed merge (ours against the relabelled side, based at main's
+  // tip) conflicts on l3 while every replayed pick stays clean.
+  write(dir, "f.txt", "l1 base\nl2 base\nl3 base\n");
+  write(dir, "g.txt", "base\n");
+  run(dir, "add", "-A");
+  run(dir, "commit", "-qm", "base");
+  run(dir, "checkout", "-q", "-b", "side");
+  write(dir, "f.txt", "l1 base\nl2 base\nl3 side\n");
+  run(dir, "commit", "-qam", "side");
+  // feature starts at the base, not on side, so merging side is a true merge
+  run(dir, "checkout", "-q", "main");
+  run(dir, "checkout", "-q", "-b", "feature");
+  write(dir, "f.txt", "l1 base\nl2 base\nl3 feature\n");
+  write(dir, "g.txt", "feature\n");
+  run(dir, "commit", "-qam", "feature");
+  // That merge conflicts on l3 as well; take side's side so the merge commit
+  // exists — what matters below is the merge the rebase replays.
+  tryRun(dir, "merge", "--no-edit", "side");
+  write(dir, "f.txt", "l1 base\nl2 base\nl3 side\n");
+  run(dir, "add", "-A");
+  run(dir, "commit", "-qm", "merge side");
+  run(dir, "checkout", "-q", "main");
+  write(dir, "f.txt", "l1 main\nl2 base\nl3 base\n");
+  run(dir, "commit", "-qam", "main");
+  run(dir, "checkout", "-q", "feature");
+  const repo = repoOf(dir);
+  tryRun(dir, "rebase", "--rebase-merges", "main"); // stops inside the replayed merge
+  assert.ok(existsSync(join(repo.gitDir, "MERGE_HEAD")), "a merge is in progress");
+  assert.ok(existsSync(join(repo.gitDir, "rebase-merge/head-name")), "inside a rebase too (V2)");
+  assert.equal((await detectOperation(repo))?.name, "rebase");
+  const during = await readChanges(repo);
+  assert.equal(during.operation?.name, "rebase");
+  assert.equal(during.canCommit, false);
+  run(dir, "rebase", "--abort");
+  assert.equal((await readChanges(repo)).operation, null);
 });
 
 test("a Git directory given relative to the root is read from the root", async () => {

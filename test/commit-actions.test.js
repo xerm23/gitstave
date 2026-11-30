@@ -6,10 +6,10 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { chmodSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { writeCommitAction, detectOperation } from "../changes.js";
+import { writeCommitAction, writeChanges, detectOperation } from "../changes.js";
 import { resolveRepo } from "../history.js";
 import { cleanup, commit, initRepo, remove, temp, write } from "./helpers.js";
 
@@ -343,4 +343,120 @@ test("interactive rebase shares the write queue and checks its base", async () =
   assert.equal((await reset).ok, true);
   assert.equal((await queued).code, "stale");
   assert.equal(launched, 1);
+});
+
+// ---- hooks and the host's timeout -------------------------------------------
+//
+// A command the host rejects — a timeout while a hook still runs — is not a
+// failure: the write re-reads the repository and reports what actually
+// happened, with its own code so no caller retries it by itself. The tests
+// lower the stub host's exec cap (Herdr's own rejection comes at ten minutes)
+// so a hook sleeping past it produces a real rejection at the cap.
+
+function slowHook(dir, name, seconds, fail = false) {
+  const file = join(dir, ".git", "hooks", name);
+  // `fail` makes the hook refuse the action once its sleep ends, so a Git
+  // process the host cut off mid-hook — which on Windows then finishes and
+  // resumes — can never make the commit or the push the test says was not
+  // made.
+  writeFileSync(file, `#!/bin/sh\nsleep ${seconds}${fail ? "\nexit 1" : ""}\n`);
+  chmodSync(file, 0o755);
+}
+
+// A Git process the host cut off mid-hook holds the fixture folder until its
+// hook's sleep ends and it exits, so a test that caused that waits it out
+// before finishing: the file's cleanup must be able to remove the folder.
+const waitHook = () => new Promise((resolve) => setTimeout(resolve, 3000));
+
+test("a slow pre-commit hook gets the host's maximum timeout", async () => {
+  const { dir, repo } = await fresh();
+  write(dir, "shared.txt", "hooked\n");
+  sh(dir, ["add", "-A"]);
+  slowHook(dir, "pre-commit", 1);
+  globalThis.__gcExecCalls = [];
+  try {
+    const result = await writeChanges(repo, null, "commit", [], "hooked commit");
+    assert.equal(result.ok, true, result.message);
+    assert.equal(result.code, "ok");
+    assert.match(sh(dir, ["log", "-1", "--format=%s"]), /hooked commit/);
+    const commitCall = globalThis.__gcExecCalls.find((call) => call.args.includes("commit"));
+    assert.equal(commitCall?.options?.timeout, 600_000, "the commit passes the host's maximum");
+  } finally {
+    globalThis.__gcExecCalls = null;
+  }
+});
+
+test("a commit the host rejected that was made is not reported as failed", async () => {
+  const { dir, repo } = await fresh();
+  write(dir, "shared.txt", "hooked\n");
+  sh(dir, ["add", "-A"]);
+  slowHook(dir, "post-commit", 4);
+  globalThis.__gcExecTimeoutCap = 2_500;
+  try {
+    const result = await writeChanges(repo, null, "commit", [], "hooked commit");
+    assert.equal(result.ok, true, result.message);
+    assert.equal(result.code, "ok", "the fresh repository shows the commit");
+    assert.match(sh(dir, ["log", "-1", "--format=%s"]), /hooked commit/);
+    await waitHook();
+  } finally {
+    delete globalThis.__gcExecTimeoutCap;
+  }
+});
+
+test("a commit the host rejected that was not made is unknown, not failed", async () => {
+  const { dir, repo } = await fresh();
+  const head = headOf(dir);
+  write(dir, "shared.txt", "hooked\n");
+  sh(dir, ["add", "-A"]);
+  slowHook(dir, "pre-commit", 4, true);
+  globalThis.__gcExecTimeoutCap = 2_500;
+  try {
+    const result = await writeChanges(repo, null, "commit", [], "never made");
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "unknown");
+    assert.match(result.message, /may still be running/);
+    assert.ok(result.changes, "the fresh status comes back either way");
+    assert.equal(headOf(dir), head, "the commit was not made");
+    assert.equal((await detectOperation(repo)) ?? null, null);
+    await waitHook();
+  } finally {
+    delete globalThis.__gcExecTimeoutCap;
+  }
+});
+
+test("a merge the host rejected that completed is not reported as failed", async () => {
+  const { dir, repo, tip2 } = await fresh();
+  const head = headOf(dir);
+  slowHook(dir, "post-merge", 4);
+  globalThis.__gcExecCalls = [];
+  globalThis.__gcExecTimeoutCap = 2_500;
+  try {
+    const result = await writeCommitAction(repo, "merge",
+      { sha: tip2, head, branch: "main", ref: "refs/heads/feature" });
+    assert.equal(result.ok, true, result.message);
+    assert.equal(result.code, "ok", "the fresh repository shows the merge");
+    assert.match(sh(dir, ["log", "-1", "--format=%P"]), / /, "a true merge was made");
+    const mergeCall = globalThis.__gcExecCalls.find((call) => call.args.includes("merge"));
+    assert.equal(mergeCall?.options?.timeout, 600_000, "the merge passes the host's maximum");
+    await waitHook();
+  } finally {
+    globalThis.__gcExecCalls = null;
+    delete globalThis.__gcExecTimeoutCap;
+  }
+});
+
+test("a checkout the host rejected that completed is not reported as failed", async () => {
+  const { dir, repo, tip1 } = await fresh();
+  slowHook(dir, "post-checkout", 4);
+  globalThis.__gcExecTimeoutCap = 2_500;
+  try {
+    const result = await writeCommitAction(repo, "checkout", { sha: tip1, head: headOf(dir) });
+    assert.equal(result.ok, true, result.message);
+    assert.equal(result.code, "ok", "the fresh repository shows the new HEAD");
+    assert.equal(headOf(dir), tip1);
+    assert.equal(sh(dir, ["status", "--porcelain"]).trim(), "", "the checkout was quiet");
+    await waitHook();
+  } finally {
+    delete globalThis.__gcExecTimeoutCap;
+  }
 });

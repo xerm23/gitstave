@@ -24,6 +24,7 @@ cpSync(join(modDir, "changes.js"), join(harness, "changes.js"));
 globalThis.__gcAppHome = harness;
 writeFileSync(join(harness, "git.js"), `
 import { execFile } from "node:child_process";
+export const HOOK_TIMEOUT_MS = 600_000;
 export function git(cwd, args) {
   return new Promise((resolve, reject) => {
     execFile("git", args, { cwd, encoding: "utf8", maxBuffer: 128 * 1024 * 1024, windowsHide: true },

@@ -44,6 +44,10 @@ The line writes rebuild a patch and run `git apply` on it, which reads the patch
 
 Press and drag over the rows to select a range instead: the buttons then act on exactly the dragged lines. A click on a changed line selects it alone, a click anywhere else clears the selection, and Escape drops it. Every action rides the same serialized, review-guarded write path as the toolbar's Stage and Unstage: a line write is refused if the file changed since the diff was shown, and the diff re-reads clean afterwards.
 
+## Commits, hooks and remote actions
+
+Commit, the History row-menu actions and Push all wait for Git as long as the host allows — ten minutes, the maximum — because your hooks may legitimately take that long. If the host cuts one off anyway (a pre-commit or pre-push hook still running at the limit), the result is not reported as a failure: Gitstave re-reads the repository and reports what actually happened. A commit, merge or checkout that completed behind the cutoff is confirmed as done; anything it cannot prove is reported as *unknown*, worded so it stays clear that Git may still be running, with nothing retried on its own. A cut-off push is fetched and compared against the remote first, so a push that landed behind the cutoff is reported as complete rather than unknown.
+
 ## Theme
 
 Gitstave ships two built-in palettes and follows Herdr's theme: the light **Pastel Paper** palette when Herdr runs a light theme, and the dark **Pastel Graphite** palette from Lazygit when it runs a dark one. History and Local Changes both use matching Delta colors for added and removed lines and their line numbers.
