@@ -272,6 +272,64 @@ test("opening a file expands its diff over the whole content area and Back resto
   }
 });
 
+test("the commit drawer is a header with the name, hash, author line and totals, then the file list", async () => {
+  const { client, host, bench, backend } = newClient();
+  const texts = (node, out = []) => {
+    if (typeof node === "string") out.push(node);
+    for (const child of node?._children ?? []) texts(child, out);
+    return out;
+  };
+  try {
+    assert.equal(await host.settle(), true);
+    measure(client, host, 900, 700);
+    const details = {
+      sha: hash(5), short: hash(5).slice(0, 8), subject: "fixture commit", message: "fixture commit\n",
+      parents: [{ sha: hash(6), short: hash(6).slice(0, 8), subject: "older", compared: true }],
+      author: "Fixture", email: "f@e.com", time: 1, parent: hash(6),
+      committer: "Someone Else", committerEmail: "s@e.com", commitTime: 1,
+      files: [{ path: "a.txt", status: "M", add: 2, del: 1 }],
+      stats: { files: 1, add: 2, del: 1 },
+    };
+    backend.detailsResult = details;
+    clickRow(client, host, 5);
+    const drawer = () => bodyOf(client, host)._children.at(-1);
+    const row = client.history.commits[client.historyIndex()];
+
+    // The header and author line come from the row, before details arrive.
+    client.history.details = null;
+    assert.deepEqual(texts(findById(drawer(), "gch-detail-title")).slice(0, 2), [row.subject, hash(5)]);
+    assert.ok(findByText(drawer(), "Reading commit…"));
+    assert.equal(await host.settle(), true);
+
+    const view = drawer(), all = texts(view);
+    assert.equal(all.filter((text) => text.includes(row.subject)).length, 1, "the name is drawn once");
+    assert.equal(all.filter((text) => text.includes(hash(5))).length, 1, "the full hash is drawn once");
+    for (const label of ["Parents", "Commit", "Author", "Date", "Committer"]) {
+      assert.equal(findByText(view, label), null, `no ${label} label`);
+    }
+    // The author line and totals belong to the header, above its border.
+    const meta = texts(findById(findById(view, "gch-detail-header"), "gch-detail-meta"));
+    assert.equal(meta[0], row.author ?? "Fixture");
+    assert.deepEqual(meta.slice(-3), ["1 file", "+2", "−1"]);
+    assert.ok(findById(view, client.ids.commitFiles));
+    assert.equal(findById(view, `gch-detail-message-${hash(5)}`), null, "a bare subject takes no body height");
+
+    // Nothing above the files may fill its maximum height, as the host's
+    // overflow_y_scrollbar areas do: a long message is a capped plain scroll.
+    client.history.details = { ...details, message: `fixture commit\n\n${"line\n".repeat(50)}` };
+    const long = drawer();
+    const message = findById(findById(long, "gch-detail-header"), `gch-detail-message-${hash(5)}`);
+    assert.ok(message.calls.includes("overflow_y_scroll"));
+    assert.ok(message.calls.includes("max_h"));
+    const scrollbars = (node) => (node?.calls?.includes("overflow_y_scrollbar") ? 1 : 0)
+      + (node?._children ?? []).reduce((sum, child) => sum + scrollbars(child), 0);
+    assert.equal(scrollbars(long), 0);
+    assert.deepEqual(bench.errors, []);
+  } finally {
+    host.shutdown();
+  }
+});
+
 // ---------------------------------------------------------------- phase 2
 
 test("a right-click opens the row menu at the pointer, skips the pagination row, and preserves selection", async () => {
@@ -859,8 +917,8 @@ test("pair preview survives a ref refresh, returns to the To commit's own parent
   try {
     await host.settle();
     clickRow(client, host, 2);
-    client.setCompareParent(hash(1), host.cx);
     await host.settle();
+    client.history.parent = hash(1);
     clickRow(client, host, 9, { control: true });
     await host.settle();
     const file = client.history.compare.files[0];

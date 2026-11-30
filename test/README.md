@@ -62,7 +62,8 @@ node --test test/diff-rows.test.mjs
   the one-pane fallback when narrow or too short (no divider, full-height
   drawer with Back), and the full-pane file preview — loading state
   included — restored by Files and Escape with the split height and the
-  graph and file-list scroll handles untouched. Phase 2: the row menu opened
+  graph and file-list scroll handles untouched, and the commit drawer's
+  header holding the name, full hash, author line and capped message body. Phase 2: the row menu opened
   by the host's right-button press at the pointer's row (flipped and clamped
   near the bottom), the pagination row skipped, selection preserved, Escape
   and click-away dismissal, Merge's visibility rules, every action's dialog —

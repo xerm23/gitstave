@@ -1205,17 +1205,6 @@ export default class Gitstave extends View {
     }
   }
 
-  setCompareParent(parent, cx) {
-    if (parent === this.history.parent) return;
-    this.history.parent = parent;
-    this.history.detailsKey = null;
-    this.history.details = null;
-    this.history.diff = null;
-    this.history.diffKey = null;
-    this.scheduleDetails(cx, true);
-    cx.notify();
-  }
-
   commitFileClicked(key, cx) {
     const file = this.history.details?.files?.find((f) => f.path === key);
     if (file) this.openCommitDiff(cx, file);

@@ -179,65 +179,61 @@ function rowMenuView(app, t) {
     })));
 }
 
-function parentChips(app, details, t, cx) {
-  const parents = details?.parents ?? [];
-  if (!parents.length) return h_flex().h(18).px(6).items_center().rounded(5).bg(t.raised).text_size(10).text_color(t.dim).child("empty tree");
-  return h_flex().gap(3).items_center().children(parents.map((parent, i) => chip(
-    `P${i + 1} ${parent.short ?? parent.sha?.slice(0, 8) ?? ""}`,
-    parent.compared ? t.accent : t.muted, t,
-    { active: Boolean(parent.compared), glyph: "commit", onClick: (cx) => app.setCompareParent(parent.sha, cx) })));
-}
-
-function metaLine(label, value, t, opts = {}) {
-  return h_flex().gap(8).text_size(11).items_center()
-    .child(div().w(62).flex_none().text_color(t.dim).child(label))
-    .child(div().min_w(0).truncate().text_color(opts.color ?? t.muted).when(Boolean(opts.mono), (e) => e.font_family(opts.mono)).child(value));
-}
+// Keeps the rows' counts clear of the scrollbar over the list; the drawer
+// header's totals share it, so the two line up.
+const FILE_PAD_R = 20;
 
 function fileRow(app, file, i, t, mono) {
   const parts = String(file.path ?? "").split("/"), name = parts.pop();
   const sc = statusColor(file.status, t);
-  return h_flex().id(`gch-file-${i}`).h(24).flex_none().px(8).gap(7).items_center().rounded(5).hover((s) => s.bg(t.hover))
+  return h_flex().id(`gch-file-${i}`).h(24).flex_none().pl(8).pr(FILE_PAD_R).gap(7).items_center().rounded(5).hover((s) => s.bg(t.hover))
     .child(div().w(12).flex_none().text_size(10).font_family(mono).text_color(sc).child(file.status ?? "M"))
     .child(h_flex().flex_1().min_w(0).child(div().text_color(t.dim).truncate().text_size(10.5).child(parts.length ? `${parts.join("/")}/` : ""))
       .child(div().min_w(0).truncate().text_size(11).text_color(t.foreground).child(name)))
     .when(file.binary, (e) => e.child(div().text_size(9.5).text_color(t.dim).child("bin")))
-    .when(file.add > 0, (e) => e.child(div().text_size(10).text_color(t.ansi2).child(`+${file.add}`)))
-    .when(file.del > 0, (e) => e.child(div().text_size(10).text_color(t.ansi1).child(`−${file.del}`)));
+    .when(file.add > 0, (e) => e.child(div().flex_none().text_size(10).text_color(t.ansi2).child(`+${file.add}`)))
+    .when(file.del > 0, (e) => e.child(div().flex_none().text_size(10).text_color(t.ansi1).child(`−${file.del}`)));
 }
 
-function detailsBody(app, t, mono, cx, full) {
-  const h = app.history, index = app.historyIndex(), inPage = h.commits[index], d = h.details;
-  const commit = inPage ?? (d ? { hash: d.sha, short: d.short, subject: d.subject } : null);
+// The header's last line: the author and date, with the totals on the right.
+function detailMeta(app, t) {
+  const h = app.history, commit = detailCommit(app), d = h.details;
+  const author = commit.author ?? d?.author ?? "", time = commit.time ?? d?.time;
+  const stats = d ? d.stats ?? { files: d.files?.length ?? 0, add: 0, del: 0 } : null;
+  const count = stats ? stats.files ?? d.files?.length ?? 0 : 0;
+  return h_flex().id("gch-detail-meta").h(24).flex_none().pl(12).pr(FILE_PAD_R).pb(4).gap(7).items_center().text_size(10.5)
+    .child(div().min_w(0).truncate().text_size(11).text_color(t.foreground).child(author))
+    .child(div().flex_none().text_color(t.dim).child(time ? `${stamp(time)} · ${ago(time)}` : ""))
+    .child(div().flex_1())
+    .when(Boolean(stats), (e) => e.child(div().flex_none().text_color(t.muted).child(`${count} file${count === 1 ? "" : "s"}`)))
+    .when(stats?.add > 0, (e) => e.child(div().flex_none().text_color(t.ansi2).child(`+${stats.add}`)))
+    .when(stats?.del > 0, (e) => e.child(div().flex_none().text_color(t.ansi1).child(`−${stats.del}`)))
+    .when(Boolean(d?.filesTruncated), (e) => e.child(div().flex_none().text_color(t.dim).child("file list capped")));
+}
+
+// The rest of a multi-line message, null for a bare subject. A plain scroll
+// area capped to a share of the drawer: an `overflow_y_scrollbar` area fills
+// its max height whatever it holds.
+function detailMessage(app, t, full) {
+  const d = app.history.details;
+  const message = String(d.message ?? "").split("\n").slice(1).join("\n").trim();
+  const bodyH = full ? 96 : Math.max(32, Math.min(64, Math.round(app.historyDetailPx() * 0.2)));
+  // Keyed by commit, so a new selection starts at the top of its message.
+  return message
+    ? v_flex().id(`gch-detail-message-${d.sha}`).flex_none().max_h(bodyH).overflow_y_scroll().px(12).pb(6)
+      .children(message.split("\n").map((text) => div().flex_none().text_size(11).text_color(t.muted).child(text || " ")))
+    : null;
+}
+
+// The drawer under its header: the file list, in all remaining height.
+function detailsBody(app, t, mono) {
+  const h = app.history, commit = detailCommit(app), d = h.details;
   if (!commit) return emptyState("Select a commit", "Choose a row to see its summary, files, and diff.", t, { glyph: "commit" });
   if (d && d.sha !== h.selected && !h.detailsLoading) return emptyState("Commit not found", "The selected commit is no longer in this page.", t, { glyph: "commit", error: true });
   if (!d) {
-    return v_flex().flex_1().min_h(0).px(12).py(8).gap(5)
-      .child(div().text_size(12).font_semibold().child(`${commit.short ?? commit.hash.slice(0, 8)} · ${commit.subject}`))
-      .child(div().text_size(11).text_color(t.dim).child(h.detailsError ?? "Reading commit…"));
+    return v_flex().flex_1().min_h(0)
+      .child(div().px(12).py(6).text_size(11).text_color(h.detailsError ? t.ansi1 : t.dim).child(h.detailsError ?? "Reading commit…"));
   }
-  const stats = d.stats ?? { files: d.files?.length ?? 0, add: 0, del: 0 };
-  const meta = v_flex().flex_none().max_h(Math.max(56, app.historyDetailPx() - 30 - 48)).overflow_y_scrollbar().px(12).py(8).gap(5)
-    .child(h_flex().gap(6).items_center().child(div().flex_1().min_w(0).text_size(12).font_semibold().child(d.subject ?? commit.subject)))
-    .child(h_flex().gap(4).items_center().text_size(10.5)
-      .child(div().text_color(t.dim).child("Parents"))
-      .child(parentChips(app, d, t, cx))
-      .when(d.merge, (e) => e.child(div().h(18).px(5).rounded(5).bg(t.raised).text_size(9.5).text_color(t.dim).child("merge")))
-      .when(d.root, (e) => e.child(div().h(18).px(5).rounded(5).bg(t.raised).text_size(9.5).text_color(t.dim).child("root"))))
-    .child(metaLine("Commit", d.sha, t, { color: t.accent, mono }))
-    .child(metaLine("Author", `${d.author ?? ""}${d.email ? ` <${d.email}>` : ""}`, t))
-    .child(metaLine("Date", `${stamp(d.time)} · ${ago(d.time)}`, t))
-    .when(Boolean(d.committer && d.committer !== d.author), (e) => e.child(metaLine("Committer", d.committer, t)))
-    .when(Boolean(d.refs?.length), (e) => e.child(h_flex().gap(4).items_center().child(div().w(62).flex_none().text_color(t.dim).text_size(11).child("Refs")).child(refsCell(d.refs, t, h.rows[index]?.lane, 8))))
-    .when(Boolean(d.message && d.message.split("\n").slice(1).join("\n").trim()), (e) => e.child(v_flex().pt(4).gap(1)
-      .children(d.message.split("\n").slice(1).join("\n").trim().split("\n").map((line) => div().text_size(11).text_color(t.muted).child(line || " ")))))
-    .child(h_flex().pt(6).pb(2).gap(7).items_center().text_size(10.5)
-      .child(div().text_color(t.muted).child(`${stats.files ?? d.files?.length ?? 0} file${(stats.files ?? d.files?.length ?? 0) === 1 ? "" : "s"}`))
-      .when(stats.add > 0, (e) => e.child(div().text_color(t.ansi2).child(`+${stats.add}`)))
-      .when(stats.del > 0, (e) => e.child(div().text_color(t.ansi1).child(`−${stats.del}`)))
-      .when(d.filesTruncated, (e) => e.child(div().text_color(t.dim).child("file list capped")))
-      .child(div().flex_1())
-      .child(metricText("click a file for its diff", t)));
   const files = v_flex().flex_1().min_h(0).relative()
     .when((d.files?.length ?? 0) === 0, (e) => e.child(div().px(10).py(6).text_size(10.5).text_color(t.dim).child("No files changed in this comparison.")))
     .when((d.files?.length ?? 0) > 0, (e) => e.child(v_virtual_list(app.ids.commitFiles, d.files.length, 24, (i) => d.files[i]?.path ?? String(i),
@@ -246,7 +242,7 @@ function detailsBody(app, t, mono, cx, full) {
       .on_item_click((key, cx) => app.commitFileClicked(key, cx))
       .size_full()))
     .when((d.files?.length ?? 0) > 0, (e) => e.child(Scrollbar.vertical(app.ids.commitFiles).viewport_from_layout().absolute().inset_0()));
-  return v_flex().flex_1().min_h(0).child(meta).child(files);
+  return files;
 }
 
 function diffWidth(rows) {
@@ -355,24 +351,41 @@ function renderCompare(app, t, mono, cx, full) {
         .when(files.length > 0, (e2) => e2.child(Scrollbar.vertical(app.ids.compareFiles).viewport_from_layout().absolute().inset_0())))));
 }
 
+// The selected commit: its row when the page still holds it, or its details.
+function detailCommit(app) {
+  const h = app.history, d = h.details;
+  return h.commits[app.historyIndex()]
+    ?? (d ? { hash: d.sha, short: d.short, subject: d.subject, author: d.author, time: d.time, refs: d.refs } : null);
+}
+
 export function renderDetail(app, t, mono, cx, full) {
-  const h = app.history, commit = h.commits[app.historyIndex()]
-    ?? (h.details ? { hash: h.details.sha, short: h.details.short, subject: h.details.subject } : null);
-  const title = commit ? `${commit.short ?? commit.hash.slice(0, 8)} · ${commit.subject}` : "Commit";
+  const h = app.history, commit = detailCommit(app);
+  const refs = commit?.refs ?? [];
+  // Details of another commit draw as "not found", with nothing in the header.
+  const shown = Boolean(commit) && (!h.details || h.details.sha === h.selected || h.detailsLoading);
+  const message = shown && h.details ? detailMessage(app, t, full) : null;
   return v_flex().min_h(0)
     .when(full, (e) => e.flex_1().min_h(0))
     // The split drawer takes the dragged height; the old fixed calculation is
     // only the first preference (see app.detailHeight).
     .when(!full, (e) => e.h(app.historyDetailPx()).flex_none().border_t(1).border_color(t.border))
-    .child(h_flex().h(30).flex_none().px(8).gap(6).items_center().border_b(1).border_color(t.border)
-      .when(full, (e) => e.child(iconButton("gch-detail-back", "back", "History", (_cx) => app.backToList(), t, { compact: true })))
-      .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.muted).child(title))
-      .child(div().text_size(9.5).text_color(t.dim).child(h.detailsLoading ? "reading…" : ""))
-      .child(div().id("gch-detail-close").h(20).px(5).rounded(4).text_size(13).text_color(t.muted).cursor_pointer()
-        .hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .on_click((_e, cx) => { app.closeDetails(); cx.notify(); }).child("×")))
-    .child(detailsBody(app, t, mono, cx, full));
+    .child(v_flex().id("gch-detail-header").flex_none().border_b(1).border_color(t.border)
+      .child(h_flex().h(46).flex_none().pl(full ? 8 : 12).pr(8).gap(6).items_center()
+        .when(full, (e) => e.child(iconButton("gch-detail-back", "back", "History", (_cx) => app.backToList(), t, { compact: true })))
+        .child(v_flex().id("gch-detail-title").flex_1().min_w(0).gap(2).overflow_hidden()
+          .child(div().min_w(0).truncate().text_size(14).font_semibold().text_color(t.foreground).child(commit?.subject ?? "Commit"))
+          .when(Boolean(commit), (e) => e.child(h_flex().min_w(0).gap(8).items_center()
+            .child(div().flex_none().font_family(mono).text_size(10.5).text_color(t.accent).child(commit.hash))
+            .when(refs.length > 0, (e2) => e2.child(h_flex().flex_1().min_w(0).overflow_hidden()
+              .child(refsCell(refs, t, h.rows[app.historyIndex()]?.lane, 4)))))))
+        .child(div().flex_none().text_size(9.5).text_color(t.dim).child(h.detailsLoading ? "reading…" : ""))
+        .child(h_flex().id("gch-detail-close").size(36).flex_none().items_center().justify_center().rounded(6).text_size(28).text_color(t.muted).cursor_pointer()
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => { app.closeDetails(); cx.notify(); }).child("×")))
+      .when(shown, (e) => e.child(detailMeta(app, t)))
+      .when(Boolean(message), (e) => e.child(message)))
+    .child(detailsBody(app, t, mono));
 }
 
 // The draggable edge between the commit graph and the details drawer: six
