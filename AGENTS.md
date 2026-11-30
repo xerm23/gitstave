@@ -1,0 +1,90 @@
+# AGENTS.md
+
+This file provides guidance to coding agents when working with code in this repository.
+
+Gitstave is our custom Git client, written as a mod for the Herdr desktop app: plain JavaScript on gpui-kit, which describes native GPUI elements. There is no package.json, bundler or build step. `README.md` describes the user-facing behavior.
+
+## Host references
+
+Herdr rewrites these in its app home (`~/.config/herdr-app`, or `HERDR_APP_HOME`) on every start, to match the installed version. Read them instead of guessing at an API, and never edit them:
+
+- `AGENTS.md`: the modding guide. "Mods" and its subsections cover lifecycle, UI and the `herdr` module.
+- `herdr.d.ts`: the `herdr` module's data and commands.
+- `gpui-kit.d.ts`: elements, styles and events (`gpui-kit`, `gpui-base`). The git-ignored copy in this checkout is generated too.
+
+## Commands
+
+Run from the repository root. The suites need different import hooks, so a bare `node --test` fails on most of them.
+
+```sh
+# Git-backed suites, real git in temp repositories (about 60 s)
+node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/details.test.js test/history.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs
+
+# UI suites, real controller and views on a stub host (about 20 s)
+node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js
+
+# Pure module, no hooks
+node --test test/diff-rows.test.mjs
+
+# One test: use the hooks of the file's suite. A pattern that matches nothing
+# still reports one pass, so check the test name in the output.
+node --import ./test/stubs/hooks.mjs --test --test-name-pattern="message-only amend" test/actions.test.mjs
+
+# Load the mod once in Herdr's runtime
+herdr-app check .
+
+# Deploy to the local Herdr install (PowerShell; -WhatIf previews)
+./deploy.ps1
+```
+
+`herdr-app check` stops early on purpose: `init` returns and `render` draws a placeholder when `checking()` is true. It catches load and import errors, but no real view code runs.
+
+## Finishing a change
+
+1. Add or update tests for every behavior change or fix. A new test file also goes into the commands above and into `test/README.md`, which describes what each suite covers.
+2. Run the suites covering the touched code. A change to a Git module also needs the UI suites when a shape or export the controller uses changed.
+3. Run `herdr-app check .`.
+4. Once those pass, run `./deploy.ps1` without asking. Do not deploy a change that fails them.
+
+`deploy.ps1` is git-ignored and may be missing from another clone; in that case say the change was not deployed. It copies only runtime files (root `*.js`, `mod.json`, `gpui-shell.json`, `ui/`, `icons/`), tracked or not, and Herdr hot-reloads them. It overwrites the installed `mod.json`, settings included, and never deletes: remove a renamed or deleted file from `mods/gitstave` by hand. Make edits here, not in the installed copy.
+
+## Architecture
+
+**Git layer (root files, no UI imports).** All Git work goes through `git.js`, which hands argv arrays to Herdr's `exec`, never a shell line.
+
+- `history.js`: read-only paged log with graph lanes, commit details, comparisons, file history.
+- `changes.js`: status, previews and every index, working-tree and commit write.
+- `stashes.js`: the stash stack, built on `changes.js` queues and checks.
+- `watch.js`: turns folder events into changes, refs, meta and stash invalidations.
+
+The header comments of `history.js`, `changes.js` and `stashes.js` are the contracts for their data shapes and guarantees. Read them first and keep them in step with the code.
+
+**Controller.** `ui/app.js` holds one `Gitstave` class with all state, loading, input handling and dialogs; `main.js` only forwards to it. The `ui/*-view.js` files draw what the controller exposes (`renderX(app, t, mono, cx)`) and own no state. Layout constants the controller hit-tests against (`DIFF_ROW`, `DIFF_BUTTON_*`, `DETAIL_DIVIDER_H`) are exported from the views, so drawing and pointer math share one value.
+
+**Startup and cache.** `ui/cache.js` keeps snapshots on `globalThis`, mirrored to localStorage, so a reopen paints before Git answers. That cached repo is provisional: writes stay refused until `resolveRepo` confirms it (`this.validated`). History is keyed by common Git directory + scope + ref signature, so linked worktrees share it; changes, worktrees and selections are per root. Stashes are never persisted. Gitstave follows the active Herdr space (`syncSpace`), only for local ones.
+
+**Reads.** Every async read captures `this.gen`, the root and usually a sequence number, and drops its result if they moved (`current(gen, root)`). Switching repositories bumps `gen`. Refreshes keep one read in flight and one queued; a 10 s poll covers dropped watch events.
+
+**Writes.** A write carries what the user was looking at: the `review` token from `readChanges`, or the state captured when a menu or dialog opened. It runs on a queue keyed by Git directory, re-reads the repository inside the queue, and refuses as `stale` if HEAD, the index or the picked rows moved. `isCurrent` is checked again right before the mutating command. Stash writes take the common-directory queue first, then the worktree's. Write functions return `{ ok, code, message, changes }`; reads throw. New write actions should follow this path.
+
+**Two kinds of menu.** History's row menu is drawn inside the view (`rowMenu`). The Changes row menu is a popup overlay, which is a separate instance of this mod running with `mode: "menu"`. It gets plain-data props and sends its command back through `shared("gitstave.menu.<token>")`; the owner rechecks everything before acting. Anything in `init`, `render` or `close` has to handle `menuMode`.
+
+**Theme.** Views take colors from the palette `t` in `ui/theme.js`, not from Herdr's `theme()`. Both built-in palettes must have the same keys, so a new color goes into both.
+
+## Constraints that are easy to break
+
+- **Never call `cx.notify()` or `cx.spawn()` inside a render or virtual-list builder.** The host refuses it, and it once wedged pagination. Set a flag and let a timer act on it (`requestMore` / `pumpMore`). The UI stub host throws on violations.
+- **Keep work inside render short.** The host interrupts long scripts, and an interrupted render retries forever. Diff decoration is sliced for this reason (`DECO_SLICE`, `pumpDeco`).
+- **Dialogs paint last in `render`**, or the body covers them while they still block input.
+- **Coordinates:** event positions and `on_size_change` sizes are window pixels; divide by `settings().zoom` before comparing with layout values.
+- **Reads must not write under `.git`:** pass the `READ` flags, or the folder watch wakes for Gitstave's own reads. Pass file paths as literal pathspecs after `--`.
+- **Files are sandboxed.** The only write grant is `.patches` in the installed mod (`gpui-shell.json`), located through `appHome()` because `import.meta.url` is undefined. `exec` takes no stdin, so patches go through files there. Changing the grant means changing `PATCH_DIR` and `gpui-shell.json` together.
+- **Runtime:** no Node APIs or `setTimeout` (use `cx.timer`), and no host calls at module scope. Use `exec` from `herdr`.
+- **Platforms:** Windows and macOS, branching on `window()?.platform`. Normalize paths before comparing: Windows sends backslashes, mixed case and `\\?\` prefixes.
+- **`ui/syntax.js` and `ui/file-icons.js` are Gitstave's own copies.** Their comments about staying identical to other mods are outdated; edit them freely and don't sync other mods.
+
+## Test harness
+
+- `hooks.mjs` maps `herdr` to a host that runs real programs. `ui-hooks.mjs` stubs `herdr` and the gpui modules, and swaps `history.js` and `changes.js` for fakes, but only when `ui/app.js` imports them. A new export that `ui/app.js` uses also needs a fake in `test/stubs/ui/fake-history.mjs` or `fake-changes.mjs`, and a new builder method or component may need one in `builder.mjs`.
+- `stashes.js`, `outside.js` and `git.js` stay real in the UI suites. A UI test that reaches them must set `bench.exec`; the stub rejects otherwise.
+- `changes.test.mjs`, `actions.test.mjs` and `stashes.test.mjs` copy the module under test beside a small stub `git.js`. A new import in `changes.js` or `stashes.js` has to be added to those harnesses.
