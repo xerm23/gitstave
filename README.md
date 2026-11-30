@@ -20,6 +20,14 @@ The Local Changes list groups files by folder, the way lazygit's file tree does.
 
 Both diffs — a file's local changes and a commit's — colour each line by the file's format, the way lazygit pipes its diffs through delta: keywords, strings, comments and the rest are tinted on top of the added/removed backgrounds, and a paired removed/added line marks just the words that changed. The colours come from the active Gitstave palette, so light and dark themes both read well. A format the built-in lexer doesn't know, and a diff too large to colour, stays plain.
 
+## Large repositories
+
+The History graph draws at most about 40 lanes. A commit on a lane beyond that still shows its dot at the graph's right edge, with a small `›` on its row marking that more lanes exist; the lane layout itself stays complete, so nothing is forgotten, only kept off screen.
+
+A repository with linked worktrees watches each checkout's administrative folder for what matters to the whole repository — a checkout appearing, disappearing or switching branches. A sibling worktree staging its own files no longer wakes a refresh here.
+
+Snapshots cached between sessions remember the last history table and the last Changes list, keyed by a short hash of the ref list, and a repository with more than a couple of thousand changed files keeps its cache in memory for the session instead of writing the whole file list out.
+
 ## Keyboard
 
 Both tabs take the keyboard once something inside Gitstave has focus (a click anywhere in the view is enough). In the file list, `↑`/`↓` move file by file and `PageUp`/`PageDown` by ten, stepping over the group headers and folder rows; `Home`/`End` jump to the first and last file. `Enter` opens the selected file's diff, `Space` adds it to (or removes it from) the selection, `s` stages and `u` unstages the selected files, `c` focuses the commit form, and `Escape` backs out of the diff, the selection, or an input field in turn. In History, the same arrows move through commits and `Enter` opens the commit's details.

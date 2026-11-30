@@ -2,24 +2,40 @@
 //
 // - repository metadata is remembered by focused folder (and by root) so a
 //   reopen can draw cached rows before resolveRepo returns;
-// - history is keyed by common Git directory + scope + ref-signature, so two
-//   linked worktrees with the same refs reuse one table, while the selected
-//   commit/parent is a per-root overlay;
+// - history is keyed by common Git directory + scope + a short hash of the
+//   ref signature (the full signature is compared before a hit is trusted),
+//   so two linked worktrees with the same refs reuse one table, while the
+//   selected commit/parent is a per-root overlay;
 // - local changes and worktrees are per root.
 //
 // The in-memory maps survive this app run (new copies of the view). A bounded
 // copy is mirrored to localStorage so a new VM after a reload/reopen can paint
 // the last table immediately; writes are guarded until resolveRepo validates
 // the remembered root.
+//
+// The full ref signature is tens to hundreds of kilobytes at thousands of
+// refs, so it is never used as a key as-is: history entries are keyed by a
+// short hash of it, the persisted index that names one signature per scope
+// keeps only that hash, and each entry still carries the full signature — a
+// hit is trusted only after the two match, so a hash collision reads as a
+// miss.
 const KEY = "__herdrGitstaveCacheV2";
-const LS = "gitstave.v2.";
+// v3: history entries moved to short keys and the changes snapshot dropped
+// its derived groups, so everything saved by v2 is ignored rather than
+// trusted with the wrong shape.
+const LS = "gitstave.v3.";
 const MAX_ROOTS = 12;
 const MAX_HISTORY = 16;
 const MAX_BOOTSTRAP_COMMITS = 120;
+// An entry serializes to a few hundred bytes, and localStorage holds 900 KB
+// (lsSet's cap): past this many changed files the blob cannot fit, so it is
+// not serialized at all — the in-memory copy and the selection still are.
+const MAX_CHANGES_ENTRIES = 2000;
 
 const slash = (p) => String(p ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
 const keyOf = (p) => slash(p).toLowerCase();
 const scopeKey = (common, scope) => `${keyOf(common)}|${scope}`;
+const historyKey = (base, signature) => `${base}|${hash(signature)}`;
 
 function hash(text) {
   let h = 2166136261;
@@ -58,7 +74,11 @@ function persistRepos() {
   });
 }
 function persistLatest() {
-  lsSet("latest", Object.fromEntries(store().latest));
+  const s = store();
+  // One short key per scope, already derived when the entry was stored: the
+  // full signature each entry is validated against lives in the entry
+  // itself, not in this index.
+  lsSet("latest", Object.fromEntries([...s.latest].map(([base, { short }]) => [base, short])));
 }
 function persistSelections() {
   lsSet("selections", Object.fromEntries(store().selections));
@@ -79,13 +99,19 @@ export function hydrate() {
   const latest = lsGet("latest");
   const wanted = new Set();
   if (latest) {
-    for (const [k, signature] of Object.entries(latest)) {
+    for (const [k, short] of Object.entries(latest)) {
       const common = k.slice(0, k.lastIndexOf("|")), scope = k.slice(k.lastIndexOf("|") + 1);
-      s.latest.set(k, signature);
-      wanted.add(keyOf(common));
-      const entry = lsGet(`history.${hash(`${k}|${signature}`)}`);
-      if (entry?.state) s.history.set(entry.key ?? `${k}|${signature}`, entry.state);
-      else if (common && scope) s.latest.delete(k);
+      if (!common || !scope) continue;
+      const entryKey = `${k}|${short}`;
+      const entry = lsGet(`history.${hash(entryKey)}`);
+      // The stored entry must name its own key: a blob saved under this hash
+      // by anything else is not this signature's snapshot.
+      if (entry?.state && entry.key === entryKey) {
+        s.history.set(entryKey, entry.state);
+        const signature = entry.state?.snapshot?.signature;
+        if (signature) s.latest.set(k, { signature, short });
+        wanted.add(keyOf(common));
+      }
     }
   }
   // Load the other saved signatures for the same common directories, so a
@@ -178,8 +204,15 @@ export function sharedHistory(commonDir, scope, signature = null) {
   const s = hydrate();
   if (!commonDir) return null;
   const base = scopeKey(commonDir, scope);
-  const sign = signature || s.latest.get(base);
-  return sign ? s.history.get(`${base}|${sign}`) ?? null : null;
+  const latest = s.latest.get(base);
+  // The latest entry's short key is remembered beside its signature, so the
+  // usual lookup hashes nothing.
+  const sign = signature || latest?.signature;
+  if (!sign) return null;
+  const state = s.history.get(signature ? historyKey(base, sign) : `${base}|${latest.short}`);
+  // A short key may be claimed by a different signature — a hash collision,
+  // or a newer snapshot that replaced the entry. Trust only a full match.
+  return state?.snapshot?.signature === sign ? state : null;
 }
 
 export function sharedHistoryFor(commonDir, scope, head = null, branch = null) {
@@ -206,12 +239,15 @@ export function putHistory(commonDir, root, scope, state) {
   const signature = state?.snapshot?.signature;
   if (!commonDir || !signature) return;
   const base = scopeKey(commonDir, scope);
-  const entryKey = `${base}|${signature}`;
+  // The short key is derived once per snapshot; the latest index remembers
+  // it beside the signature so lookups hash nothing.
+  const short = hash(signature);
+  const entryKey = `${base}|${short}`;
   const sharedState = { ...state };
   delete sharedState.selected;
   delete sharedState.parent;
   s.history.set(entryKey, sharedState);
-  s.latest.set(base, signature);
+  s.latest.set(base, { signature, short });
   // Keep only the newest few signatures for this common directory and scope.
   const keys = [...s.history.keys()].filter((key) => key.startsWith(`${base}|`));
   for (const key of keys.slice(0, Math.max(0, keys.length - 2))) s.history.delete(key);
@@ -232,7 +268,9 @@ export function putHistory(commonDir, root, scope, state) {
   const bootstrappable = (stored.commits?.length ?? 0) <= MAX_BOOTSTRAP_COMMITS
     && (stored.nextOffset ?? stored.commits?.length ?? 0) <= MAX_BOOTSTRAP_COMMITS;
   if (bootstrappable) {
-    lsSet(`history.${hash(entryKey)}`, { key: entryKey, commonDir, scope, signature, at: Date.now(), state: stored });
+    // No `signature` field beside the state: the snapshot inside it already
+    // carries the one copy hydrate validates against.
+    lsSet(`history.${hash(entryKey)}`, { key: entryKey, commonDir, scope, at: Date.now(), state: stored });
   }
   touch(root);
 }
@@ -258,6 +296,13 @@ export function putChanges(root, state) {
   s.changes.set(key, { ...state, at: Date.now() });
   lsSet(`changes-sel.${hash(key)}`, { selected: state.selected ?? [], primary: state.primary ?? null });
   touch(root);
+  // The entry count is checked before serializing: a blob that cannot fit
+  // the 900 KB cap is never built, and a stale smaller one left by an earlier
+  // snapshot is dropped rather than trusted.
+  if ((state.entries?.length ?? 0) > MAX_CHANGES_ENTRIES) {
+    lsRemove(`changes.${hash(key)}`);
+    return;
+  }
   if (lsSet(`changes.${hash(key)}`, s.changes.get(key))) return;
   lsRemove(`changes.${hash(key)}`);
 }

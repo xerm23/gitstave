@@ -303,9 +303,18 @@ export default class Gitstave extends View {
     this.diffButtonPress = null;
     // The collapsed folder rows of the Changes list, by row key, and the toggle
     // the click that opened a double-click pair made (the pair's second click
-    // puts the folder back before it stages).
+    // puts the folder back before it stages). The counter bumps on every
+    // toggle: the cached row tree is keyed on it, since the Set itself is
+    // mutated in place.
     this.changeFoldersCollapsed = new Set();
+    this.changeFoldersVersion = 0;
     this.lastFolderToggle = null;
+    // The Changes list's row tree and the selected-entry list, built once per
+    // entries, search query and collapsed-folder state (selection changes are
+    // computed on top instead of rebuilding): rendering asks for them on
+    // every redraw.
+    this.changeRowsCache = null;
+    this.selectedEntriesCache = null;
     // The open diff's pointer state: the hovered hunk's row span, the press
     // that may become a dragged line selection, the finished selection, the
     // discard confirmation a floating button opened, and the scroll offset
@@ -1787,8 +1796,16 @@ export default class Gitstave extends View {
   // over each entry's whole path, matching a rename's old name too — and the
   // filter is view-only: the selection, the primary row and the open diff
   // are untouched, and rows the filter hides keep their selection.
+  //
+  // The tree is built once per entries, query and collapsed-folder state and
+  // kept until one of them moves; the group headers' selected state is not
+  // part of it — selection changes far more often, and the view asks
+  // changeGroupSelected on top of the cached rows instead.
   changeRows() {
     const query = this.filesQuery.trim().toLowerCase();
+    const cache = this.changeRowsCache;
+    if (cache && cache.groups === this.changes.groups && cache.query === query
+      && cache.folders === this.changeFoldersVersion) return cache.rows;
     const rows = [];
     const groups = [
       ["unstaged", this.changes.groups.unstaged ?? []],
@@ -1802,14 +1819,22 @@ export default class Gitstave extends View {
       // Select all / Deselect all control keeps acting on every entry in the
       // group through toggleGroup, which reads the unfiltered group.
       if (query && !matched.length) continue;
-      const selected = entries.length > 0 && entries.every((e) => this.changes.selected.has(e.key));
       rows.push({
         type: "header", group, key: `group:${group}`, count: entries.length,
-        matchCount: query ? matched.length : null, selected,
+        matchCount: query ? matched.length : null,
       });
       rows.push(...this.folderRows(group, matched, Boolean(query)));
     }
+    this.changeRowsCache = { groups: this.changes.groups, query, folders: this.changeFoldersVersion, rows };
     return rows;
+  }
+
+  // Whether a group header reads as selected: every entry in the group is.
+  // Computed per draw over the cached rows' groups, so a selection change
+  // never rebuilds the tree.
+  changeGroupSelected(group) {
+    const list = this.changes.groups[group] ?? [];
+    return list.length > 0 && list.every((entry) => this.changes.selected.has(entry.key));
   }
 
   entryMatches(entry, query) {
@@ -1888,10 +1913,18 @@ export default class Gitstave extends View {
     return null;
   }
 
+  // The selected entries in their group order, for the toolbar's buttons and
+  // the row actions. Cached per entries and selection: the toolbar asks on
+  // every redraw, and the selection object is replaced (never mutated in
+  // place) wherever it changes.
   selectedChangeEntries() {
-    const selected = this.changes.selected;
-    return [...(this.changes.groups.conflicts ?? []), ...(this.changes.groups.unstaged ?? []), ...(this.changes.groups.staged ?? [])]
+    const groups = this.changes.groups, selected = this.changes.selected;
+    const cache = this.selectedEntriesCache;
+    if (cache && cache.groups === groups && cache.selected === selected) return cache.entries;
+    const entries = [...(groups.conflicts ?? []), ...(groups.unstaged ?? []), ...(groups.staged ?? [])]
       .filter((entry) => selected.has(entry.key));
+    this.selectedEntriesCache = { groups, selected, entries };
+    return entries;
   }
 
   changeEntrySignature(entry) {
@@ -1930,7 +1963,9 @@ export default class Gitstave extends View {
           const entry = this.findChangeEntry(oldKey);
           if (entry) { reread = true; this.openChangeDiff(cx, entry, { force: true }); }
         }
-        putChanges(root, this.changesCacheState());
+        // Nothing moved: no putChanges. The cache already holds this
+        // fingerprint's snapshot, and the selection stays current through
+        // patchChanges, which every selection change already ran.
         return;
       }
       if (this.repo && (this.repo.head !== raw.head || this.repo.branch !== raw.branch)) {
@@ -2017,6 +2052,11 @@ export default class Gitstave extends View {
     const c = this.changes;
     const state = { ...c, selected: [...c.selected], diff: null, diffKey: null, diffSignature: null, diffLoading: false };
     delete state.snapshot;
+    // Entries are the one stored copy: groups and conflicts are what
+    // normalizeChanges derives from them when the cache is read back, and
+    // storing all three tripled the blob.
+    delete state.groups;
+    delete state.conflicts;
     // The staged token is long and a restored review must not carry it: a
     // write with a token-less review is refused as stale.
     if (state.review) { state.review = { ...state.review }; delete state.review.staged; }
@@ -2064,6 +2104,7 @@ export default class Gitstave extends View {
       if (toggle) {
         if (toggle.collapsed) this.changeFoldersCollapsed.add(key);
         else this.changeFoldersCollapsed.delete(key);
+        this.changeFoldersVersion++;
       }
       const entries = row.keys.map((fileKey) => this.findChangeEntry(fileKey)).filter(Boolean)
         .filter((entry) => row.group === "staged" || entry.group !== "staged");
@@ -2075,6 +2116,7 @@ export default class Gitstave extends View {
     const collapsed = this.changeFoldersCollapsed.has(key);
     if (collapsed) this.changeFoldersCollapsed.delete(key);
     else this.changeFoldersCollapsed.add(key);
+    this.changeFoldersVersion++;
     this.lastFolderToggle = { key, collapsed };
     cx.notify();
   }
@@ -2114,8 +2156,12 @@ export default class Gitstave extends View {
     if (!list.length) return;
     const keys = list.map((e) => e.key);
     const all = keys.every((key) => this.changes.selected.has(key));
-    if (all) for (const key of keys) this.changes.selected.delete(key);
-    else for (const key of keys) this.changes.selected.add(key);
+    // The selection set is replaced, never mutated in place: its identity is
+    // what the selected-entries cache (and the rows' staleness) keys on.
+    const selected = new Set(this.changes.selected);
+    if (all) for (const key of keys) selected.delete(key);
+    else for (const key of keys) selected.add(key);
+    this.changes.selected = selected;
     if (!all) this.changes.primary = keys[0];
     else if (!this.changes.primary || !this.changes.selected.has(this.changes.primary)) this.changes.primary = [...this.changes.selected][0] ?? null;
     this.anchor = keys[0];
@@ -2188,8 +2234,11 @@ export default class Gitstave extends View {
   togglePrimarySelection(cx) {
     const key = this.changes.primary;
     if (!key) return;
-    if (this.changes.selected.has(key)) this.changes.selected.delete(key);
-    else this.changes.selected.add(key);
+    // Replaced, not mutated: the selected-entries cache keys on identity.
+    const selected = new Set(this.changes.selected);
+    if (selected.has(key)) selected.delete(key);
+    else selected.add(key);
+    this.changes.selected = selected;
     if (!this.changes.selected.has(key) && this.changes.selected.size === 0) this.changes.primary = null;
     this.saveChangesSelection();
     cx.notify();

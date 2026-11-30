@@ -137,11 +137,20 @@ export async function run({ quick }) {
       await until(() => c.changes.diff?.rows?.length > 1000, "diff");
       await quiet(s);
       await poll(`${tag}/idle 20 s poll, Changes with a diff open`, s);
-      // Nothing changed on disk: does a poll keep what the person was looking at?
+      // Nothing changed on disk: does a poll keep what the person was looking
+      // at, and write no changes cache for the unchanged refresh?
       const rows = c.changes.diff.rows;
       c.diffSelect = { start: 5, end: 8 };
+      const ls = globalThis.localStorage;
+      const realSetItem = ls.setItem;
+      let blobWrites = 0;
+      ls.setItem = (key, value) => {
+        if (key.includes(".changes.") && !key.includes(".changes-sel.")) blobWrites++;
+        return realSetItem.call(ls, key, value);
+      };
       c.lastPoll = 0; c.poll(cx); await sleep(300); await quiet(s);
-      results.push({ name: `${tag}/  ... an idle poll kept the diff rows: ${c.changes.diff.rows === rows}; kept the line selection: ${Boolean(c.diffSelect)}`, note: true });
+      ls.setItem = realSetItem;
+      results.push({ name: `${tag}/  ... an idle poll kept the diff rows: ${c.changes.diff.rows === rows}; kept the line selection: ${Boolean(c.diffSelect)}; changes-blob writes: ${blobWrites}`, note: true });
       let rev = 0;
       await scenario(`${tag}/save the open file: new diff`, s, () => {
         appendFileSync(join(dir, "big-diff.js"), `// edit ${++rev}\n`);

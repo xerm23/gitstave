@@ -78,3 +78,57 @@ test("dispatch folds verbatim Windows names onto the watched root, and only that
     ["/home/u/repo/a.txt"]);
   assert.deepEqual(worktree, { changes: 1, refs: 0, meta: 0, stash: 0 });
 });
+
+test("worktrees/ events: a sibling's index, logs and operation files wake nothing; its HEAD wakes refs and meta", () => {
+  const refsMeta = { changes: 0, refs: 1, meta: 1, stash: 0 };
+  // The main checkout's worktree watch: events below its own .git/worktrees
+  // arrive after the `.git/` strip, from a linked checkout's sibling.
+  const mainRoot = probe({ path: "C:/Users/t/repo", scope: "worktree" }, [
+    "C:/Users/t/repo/.git/worktrees/wt2/index",
+    "C:/Users/t/repo/.git/worktrees/wt2/logs/HEAD",
+    "C:/Users/t/repo/.git/worktrees/wt2/ORIG_HEAD",
+    "C:/Users/t/repo/.git/worktrees/wt2/MERGE_HEAD",
+    "C:/Users/t/repo/.git/worktrees/wt2/rebase-merge/onto",
+  ]);
+  assert.deepEqual(mainRoot, none);
+
+  // The same events through a linked checkout's shared-common-directory watch
+  // (the main .git, watched as `shared`) — the spelling a sibling worktree's
+  // writes arrive in from any checkout of the repository.
+  const shared = probe({ path: "C:/Users/t/repo/.git", scope: "shared" }, [
+    "C:/Users/t/repo/.git/worktrees/wt2/index",
+    "C:/Users/t/repo/.git/worktrees/wt2/logs/refs/stash",
+    "C:/Users/t/repo/.git/worktrees/wt2/sequencer/todo",
+  ]);
+  assert.deepEqual(shared, none);
+
+  // A branch switch in the sibling worktree moves its HEAD: refs and meta.
+  assert.deepEqual(probe({ path: "C:/Users/t/repo/.git", scope: "shared" },
+    ["C:/Users/t/repo/.git/worktrees/wt2/HEAD"]), refsMeta);
+  // Git replaces HEAD through HEAD.lock; a watcher may report the lock name.
+  assert.deepEqual(probe({ path: "C:/Users/t/repo/.git", scope: "shared" },
+    ["C:/Users/t/repo/.git/worktrees/wt2/HEAD.lock"]), refsMeta);
+  // From the main checkout's own worktree watch, after the `.git/` strip.
+  assert.deepEqual(probe({ path: "C:/Users/t/repo", scope: "worktree" },
+    ["C:/Users/t/repo/.git/worktrees/wt2/HEAD"]), refsMeta);
+
+  // The entry's identity files, and the entry itself appearing or going.
+  assert.deepEqual(probe({ path: "C:/Users/t/repo/.git", scope: "shared" },
+    ["C:/Users/t/repo/.git/worktrees/wt2/gitdir"]), refsMeta);
+  assert.deepEqual(probe({ path: "C:/Users/t/repo/.git", scope: "shared" },
+    ["C:/Users/t/repo/.git/worktrees/wt2/locked"]), refsMeta);
+  assert.deepEqual(probe({ path: "C:/Users/t/repo/.git", scope: "shared" },
+    ["C:/Users/t/repo/.git/worktrees/wt2"]), refsMeta);
+
+  // A platform that names only the `worktrees` folder refreshes both.
+  assert.deepEqual(probe({ path: "C:/Users/t/repo/.git", scope: "shared" },
+    ["C:/Users/t/repo/.git/worktrees"]), refsMeta);
+
+  // A linked worktree's own folder is watched separately as `git`: its own
+  // index is its checkout's index, and its own HEAD is a plain HEAD.
+  const own = probe({ path: "C:/Users/t/repo/.git/worktrees/wt1", scope: "git" }, [
+    "C:/Users/t/repo/.git/worktrees/wt1/index",
+    "C:/Users/t/repo/.git/worktrees/wt1/HEAD",
+  ]);
+  assert.deepEqual(own, { changes: 1, refs: 1, meta: 1, stash: 0 });
+});

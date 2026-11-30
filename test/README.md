@@ -7,8 +7,8 @@ From the repository root:
 
 ```sh
 node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs
-node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-refresh.test.js
-node --test test/diff-rows.test.mjs
+node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-refresh.test.js test/ui-cache.test.js
+node --test test/diff-rows.test.mjs test/cache.test.mjs
 ```
 
 - `changes.test.mjs`: status grouping and review tokens, staged/unstaged
@@ -76,7 +76,11 @@ node --test test/diff-rows.test.mjs
   plain-spelled roots and vice versa, in both directions — so branch and stash
   events still land, the root-overflow event still fires everything, events
   under unrelated roots stay silent, and POSIX and plain paths are untouched.
-  Pure dispatch: no folder watch is started.
+  It also covers the `worktrees/` filter: a sibling checkout's index, logs and
+  operation files wake nothing from the main or a linked checkout's watches,
+  while its HEAD (or the HEAD.lock a replace writes first), its gitdir,
+  locked, the entry itself and a report naming only the `worktrees` folder
+  wake refs and meta. Pure dispatch: no folder watch is started.
 - `ui-history.test.js`: the UI layer of the History improvements, on the same
   stub host and controllable backends. Phase 1: the split divider's one-press
   drag clamping at both limits and ending on the first button-less move, the
@@ -140,5 +144,24 @@ node --test test/diff-rows.test.mjs
   a stuck chain), an unchanged re-read keeping the rows, hover and selection
   without a redraw while a changed file, note or kind refreshes, and
   `diffRowAt` under zoom 1, 1.1 and 1.5 with and without scroll.
+- `ui-cache.test.js`: the phase 2 render and cache work on the stub host. The
+  Changes row tree built once per entries, search query and collapsed folders
+  and never for a selection (the group headers' selected state is computed on
+  top), the selected-entry list cached per selection, an unchanged refresh
+  writing no changes blob while the selection stays current through
+  `patchChanges`, the stored snapshot carrying entries once with a restored
+  cache rebuilding its groups, the diff pane rendering at the snapshot's own
+  width, the graph's lane cap (at most `LANE_CAP` lanes drawn, a commit beyond
+  it dotted at the edge with a mark that more exist, collinear halves of one
+  lane merged into a single line), and a sibling worktree's watch events
+  through the real controller: its `git add` runs no Git, its HEAD change
+  wakes the refs, Changes and worktree reads.
+- `cache.test.mjs`: the snapshot cache as a pure module, with a Map standing
+  in for localStorage. History entries keyed by a short hash of the full ref
+  signature with the persisted index holding only that hash, a hash collision
+  refused as a miss (the stored entry's full signature must match), hydration
+  reading only the v3 storage prefix while a complete v2-era entry is
+  ignored, and `putChanges` skipping the blob past the entry cap while
+  keeping the in-memory copy and the selection.
 
 Fixtures live in the system temp folder and are removed when each file ends.

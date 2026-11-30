@@ -21,10 +21,10 @@ Run from the repository root. The suites need different import hooks, so a bare 
 node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs
 
 # UI suites, real controller and views on a stub host (about 20 s)
-node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-refresh.test.js test/ui-diff-render.test.js test/ui-recovery.test.js
+node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-refresh.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-cache.test.js
 
-# Pure module, no hooks
-node --test test/diff-rows.test.mjs
+# Pure modules, no hooks
+node --test test/diff-rows.test.mjs test/cache.test.mjs
 
 # One test: use the hooks of the file's suite. A pattern that matches nothing
 # still reports one pass, so check the test name in the output.
@@ -55,13 +55,13 @@ herdr-app check .
 - `history.js`: read-only paged log with graph lanes, commit details, comparisons, file history.
 - `changes.js`: status, previews and every index, working-tree and commit write.
 - `stashes.js`: the stash stack, built on `changes.js` queues and checks.
-- `watch.js`: turns folder events into changes, refs, meta and stash invalidations.
+- `watch.js`: turns folder events into changes, refs, meta and stash invalidations, sorting `worktrees/` paths so a sibling checkout's own writes wake nothing.
 
 The header comments of `history.js`, `changes.js` and `stashes.js` are the contracts for their data shapes and guarantees. Read them first and keep them in step with the code.
 
-**Controller.** `ui/app.js` holds one `Gitstave` class with all state, loading, input handling and dialogs; `main.js` only forwards to it. The `ui/*-view.js` files draw what the controller exposes (`renderX(app, t, mono, cx)`) and own no state. Layout constants the controller hit-tests against (`DIFF_ROW`, `DIFF_BUTTON_*`, `DETAIL_DIVIDER_H`) are exported from the views, so drawing and pointer math share one value.
+**Controller.** `ui/app.js` holds one `Gitstave` class with all state, loading, input handling and dialogs; `main.js` only forwards to it. The `ui/*-view.js` files draw what the controller exposes (`renderX(app, t, mono, cx)`) and own no state. Layout constants the controller hit-tests against (`DIFF_ROW`, `DIFF_BUTTON_*`, `DETAIL_DIVIDER_H`) are exported from the views, so drawing and pointer math share one value. The Changes row tree (`changeRows`) and the selected-entry list are cached per entries, search query and collapsed folders — a selection change is computed on top instead of rebuilding — and the History graph draws at most `LANE_CAP` lanes (`ui/lanes.js`), with a commit beyond the cap dotted at the edge.
 
-**Startup and cache.** `ui/cache.js` keeps snapshots on `globalThis`, mirrored to localStorage, so a reopen paints before Git answers. That cached repo is provisional: writes stay refused until `resolveRepo` confirms it (`this.validated`). History is keyed by common Git directory + scope + ref signature, so linked worktrees share it; changes, worktrees and selections are per root. Stashes are never persisted. Gitstave follows the active Herdr space (`syncSpace`), only for local ones. Only a terminal's folder moves it: focusing a mod (a file tab, Gitstave's own pane) keeps the space's last one, and a space's `folder` is only where it was created, so it is the last resort.
+**Startup and cache.** `ui/cache.js` keeps snapshots on `globalThis`, mirrored to localStorage, so a reopen paints before Git answers. That cached repo is provisional: writes stay refused until `resolveRepo` confirms it (`this.validated`). History is keyed by common Git directory + scope + a short hash of the ref signature — the full signature is stored with each entry and compared before a hit is trusted — so linked worktrees share it; changes, worktrees and selections are per root, and an unchanged refresh writes no changes cache (the selection rides `patchChanges`). Stashes are never persisted. Gitstave follows the active Herdr space (`syncSpace`), only for local ones. Only a terminal's folder moves it: focusing a mod (a file tab, Gitstave's own pane) keeps the space's last one, and a space's `folder` is only where it was created, so it is the last resort.
 
 **Reads.** Every async read captures `this.gen`, the root and usually a sequence number, and drops its result if they moved (`current(gen, root)`). Switching repositories bumps `gen`. Refreshes keep one read in flight and one queued; a 20 s poll (`poll`, Changes only, plus the showing tab while the watch is unhealthy) covers dropped watch events, and entering a tab reads it at once. Watch-driven reads back off under load (`paceDelay`); `housekeeping` runs no Git.
 

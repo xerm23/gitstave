@@ -23,6 +23,9 @@ export class El {
   checked(value) { return this.set("checked", value); }
   id(value) { return this.set("id", value); }
   top(value) { return this.set("top", value); }
+  left(value) { return this.set("left", value); }
+  w(value) { return this.set("w", value); }
+  min_w(value) { return this.set("min_w", value); }
   h(value) { return this.set("h", value); }
   max_h(value) { return this.set("max_h", value); }
   size(...args) { return this.set("size", args); }

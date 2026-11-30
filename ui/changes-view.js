@@ -140,7 +140,7 @@ function fileList(app, t, mono, cx) {
     .when(count === 0 && (!filtering || !app.changes.entries.length), (e) => e.child(emptyState("No local changes", "Working tree and index match HEAD.", t, { glyph: "check" })))
     .when(count > 0, (e) => e.child(v_virtual_list(app.ids.files, count, rows.map((row) => row.type === "header" ? GROUP_HEADER_HEIGHT + GROUP_GAP : FILE_ROW), (i) => rows[i]?.key ?? String(i),
       (range) => rows.slice(range.start, range.end).map((row, index) => {
-        if (row.type === "header") return v_flex().pt(GROUP_GAP).child(groupHeader(row.group, row.count, t, row.selected, groupBorder(row.group, t), row.matchCount));
+        if (row.type === "header") return v_flex().pt(GROUP_GAP).child(groupHeader(row.group, row.count, t, app.changeGroupSelected(row.group), groupBorder(row.group, t), row.matchCount));
         // The bordered block runs to the next group header; its last row — a
         // file or a collapsed folder — carries the rounded bottom.
         const next = rows[range.start + index + 1]?.type;
@@ -272,7 +272,10 @@ function diffPane(app, t, mono, cx) {
   const pane = v_flex().flex_1().min_h(0);
   if (!d) return pane.child(header).child(emptyState("Select a file", "Choose a row to see its staged, unstaged, or untracked diff.", t, { glyph: "commit" }));
   const rows = d.rows ?? [];
-  const width = diffWidth(rows);
+  // The snapshot's own width: normalizeChangeDiff computed it once when the
+  // diff was read, and re-scanning every row on each render was the pane's
+  // remaining per-redraw cost at thousands of lines.
+  const width = d.width ?? diffWidth(rows);
   const deco = decorateDiffRows(rows, d.path);
   const SYNTAX = syntaxColors(t);
   const band = wordBand(t);
