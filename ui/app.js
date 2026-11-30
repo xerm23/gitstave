@@ -372,6 +372,7 @@ export default class Gitstave extends View {
     // reread whenever that mod's folder changes, so installing it needs no
     // restart. The rows fall back to this mod's own glyphs without it.
     followFileIcons(this, cx);
+    this.spaceFolders = new Map(); // space id -> the folder a terminal there last gave
     this.space = this.spaceContext();
     const path = this.space.machine ? null : props()?.folder || this.space.path;
     const primed = this.bootstrap(path);
@@ -444,24 +445,36 @@ export default class Gitstave extends View {
     this.changeDiffBusy = null; this.changeDiffAgain = false;
   }
 
+  // The folder Gitstave follows. Only a terminal says where the work is: a file
+  // or diff tab (and Gitstave's own pane) is a mod with no folder, and a
+  // space's `folder` is just where it was created, often another repository.
+  // So a mod in focus keeps the space where its terminals last put it. Without
+  // that, the space's first terminal decides, and its folder is the last resort.
   spaceContext() {
     const space = spaces().find((s) => s.active);
+    if (space?.machine) return { id: space.id, machine: space.machine, path: null };
+    const terminals = panes().filter((pane) => !pane.mod && pane.cwd);
+    const last = this.spaceFolders.get(space?.id);
+    const f = focused();
     let path = null;
-    if (!space?.machine) {
-      const f = focused();
-      if (f && (!space || f.space === space.id)) {
-        path = f?.cwd || (f?.pane && panes().find((p) => p.pane === f.pane)?.cwd);
-      }
-      if (!path && space) {
-        const tab = space.tabs?.find((item) => item.active);
-        if (tab) {
-          const candidates = panes().filter((pane) => pane.tab === tab.id && pane.cwd);
-          path = (candidates.find((pane) => pane.focused) ?? candidates[0])?.cwd;
-        }
-      }
-      path ||= space?.folder;
+    if (f?.terminal && (!space || f.space === space.id)) {
+      path = f.cwd || (f.pane && terminals.find((pane) => pane.pane === f.pane)?.cwd);
     }
-    return { id: space?.id, machine: space?.machine, path: space?.machine ? null : path || null };
+    if (!path && space) {
+      const tab = space.tabs?.find((item) => item.active);
+      const shown = tab ? terminals.filter((pane) => pane.tab === tab.id) : [];
+      path = (shown.find((pane) => pane.focused)
+        ?? shown.find((pane) => last && samePath(pane.cwd, last)) ?? shown[0])?.cwd;
+    }
+    path ||= last;
+    if (!path) {
+      for (const tab of space?.tabs ?? []) {
+        path = terminals.find((pane) => pane.tab === tab.id)?.cwd;
+        if (path) break;
+      }
+    }
+    if (path) this.spaceFolders.set(space?.id, path);
+    return { id: space?.id, machine: space?.machine, path: path || space?.folder || null };
   }
 
   syncSpace(cx) {

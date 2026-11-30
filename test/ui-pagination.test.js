@@ -657,7 +657,7 @@ test("the active space owns the repository, watches and commit draft across rapi
     assert.equal(await host.settle(), true);
     client.commitSubject.set_value("First project");
     bench.space = { id: "second", folder: "C:/Users/fixture" };
-    bench.focus = { space: "second", cwd: "D:/second" };
+    bench.focus = { space: "second", terminal: "t2", cwd: "D:/second" };
     // Let the registered host timer detect the first switch.
     await sleep(1050);
     assert.equal(await host.settle(), true);
@@ -687,6 +687,86 @@ test("the active space owns the repository, watches and commit draft across rapi
     assert.equal(client.history.snapshot.root, bench.repo);
     assert.equal(client.watch.dirs[0].path, bench.repo);
     assert.equal(client.commitSubject.value(), "First project");
+    assert.deepEqual(bench.errors, []);
+  } finally {
+    host.shutdown();
+  }
+});
+
+// A file opened from the Files panel is a mod tab: it takes the focus and the
+// tab, and has no folder. `folder` is where the space was created.
+function fileTabBench(bench) {
+  const tabs = (active) => ["work", "other", "file"].map((id) => ({ id, active: id === active }));
+  const terminals = [
+    { pane: "p1", terminal: "t1", tab: "work", cwd: "D:/first" },
+    { pane: "p2", terminal: "t2", tab: "work", cwd: "D:\work" },
+    { pane: "p3", terminal: "t3", tab: "other", cwd: "D:/other" },
+  ];
+  const file = { pane: "pf", terminal: null, mod: "better-files-search", tab: "file", cwd: null };
+  const show = (space, active, focus, panes = [...terminals, file]) => {
+    bench.space = { id: space, folder: "D:/elsewhere", tabs: tabs(active) };
+    bench.panes = panes;
+    bench.focus = { space, tab: active, pane: null, terminal: null, cwd: null, ...focus };
+  };
+  return { show, terminals, file };
+}
+
+test("opening a file tab keeps the repository its terminal was showing", async () => {
+  const { client, host, bench } = newClient();
+  try {
+    const { show, terminals, file } = fileTabBench(bench);
+    show("a", "work", { pane: "p2", terminal: "t2", cwd: "D:\work" });
+    client.syncSpace(host.cx);
+    assert.equal(await host.settle(), true);
+    const root = client.repo.root;
+    client.commitSubject.set_value("Draft");
+    const gen = client.gen;
+
+    show("a", "file", { pane: "pf" });
+    assert.equal(client.syncSpace(host.cx), false);
+    // A folder reported for a mod is not where the person works.
+    show("a", "file", { pane: "pf", cwd: "D:/elsewhere" });
+    assert.equal(client.syncSpace(host.cx), false);
+    // Nor does focusing a mod beside the terminals pick another one of them.
+    const beside = { ...file, tab: "work" };
+    show("a", "work", { pane: "pf" }, [...terminals, beside]);
+    assert.equal(client.syncSpace(host.cx), false);
+    assert.equal(client.gen, gen);
+    assert.equal(client.repo.root, root);
+    assert.equal(client.commitSubject.value(), "Draft");
+
+    // A terminal tab is still followed, and the space comes back as it was
+    // left, even when its file tab is the one showing.
+    show("a", "other", { pane: "p3", terminal: "t3", cwd: "D:/other" });
+    assert.equal(client.syncSpace(host.cx), true);
+    assert.equal(client.space.path, "D:/other");
+    show("b", "none", { pane: "p9", terminal: "t9", cwd: "D:/b" }, []);
+    assert.equal(client.syncSpace(host.cx), true);
+    assert.equal(client.space.path, "D:/b");
+    show("a", "file", { pane: "pf" });
+    assert.equal(client.syncSpace(host.cx), true);
+    assert.equal(client.space.path, "D:/other");
+    assert.equal(await host.settle(), true);
+    assert.equal(client.repo.root, "D:/other");
+    assert.deepEqual(bench.errors, []);
+  } finally {
+    host.shutdown();
+  }
+});
+
+test("a space first seen on a file tab shows its first terminal's repository", async () => {
+  const { client, host, bench } = newClient();
+  try {
+    const { show, file } = fileTabBench(bench);
+    const focus = { pane: "pf", cwd: "D:/elsewhere" };
+    show("a", "file", focus);
+    client.syncSpace(host.cx);
+    assert.equal(client.space.path, "D:/first");
+    // Without any terminal, the folder it was created in is all there is.
+    show("c", "file", focus, [file]);
+    client.syncSpace(host.cx);
+    assert.equal(client.space.path, "D:/elsewhere");
+    assert.equal(await host.settle(), true);
     assert.deepEqual(bench.errors, []);
   } finally {
     host.shutdown();

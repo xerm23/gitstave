@@ -97,7 +97,10 @@ node --test test/diff-rows.test.mjs
   pill is de-duplicated — staging or discarding exactly its lines, the
   discard confirmation, a dragged selection aiming the buttons at its range,
   the pills clamped a row below the header, and a leaked press-on-button not
-  swallowing the action. No Git is spawned; the suite runs in seconds.
+  swallowing the action. It also covers following the active space: switches
+  between spaces, a file tab or other mod in focus keeping the terminal's
+  repository, and a space first seen on a file tab. No Git is spawned; the
+  suite runs in seconds.
 - `diff-rows.test.mjs`: the diff drawers' decoration. It covers the lexer's runs
   for a file's format, the delta-style word marks on a paired removed/added
   line, an open block comment carrying across rows and resetting at a hunk,
