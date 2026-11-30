@@ -16,3 +16,7 @@ export function exec(command, args = [], options = {}) {
     });
   });
 }
+
+// changes.js resolves its granted patch directory from the app home; these
+// fixtures point it at the harness directory before changes.js loads.
+export function appHome() { return globalThis.__gcAppHome ?? ""; }

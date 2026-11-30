@@ -5,7 +5,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import {
-  cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
+  cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -20,6 +20,9 @@ const modDir = dirname(here);
 const harness = mkdtempSync(join(tmpdir(), "gc-changes-harness-"));
 writeFileSync(join(harness, "package.json"), '{"type":"module"}\n');
 cpSync(join(modDir, "changes.js"), join(harness, "changes.js"));
+// changes.js resolves its patch directory from the app home at load time,
+// so the harness directory stands in for it before the module imports.
+globalThis.__gcAppHome = harness;
 writeFileSync(join(harness, "git.js"), `
 import { execFile } from "node:child_process";
 export function git(cwd, args) {
@@ -34,7 +37,7 @@ export function git(cwd, args) {
 }
 `);
 
-const { readChanges, changeDiff, writeChanges } = await import(pathToFileURL(join(harness, "changes.js")).href);
+const { readChanges, changeDiff, writeChanges, filterPatch, writeDiffLines } = await import(pathToFileURL(join(harness, "changes.js")).href);
 
 const fixtures = mkdtempSync(join(tmpdir(), "gc-changes-fixtures-"));
 process.on("exit", () => {
@@ -761,6 +764,214 @@ test("detects a merge in a linked worktree through its own Git directory", async
   assert.equal(changes.operation?.name, "merge");
   assert.equal(changes.conflictCount, 1);
   assert.equal(changes.canCommit, false);
+});
+
+// ---- partial writes -----------------------------------------------------------
+
+// The row indices both sides agree on: one row per line from the first "@@".
+function rowsOf(patch) {
+  const lines = String(patch).replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n");
+  const first = lines.findIndex((line) => line.startsWith("@@"));
+  return { header: lines.slice(0, first), rows: lines.slice(first) };
+}
+
+test("filterPatch maps unpicked rows to context on the target side and drops the rest", () => {
+  const patch = [
+    "diff --git a/p.txt b/p.txt",
+    "index 1111111..2222222 100644",
+    "--- a/p.txt",
+    "+++ b/p.txt",
+    "@@ -1,5 +1,5 @@",
+    " keep",
+    "-old1",
+    "-old2",
+    "+new1",
+    "+new2",
+    " mid",
+    " tail",
+  ].join("\n") + "\n";
+  const { rows } = rowsOf(patch);
+  const at = (text) => rows.indexOf(text);
+
+  // Staging (+new1 only): the index matches the old side, so unpicked "-" rows
+  // stay as context and unpicked "+" rows drop.
+  assert.equal(filterPatch(patch, [at("+new1")], "old"), [
+    "diff --git a/p.txt b/p.txt",
+    "index 1111111..2222222 100644",
+    "--- a/p.txt",
+    "+++ b/p.txt",
+    "@@ -1,5 +1,6 @@",
+    " keep",
+    " old1",
+    " old2",
+    "+new1",
+    " mid",
+    " tail",
+  ].join("\n") + "\n");
+
+  // Discarding (-old1 only): the worktree matches the new side, so unpicked
+  // "+" rows stay as context and unpicked "-" rows drop. The old side is the
+  // result, so the mapped rows count there too.
+  assert.equal(filterPatch(patch, [at("-old1")], "new"), [
+    "diff --git a/p.txt b/p.txt",
+    "index 1111111..2222222 100644",
+    "--- a/p.txt",
+    "+++ b/p.txt",
+    "@@ -1,6 +1,5 @@",
+    " keep",
+    "-old1",
+    " new1",
+    " new2",
+    " mid",
+    " tail",
+  ].join("\n") + "\n");
+
+  // Nothing picked, or only context rows picked: no hunks survive.
+  assert.equal(filterPatch(patch, [], "old"), "");
+  assert.equal(filterPatch(patch, [at(" keep")], "new"), "");
+});
+
+test("stages the picked hunk's lines without staging the rest of the file", async () => {
+  const dir = newRepo();
+  write(dir, "p.txt", ["one", "two", "three", "four", "five", "six"].join("\n") + "\n");
+  commitAll(dir, "p");
+  write(dir, "p.txt", ["one", "TWO", "three", "four", "five", "SIX"].join("\n") + "\n");
+  const repo = repoOf(dir);
+  const changes = await readChanges(repo);
+  const entry = entryOf(changes, "unstaged:p.txt");
+  const diff = await changeDiff(repo, entry);
+  assert.equal(diff.kind, "text");
+  assert.match(diff.text, /\+TWO/);
+  assert.match(diff.text, /\+SIX/);
+  // Six lines apart, the edits land in separate hunks; pick only the second.
+  const { rows } = rowsOf(diff.text);
+  const picked = [rows.indexOf("-six"), rows.indexOf("+SIX")];
+  assert.ok(picked.every((n) => n >= 0));
+
+  const result = await writeDiffLines(repo, changes.review, entry, "stage", diff.text, picked);
+  assert.equal(result.code, "ok");
+  assert.ok(result.changes);
+  // The patch file is written into the app home's granted .patches directory
+  // — under mods/gitstave, the layout the real installed location uses — and
+  // unlinked after the apply, so the directory exists and ends empty.
+  const patches = join(harness, "mods", "gitstave", ".patches");
+  assert.ok(existsSync(patches));
+  assert.deepEqual(readdirSync(patches), []);
+
+  const after = await readChanges(repo);
+  const staged = await changeDiff(repo, entryOf(after, "staged:p.txt"));
+  assert.match(staged.text, /\+SIX/);
+  assert.doesNotMatch(staged.text, /\+TWO/);
+  const unstaged = await changeDiff(repo, entryOf(after, "unstaged:p.txt"));
+  assert.match(unstaged.text, /\+TWO/);
+  assert.doesNotMatch(unstaged.text, /\+SIX/);
+});
+
+test("stages a single added row independently of its removed pair", async () => {
+  const dir = newRepo();
+  write(dir, "p.txt", "one\ntwo\nthree\n");
+  commitAll(dir, "p");
+  write(dir, "p.txt", "one\nTWO\nthree\n");
+  const repo = repoOf(dir);
+  const changes = await readChanges(repo);
+  const entry = entryOf(changes, "unstaged:p.txt");
+  const diff = await changeDiff(repo, entry);
+  const { rows } = rowsOf(diff.text);
+
+  // Only the "+TWO" row is picked: the unpicked "-two" stays in the index as
+  // context, so the index keeps the old line and gains the new one beside it.
+  const result = await writeDiffLines(repo, changes.review, entry, "stage", diff.text, [rows.indexOf("+TWO")]);
+  assert.equal(result.code, "ok");
+  assert.equal(tryRun(dir, "show", ":p.txt").stdout, "one\ntwo\nTWO\nthree\n");
+  // The working file is untouched by a stage.
+  assert.equal(read(dir, "p.txt"), "one\nTWO\nthree\n");
+});
+
+test("discards the picked lines from the working tree only", async () => {
+  const dir = newRepo();
+  write(dir, "p.txt", ["one", "two", "three", "four", "five", "six"].join("\n") + "\n");
+  commitAll(dir, "p");
+  write(dir, "p.txt", ["one", "TWO", "three", "four", "five", "SIX"].join("\n") + "\n");
+  const repo = repoOf(dir);
+  const changes = await readChanges(repo);
+  const entry = entryOf(changes, "unstaged:p.txt");
+  const diff = await changeDiff(repo, entry);
+  const { rows } = rowsOf(diff.text);
+
+  // Pick the second edit's pair: the worktree loses SIX and regains six,
+  // while TWO stays as it is.
+  const picked = [rows.indexOf("-six"), rows.indexOf("+SIX")];
+  const result = await writeDiffLines(repo, changes.review, entry, "discard", diff.text, picked);
+  assert.equal(result.code, "ok");
+  assert.equal(read(dir, "p.txt"), ["one", "TWO", "three", "four", "five", "six"].join("\n") + "\n");
+  // The index is untouched by a discard.
+  assert.equal(tryRun(dir, "show", ":p.txt").stdout, ["one", "two", "three", "four", "five", "six"].join("\n") + "\n");
+});
+
+test("unstages the picked hunk's lines of a staged file", async () => {
+  const dir = newRepo();
+  write(dir, "p.txt", ["one", "two", "three", "four", "five", "six"].join("\n") + "\n");
+  commitAll(dir, "p");
+  write(dir, "p.txt", ["one", "TWO", "three", "four", "five", "SIX"].join("\n") + "\n");
+  run(dir, "add", "p.txt");
+  const repo = repoOf(dir);
+  const changes = await readChanges(repo);
+  const entry = entryOf(changes, "staged:p.txt");
+  const diff = await changeDiff(repo, entry);
+  const { rows } = rowsOf(diff.text);
+
+  // Unstage the second edit's pair: the index loses SIX, the worktree keeps it.
+  const picked = [rows.indexOf("-six"), rows.indexOf("+SIX")];
+  const result = await writeDiffLines(repo, changes.review, entry, "unstage", diff.text, picked);
+  assert.equal(result.code, "ok");
+  assert.equal(tryRun(dir, "show", ":p.txt").stdout, ["one", "TWO", "three", "four", "five", "six"].join("\n") + "\n");
+  const after = await readChanges(repo);
+  const staged = await changeDiff(repo, entryOf(after, "staged:p.txt"));
+  assert.match(staged.text, /\+TWO/);
+  assert.doesNotMatch(staged.text, /\+SIX/);
+  assert.equal(read(dir, "p.txt"), ["one", "TWO", "three", "four", "five", "SIX"].join("\n") + "\n");
+});
+
+test("refuses a line write when the displayed diff no longer matches the file", async () => {
+  const dir = newRepo();
+  write(dir, "p.txt", "one\ntwo\nthree\n");
+  commitAll(dir, "p");
+  write(dir, "p.txt", "one\nTWO\nthree\n");
+  const repo = repoOf(dir);
+  const changes = await readChanges(repo);
+  const entry = entryOf(changes, "unstaged:p.txt");
+  const diff = await changeDiff(repo, entry);
+  const { rows } = rowsOf(diff.text);
+
+  // The file moves after the diff was read: the old text is now a lie.
+  write(dir, "p.txt", "one\nTWO!\nthree\n");
+  const result = await writeDiffLines(repo, changes.review, entry, "stage", diff.text, [rows.indexOf("+TWO")]);
+  assert.equal(result.code, "stale");
+  assert.match(result.message, /changed since the diff was shown/i);
+  // The index was never touched by the refused write.
+  assert.equal(tryRun(dir, "show", ":p.txt").stdout, "one\ntwo\nthree\n");
+});
+
+test("refuses a line write on an untracked file or with nothing picked", async () => {
+  const dir = newRepo();
+  write(dir, "new.txt", "hello\n");
+  const repo = repoOf(dir);
+  const changes = await readChanges(repo);
+  const entry = entryOf(changes, "unstaged:new.txt");
+  assert.ok(entry?.untracked);
+  const diff = await changeDiff(repo, entry);
+  assert.equal(diff.kind, "text");
+  const untracked = await writeDiffLines(repo, changes.review, entry, "stage", diff.text, [1]);
+  assert.equal(untracked.code, "invalid");
+
+  write(dir, "p.txt", "one\n");
+  commitAll(dir, "p");
+  write(dir, "p.txt", "two\n");
+  const edited = await readChanges(repo);
+  const tracked = entryOf(edited, "unstaged:p.txt");
+  const trackedDiff = await changeDiff(repo, tracked);
+  const nothing = await writeDiffLines(repo, edited.review, tracked, "stage", trackedDiff.text, []);
+  assert.equal(nothing.code, "nothing");
 });
 
 // ---- cleanup ---------------------------------------------------------------

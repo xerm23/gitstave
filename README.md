@@ -1,0 +1,60 @@
+# Gitstave
+
+Gitstave is a Herdr Git client for browsing commit history, switching worktrees, and staging and committing local changes. Open **Gitstave: History** or **Gitstave: Local Changes** from the Herdr command palette.
+
+## File icons
+
+The Local Changes rows show each file's icon on the left of its name. With the [Better Icons](../better-icons) mod installed, they are its Material Icon Theme pictures, in their light or dark set to match Gitstave's palette; without it, each row falls back to Gitstave's own tinted glyph. Installing, updating or removing Better Icons takes effect without restarting Gitstave.
+
+## Folder grouping
+
+The Local Changes list groups files by folder, the way lazygit's file tree does. Each folder row shows its icon, the files it covers (a collapsed folder keeps its count), and single-child chains merge into one row (`src/ui/components`). Click a folder to collapse or expand it; double-click it to stage or unstage every file inside, the same write a double-clicked file row makes.
+
+## Diff highlighting
+
+Both diffs — a file's local changes and a commit's — colour each line by the file's format, the way lazygit pipes its diffs through delta: keywords, strings, comments and the rest are tinted on top of the added/removed backgrounds, and a paired removed/added line marks just the words that changed. The colours come from the active Gitstave palette, so light and dark themes both read well. A format the built-in lexer doesn't know, and a diff too large to colour, stays plain.
+
+## Keyboard
+
+Both tabs take the keyboard once something inside Gitstave has focus (a click anywhere in the view is enough). In the file list, `↑`/`↓` move file by file and `PageUp`/`PageDown` by ten, stepping over the group headers and folder rows; `Home`/`End` jump to the first and last file. `Enter` opens the selected file's diff, `Space` adds it to (or removes it from) the selection, `s` stages and `u` unstages the selected files, `c` focuses the commit form, and `Escape` backs out of the diff, the selection, or an input field in turn. In History, the same arrows move through commits and `Enter` opens the commit's details.
+
+## Hunk actions
+
+Hover a block of the diff and it lights up — a rounded border around the hunk's rows with a faint fill of the same accent over them, the rows' own added and removed colors shading through — and the floating buttons sit in the border's top-right corner, never closer than one row to the header above. The buttons are drawn in a high-contrast style that stays readable over any row. For an unstaged file they are **Stage**, which stages exactly that hunk, and **Discard…**, which asks first — the dialog says how many changed lines it would revert — before reverting them in the working tree. For a staged file the button is **Unstage**, which removes exactly that hunk from the index. A new (untracked) file offers only a whole-file **Stage**, since its content has no line form in Git's index yet. A refused or failed write says why in red above the Commit button; **clicking that line — or any footer message — copies the text to the clipboard**.
+
+The line writes rebuild a patch and run `git apply` on it, which reads the patch from a file; Herdr's exec takes no stdin and its filesystem sandbox grants the mod exactly one write root for it. `gpui-shell.json` declares that root — the mod's own `.patches` directory — plus clipboard write for the copyable errors. The patch file is unlinked immediately after the apply.
+
+Press and drag over the rows to select a range instead: the buttons then act on exactly the dragged lines. A click on a changed line selects it alone, a click anywhere else clears the selection, and Escape drops it. Every action rides the same serialized, review-guarded write path as the toolbar's Stage and Unstage: a line write is refused if the file changed since the diff was shown, and the diff re-reads clean afterwards.
+
+## Theme
+
+Gitstave ships two built-in palettes and follows Herdr's theme: the light **Pastel Paper** palette when Herdr runs a light theme, and the dark **Pastel Graphite** palette from Lazygit when it runs a dark one. History and Local Changes both use matching Delta colors for added and removed lines and their line numbers.
+
+To pin a palette or customize colors, edit `mods/gitstave/mod.json` in your Herdr app home (`~/.config/herdr-app` by default, or `HERDR_APP_HOME`). Set `name` to `"light"` or `"dark"` under `settings.theme` to pin a palette regardless of Herdr's theme, and set the colors you want to change beside it. Keep the other manifest entries. For example, the `settings` entry could look like this.
+
+```json
+"settings": {
+  "theme": {
+    "name": "dark",
+    "accent": "#c8a8e9",
+    "selected": "#353040",
+    "diffAdded": "#2c4033"
+  }
+}
+```
+
+Use six-digit hex colors in `#RRGGBB` format. Omitted or invalid colors use the active palette's defaults, and an unknown `name` follows Herdr's theme again. Use an empty `theme` object to restore the app-following default.
+
+An open Gitstave re-checks Herdr's theme about once a second, so switching Herdr between light and dark repaints it without restarting or reopening anything. A palette pinned with `name` stays put either way; color overrides still need the manifest saved to reload the mod.
+
+| UI area | Editable colors |
+| --- | --- |
+| Backgrounds and input fields | `background`, `surface`, `raised`, `input` |
+| Hover, selection, and borders | `hover`, `selected`, `border` |
+| Text and accents | `foreground`, `muted`, `dim`, `accent`, `blocked` |
+| Primary buttons | `solid`, `solid_foreground` |
+| Unstaged file status | `unstaged` |
+| Graph lanes, refs, and Git status accents | `ansi4`, `ansi2`, `ansi5`, `ansi3`, `ansi6`, `ansi1`, `ansi12`, `ansi10`, `ansi13`, `ansi11`, `ansi14`, `ansi9` (lane order) |
+| Diff lines | `diffAdded`, `diffRemoved`, `diffAddedNumber`, `diffRemovedNumber`, `diffContextNumber` |
+
+The [built-in palettes](ui/theme.js) ship with the mod. If you change your Lazygit theme later, update the corresponding Gitstave overrides to match.

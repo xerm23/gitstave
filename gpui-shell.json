@@ -1,0 +1,14 @@
+{
+  "id": "com.milan.gitstave",
+  "name": "Gitstave",
+  "version": "1.0.0",
+  "entry": "main.js",
+  "capabilities": {
+    "fs": {
+      "write": ["${pluginDir}/.patches"]
+    },
+    "clipboard": {
+      "write": true
+    }
+  }
+}

@@ -21,6 +21,21 @@ export function gitError(result, fallback = "git failed") {
   return lines.slice(-6).join("\n") || `${fallback} (exit ${result?.code ?? "?"})`;
 }
 
+/** Runs a remote action using the active worktree's Git configuration. */
+export async function runRemote(repo, action) {
+  if (action !== "fetch" && action !== "pull" && action !== "push") {
+    throw new Error("Unknown Git remote action.");
+  }
+  if (action === "fetch") {
+    const remotes = await git(repo.root, ["remote"]);
+    if (remotes.code !== 0) throw new Error(gitError(remotes));
+    if (!remotes.stdout.trim()) throw new Error("No Git remote is configured.");
+  }
+  const args = action === "pull" ? ["pull", "--ff-only", "--no-rebase", "--no-autostash"] : [action];
+  const result = await git(repo.root, args, { timeout: 120_000 });
+  if (result.code !== 0) throw new Error(gitError(result, `git ${action} failed`));
+}
+
 const objectId = (s) => typeof s === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(s) && !/^0+$/.test(s);
 
 /** Git paths as the mod compares and displays them: forward slashes, no trailing slash. */

@@ -21,9 +21,12 @@ const THEME_NAMES = [
   "ansi11", "ansi12", "ansi13", "ansi14",
 ];
 
+// The stub app runs dark by default; a test that needs a light Herdr puts
+// lighter colors on `bench.theme` (ui/theme.js reads the background).
 export function theme() {
   const t = {};
-  for (const name of THEME_NAMES) t[name] = "#aabbcc";
+  for (const name of THEME_NAMES) t[name] = "#131619";
+  Object.assign(t, { foreground: "#e6e7e9", muted: "#8b8f95", dim: "#8b8f95", accent: "#8ab4f8" });
   return { ...t, ...bench()?.theme };
 }
 
@@ -45,20 +48,22 @@ export function run() { return null; }
 export function hc() { return Promise.resolve({ code: 0, stdout: "", stderr: "" }); }
 export function home() { return ""; }
 export function appHome() { return ""; }
-export function readTextFile() { return Promise.resolve(null); }
+export function readTextFile(path) {
+  return Promise.resolve(path === "/mods/gitstave/mod.json" ? bench()?.modManifest ?? null : null);
+}
 export function writeTextFile() { return Promise.resolve(null); }
 export function knownAgents() { return Promise.resolve([]); }
 export function setShared(key, value) { const b = bench(); if (b) (b.shared ??= {})[key] = value; }
 export function shared(key) { return bench()?.shared?.[key]; }
 
-export function exec() {
-  // The UI tests replace the two backend modules, so nothing should reach the
-  // host's exec. Make that visible instead of silently spawning git.
-  return Promise.reject(new Error("exec() is not part of the UI-layer test host"));
+export function exec(command, args, options) {
+  const run = bench()?.exec;
+  if (run) return run(command, args, options);
+  return Promise.reject(new Error("Unexpected exec() in UI-layer test"));
 }
 
-// Both of these wait for something that never arrives in a test run: they are
-// counted as holds so `Host.settle()` does not wait on them forever.
+// Count pending commands and watch events as holds so `Host.settle()` does
+// not wait on them forever.
 export function nextCommand() {
   const b = bench();
   if (b?.holds) b.holds.count++;
@@ -73,8 +78,7 @@ export function watchFolder(dir) {
   let finish;
   const promise = new Promise((resolve) => { finish = resolve; });
   promise.cancel = () => finish([]);
-  b?.watches?.push({ dir, at: Date.now() });
-  // The watch loop awaits the handle forever; a test never dispatches events.
+  b?.watches?.push({ dir, emit: finish });
   promise.then(release, release);
   return promise;
 }

@@ -6,6 +6,8 @@ import { h_flex, v_flex, Scrollbar, v_virtual_list } from "gpui-base";
 import { icon } from "./icons.js";
 import { graphCell, laneColor, laneWidth } from "./lanes.js";
 import { actionButton, iconButton, emptyState, chip, metricText, separator } from "./chrome.js";
+import { decorateDiffRows, wordBand } from "./diff-rows.js";
+import { syntaxColors } from "./syntax.js";
 
 const ROW = 26, DIFF_ROW = 20;
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -199,17 +201,30 @@ function diffWidth(rows) {
   return Math.max(360, Math.min(4000, 92 + Math.ceil(longest * 6.2)));
 }
 
-function diffRow(row, t, mono) {
+// The row's text as the lexer's coloured runs, one child per run with the
+// changed words banded like delta; a row with no runs stays one plain child.
+function diffText(row, deco, t, mono, SYNTAX, band) {
+  const runs = row.kind === "+" || row.kind === "-" || row.kind === " " ? deco?.runs : null;
+  if (!runs) return div().flex_1().min_w(0).truncate().font_family(mono).text_size(10.5).child(row.text ?? " ");
+  return h_flex().flex_1().min_w(0).whitespace_nowrap().font_family(mono).text_size(10.5)
+    .children(runs.map((run) => div().flex_none().whitespace_nowrap()
+      .text_color(SYNTAX[run.kind] ?? t.foreground)
+      .when(Boolean(run.word), (e) => e.bg(band))
+      .child(run.text || " ")));
+}
+
+function diffRow(row, deco, t, mono, SYNTAX, band) {
   if (row.kind === "@") return div().w_full().px(10).h(DIFF_ROW).flex_none().truncate().bg(t.raised).text_color(t.dim).font_family(mono).text_size(10.5).child(row.text ?? "");
   if (row.kind === "+" || row.kind === "-") return h_flex().w_full().h(DIFF_ROW).flex_none().gap(8)
-    .when(row.kind === "+", (e) => e.bg(t.ansi2 + "18")).when(row.kind === "-", (e) => e.bg(t.ansi1 + "18"))
-    .child(div().w(34).flex_none().text_right().text_color(t.dim).text_size(9.5).child(row.number === undefined ? "" : String(row.number)))
-    .child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(10.5).child(row.text ?? " "));
+    .bg(row.kind === "+" ? t.diffAdded : t.diffRemoved)
+    .child(div().w(34).flex_none().text_right().text_color(row.kind === "+" ? t.diffAddedNumber : t.diffRemovedNumber).text_size(9.5)
+      .child(row.number === undefined ? "" : String(row.number)))
+    .child(diffText(row, deco, t, mono, SYNTAX, band));
   if (row.kind === "" || row.kind === "!") return h_flex().w_full().h(DIFF_ROW).flex_none().gap(8)
     .child(div().w(34).flex_none()).child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(10).text_color(t.dim).child(row.text ?? " "));
   return h_flex().w_full().h(DIFF_ROW).flex_none().gap(8)
-    .child(div().w(34).flex_none().text_right().text_color(t.dim).text_size(9.5).child(row.number === undefined ? "" : String(row.number)))
-    .child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(10.5).child(row.text ?? " "));
+    .child(div().w(34).flex_none().text_right().text_color(t.diffContextNumber).text_size(9.5).child(row.number === undefined ? "" : String(row.number)))
+    .child(diffText(row, deco, t, mono, SYNTAX, band));
 }
 
 function diffPane(app, t, mono, full) {
@@ -217,6 +232,9 @@ function diffPane(app, t, mono, full) {
   if (!d) return null;
   const rows = d.rows ?? [];
   const width = diffWidth(rows);
+  const deco = decorateDiffRows(rows, d.path);
+  const SYNTAX = syntaxColors(t);
+  const band = wordBand(t);
   return v_flex().flex_1().min_h(0)
     .child(h_flex().h(30).flex_none().px(8).gap(6).items_center().border_b(1).border_color(t.border)
       .child(iconButton("gch-diff-back", "back", "Files", (_cx) => app.closeCommitDiff(), t, { compact: true }))
@@ -228,7 +246,7 @@ function diffPane(app, t, mono, full) {
     .child(v_flex().relative().flex_1().min_h(0)
       .child(div().id(app.ids.commitDiff + "-x").size_full().overflow_x_scrollbar()
         .child(div().w_full().min_w(width).h_full().child(v_virtual_list(app.ids.commitDiff, rows.length, DIFF_ROW, (i) => String(i),
-          (range) => rows.slice(range.start, range.end).map((row) => diffRow(row, t, mono))).track_scroll(app.commitDiffScroll).size_full())))
+          (range) => rows.slice(range.start, range.end).map((row, j) => diffRow(row, deco ? deco[range.start + j] : null, t, mono, SYNTAX, band))).track_scroll(app.commitDiffScroll).size_full())))
       .when(rows.length > 0, (e) => e.child(Scrollbar.vertical(app.ids.commitDiff).viewport_from_layout().absolute().inset_0())));
 }
 

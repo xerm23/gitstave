@@ -51,6 +51,9 @@ export class Host {
       notify: () => host.notify(),
       focus_handle: () => ({ focus() {} }),
       stop_propagation: () => {},
+      write_to_clipboard: (text) => {
+        (host.bench.clipboard ??= []).push(String(text));
+      },
       timer: {
         after: (ms, fn) => host.after(ms, fn),
         every: (ms, fn) => host.every(ms, fn),

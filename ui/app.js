@@ -4,35 +4,46 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, VirtualListScrollHandle, InputState, TextareaState } from "gpui-base";
 import {
-  checking, closeOverlay, focused, nextCommand, panes, pickFolder, props, settings, spaces, theme,
+  checking, closeOverlay, focused, nextCommand, notify, panes, pickFolder, props, settings, spaces,
   window as hostWindow,
 } from "herdr";
 import { resolveRepo, listWorktrees, historySnapshot, historyPage, commitDetails, commitDiff } from "../history.js";
-import { readChanges, changeDiff, writeChanges } from "../changes.js";
+import { readChanges, changeDiff, writeChanges, writeDiffLines } from "../changes.js";
+import { runRemote } from "../git.js";
 import { icon } from "./icons.js";
 import { WatchManager } from "../watch.js";
 import {
   cachedChanges, cachedWorktrees, forgetRepo, hydrate, historySelection, patchChanges, patchHistorySelection,
   putChanges, putHistory, putWorktrees, rememberRepo, rememberedRepo, sharedHistory, sharedHistoryFor,
 } from "./cache.js";
-import { actionButton, branchBadge, emptyState, iconButton, metricText, tab } from "./chrome.js";
+import { actionButton, branchBadge, emptyState, metricText, tab } from "./chrome.js";
 import { laneColor } from "./lanes.js";
 import { renderHistory } from "./history-view.js";
-import { renderChanges } from "./changes-view.js";
-import { parseDiffRows, diffWidth } from "./diff-rows.js";
+import { renderChanges, DIFF_ROW, DIFF_BUTTON_RIGHT, DIFF_BUTTON_GAP, DIFF_BUTTON_H, DIFF_BUTTON_TOP_PAD } from "./changes-view.js";
+import { parseDiffRows, diffWidth, decorateDiffRows, decoPending } from "./diff-rows.js";
+import { loadTheme, resolveTheme, appAppearance, refreshTheme } from "./theme.js";
+import { followFileIcons } from "./file-icons.js";
 
 const NARROW = 620, WIDE = 740;
 // Fixed columns leave in this order as the list gets narrower: the date needs
 // the most room, then the short hash. Below NO_COMMIT the row is graph plus
 // description (with the hash folded into the description).
 const NO_DATE = 560, NO_COMMIT = 470;
+const CHANGE_CLICK_DELAY = 550;
 
 const REF_ORDER = { detached: 0, branch: 0, tag: 1, remote: 2 };
+const REMOTE_ACTIONS = {
+  fetch: { label: "Fetch", glyph: "rotate-cw" },
+  pull: { label: "Pull", glyph: "arrow-down" },
+  push: { label: "Push", glyph: "arrow-up" },
+};
 
 const norm = (p) => String(p ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
 const samePath = (a, b) => norm(a).toLowerCase() === norm(b).toLowerCase();
 const baseName = (p) => { const parts = norm(p).split("/"); return parts[parts.length - 1] || norm(p); };
 const shortSha = (sha) => String(sha ?? "").slice(0, 8);
+// The open diff's hunk spans, keyed by the rows array they were read from.
+const diffHunksCache = new WeakMap();
 
 // A shared history snapshot is keyed by the common Git directory, so its ref
 // decorations were read in whichever worktree fetched it. Re-mark the active
@@ -69,7 +80,7 @@ function freshChanges() {
     selected: new Set(), primary: null, diff: null, diffKey: null, diffSignature: null, diffLoading: false,
     error: null, loaded: false, fileCount: 0, stagedCount: 0, unstagedCount: 0, untrackedCount: 0, conflictCount: 0,
     operation: null, canCommit: false, commitBlock: null, review: null, detached: false, unborn: false,
-    branch: null, head: null, ahead: 0, behind: 0,
+    branch: null, head: null, upstream: null, ahead: 0, behind: 0,
   };
 }
 
@@ -127,7 +138,10 @@ function normalizeChanges(raw) {
 }
 
 function changesFingerprint(raw) {
-  const parts = [raw?.head ?? "", raw?.branch ?? "", raw?.operation?.name ?? raw?.operation ?? "", raw?.review?.staged ?? ""];
+  const parts = [
+    raw?.head ?? "", raw?.branch ?? "", raw?.upstream ?? "", raw?.ahead ?? 0, raw?.behind ?? 0,
+    raw?.operation?.name ?? raw?.operation ?? "", raw?.review?.staged ?? "",
+  ];
   const groups = raw?.groups ?? {};
   for (const key of ["conflicts", "conflict", "unstaged", "staged"]) {
     for (const entry of groups[key] ?? []) {
@@ -160,6 +174,7 @@ function normalizeChangeDiff(raw, entry) {
 export default class Gitstave extends View {
   init(_props, cx) {
     this.checkingMode = Boolean(checking());
+    this.colors = resolveTheme(undefined, appAppearance());
     this.overlay = props()?.overlay ?? null;
     this.drafts = new Map();
     this.view = props()?.view === "changes" ? "changes" : "history";
@@ -172,6 +187,7 @@ export default class Gitstave extends View {
     this.repo = null; this.repoError = null; this.folderProblem = null;
     this.switchingTo = null; this.resolving = false; this.validated = false;
     this.worktrees = []; this.worktreesOpen = false; this.worktreesBusy = false; this.worktreesAgain = false;
+    this.remoteOpen = false; this.remoteBusy = null;
     this.history = freshHistory(); this.changes = freshChanges();
     this.historyBusy = false; this.historyAgain = false; this.historySeq = 0;
     this.changesBusy = false; this.changesAgain = false; this.changesAgainDirty = false; this.changesSeq = 0;
@@ -187,7 +203,29 @@ export default class Gitstave extends View {
     this.moreFailedAt = 0;
     this.loading = { history: false, changes: false };
     this.writing = false; this.pendingWrites = 0; this.writeQueues = new Map();
-    this.lastMessage = null; this.commitError = null; this.lastMods = null;
+    this.lastMessage = null; this.commitError = null;
+    this.changePress = null; this.lastChangeClick = null;
+    this.changeFilesCollapsed = false;
+    this.changeFilesWidth = null;
+    this.changeFilesDrag = false;
+    // The rows container's size (logical pixels, from its on_size_change) and
+    // the pill a press is currently on — see diffButtonAt and diffPressed.
+    this.diffViewport = null;
+    this.diffButtonPress = null;
+    // The collapsed folder rows of the Changes list, by row key, and the toggle
+    // the click that opened a double-click pair made (the pair's second click
+    // puts the folder back before it stages).
+    this.changeFoldersCollapsed = new Set();
+    this.lastFolderToggle = null;
+    // The open diff's pointer state: the hovered hunk's row span, the press
+    // that may become a dragged line selection, the finished selection, the
+    // discard confirmation a floating button opened, and the scroll offset
+    // the window observer last saw (a scrollbar drag gives no other signal).
+    this.diffHover = null;
+    this.diffDrag = null;
+    this.diffSelect = null;
+    this.discardAsk = null;
+    this.diffScrollSeen = null;
     this.changesFingerprint = ""; this.changesRoot = null;
     this.changeDiffEpoch = 0; this.changeDiffBusy = null; this.changeDiffAgain = false;
     this.pane = "list";
@@ -212,16 +250,26 @@ export default class Gitstave extends View {
     this.changeDiffScroll = VirtualListScrollHandle.new();
     this.commitSubject = InputState.new({ placeholder: "Commit subject" });
     this.commitBody = TextareaState.new({ placeholder: "Description", rows: 2 });
-    this.commitSubject.on("focus", (_e, cx) => { this.inputFocused = true; cx.notify(); });
-    this.commitBody.on("focus", (_e, cx) => { this.inputFocused = true; cx.notify(); });
-    this.commitSubject.on("blur", (_e, cx) => this.fieldBlurred(cx));
-    this.commitBody.on("blur", (_e, cx) => this.fieldBlurred(cx));
+    for (const field of [this.commitSubject, this.commitBody]) {
+      field.on("focus", () => { this.inputFocused = true; });
+      field.on("blur", () => { this.inputFocused = false; });
+    }
     this.commitSubject.on("submit", (_e, _cx) => this.commitBody.focus());
     this.commitBody.on("submit", (_e, cx) => this.commit(cx));
     this.inputFocused = false;
 
     if (this.checkingMode) return;
 
+    cx.spawn(async (cx) => {
+      const colors = await loadTheme();
+      if (this.closed) return;
+      this.colors = colors;
+      cx.notify();
+    });
+    // Better Icons' file pictures for the Changes rows: loaded once here, then
+    // reread whenever that mod's folder changes, so installing it needs no
+    // restart. The rows fall back to this mod's own glyphs without it.
+    followFileIcons(this, cx);
     this.space = this.spaceContext();
     const path = this.space.machine ? null : props()?.folder || this.space.path;
     const primed = this.bootstrap(path);
@@ -230,8 +278,16 @@ export default class Gitstave extends View {
     cx.timer.every(10000, (cx) => this.poll(cx));
     // A wheel scroll hits the load-more row without any other event, so a
     // short pump converts the builder's flag into a fetch from a task context.
+    // The same tick follows a Herdr theme switch: when the window's palette
+    // no longer matches the app's lightness, re-resolve and repaint, so a
+    // dark/light switch never needs a reload of the mod.
     cx.timer.every(1000, (cx) => {
+      if (!this.closed) {
+        const colors = refreshTheme();
+        if (colors) { this.colors = colors; cx.notify(); }
+      }
       if (!this.syncSpace(cx)) this.pumpMore(cx);
+      this.pumpDeco(cx);
     });
     cx.spawn(async () => {
       for (;;) {
@@ -246,12 +302,6 @@ export default class Gitstave extends View {
       }
     });
     if (this.overlay) cx.spawn(async () => { if (!this.closed) this.handle.focus(); });
-  }
-
-  fieldBlurred(cx) {
-    this.inputFocused = false;
-    if (!this.closed) this.handle.focus();
-    cx.notify();
   }
 
   current(gen, root) {
@@ -368,6 +418,7 @@ export default class Gitstave extends View {
     this.validated = false;
     this.switchingTo = keep || opts.initial ? null : path;
     this.worktreesOpen = false;
+    this.remoteOpen = false;
     if (!keep) this.pane = "list";
     if (!path) {
       this.resolving = false;
@@ -428,15 +479,14 @@ export default class Gitstave extends View {
     if (!repo) return;
     const dirs = [{ path: repo.root, scope: "worktree" }];
     const inside = (p, parent) => norm(p).toLowerCase().startsWith(norm(parent).toLowerCase() + "/");
-    if (repo.gitDir && !inside(repo.gitDir, repo.root)) dirs.push({ path: repo.gitDir, scope: "git" });
-    if (repo.commonDir && repo.commonDir !== repo.gitDir && !inside(repo.commonDir, repo.root)
+    const standardGitDir = `${norm(repo.root)}/.git`;
+    if (repo.gitDir && !samePath(repo.gitDir, standardGitDir)) dirs.push({ path: repo.gitDir, scope: "git" });
+    if (repo.commonDir && !samePath(repo.commonDir, repo.gitDir) && !samePath(repo.commonDir, standardGitDir)
       && !inside(repo.commonDir, repo.gitDir)) dirs.push({ path: repo.commonDir, scope: "shared" });
     this.watch.start(cx, dirs, {
-      working: () => this.queueChanges(cx, true),
-      index: () => this.queueChanges(cx, true),
-      refs: () => { this.queueHistory(cx); this.queueChanges(cx, true); this.queueWorktrees(cx); },
-      meta: () => this.queueWorktrees(cx),
-      error: () => {},
+      changes: (cx) => this.queueChanges(cx, true),
+      refs: (cx) => { this.queueHistory(cx); this.queueChanges(cx, true); this.queueWorktrees(cx); },
+      meta: (cx) => this.queueWorktrees(cx),
     });
   }
 
@@ -477,10 +527,12 @@ export default class Gitstave extends View {
     if (this.closed || this.checkingMode || !this.repo || !this.validated || this.resolving) return;
     if (this.moreWanted) this.askMore(cx);
     if (hostWindow()?.visible === false) return;
-    if (this.watch.healthy) return;
+    // Reconcile even with a running watch: a dropped event can leave Git
+    // status or a same-status diff stale.
+    if (!this.watch.healthy) this.startWatches(cx);
     this.queueHistory(cx);
-    this.queueChanges(cx, false);
-    this.queueWorktrees(cx);
+    this.queueChanges(cx, this.view === "changes");
+    if (this.worktreesOpen) this.queueWorktrees(cx);
   }
 
   loadActive(cx, opts = {}) {
@@ -513,7 +565,7 @@ export default class Gitstave extends View {
     const gen = this.gen, root = repo.root, scope = this.scope;
     const seq = ++this.historySeq;
     this.historyBusy = true;
-    const wasLoading = !opts.quiet || !this.history.commits.length;
+    const wasLoading = !opts.quiet || !this.history.loaded;
     if (wasLoading) { this.loading.history = true; cx.notify(); }
     const started = Date.now();
     let changed = false;
@@ -639,6 +691,26 @@ export default class Gitstave extends View {
     if (hostWindow()?.visible === false) return;
     if (Date.now() - this.moreFailedAt < 5000) return;
     this.askMore(cx);
+  }
+
+  // A big diff's decoration is sliced — see diff-rows.js — so no render can
+  // outrun the host's script budget; every render advances one slice, and a
+  // tick with slices left drains the rest in its own budget so the colouring
+  // finishes without waiting for the pointer to cause renders.
+  pumpDeco(cx) {
+    if (this.closed || this.checkingMode) return;
+    const deadline = Date.now() + 120;
+    let advanced = false;
+    for (const d of [this.changes.diff, this.history.diff]) {
+      const rows = d?.rows;
+      if (!Array.isArray(rows) || !rows.length || d.loading) continue;
+      while (decoPending(rows, d.path)) {
+        decorateDiffRows(rows, d.path);
+        advanced = true;
+        if (Date.now() >= deadline) break;
+      }
+    }
+    if (advanced) cx.notify();
   }
 
   askMore(cx) {
@@ -899,8 +971,64 @@ export default class Gitstave extends View {
       if (!entries.length) continue;
       const selected = entries.length > 0 && entries.every((e) => this.changes.selected.has(e.key));
       rows.push({ type: "header", group, key: `group:${group}`, count: entries.length, selected });
-      for (const entry of entries) rows.push({ type: "file", entry, key: entry.key });
+      rows.push(...this.folderRows(group, entries));
     }
+    return rows;
+  }
+
+  // The group's files as a lazygit-style tree: a folder row per directory,
+  // single-child chains merged into one name (`src/ui/components`), and each
+  // file listed by its name alone under its folder. A collapsed folder keeps
+  // its row — showing the count it hides — and drops everything under it.
+  folderRows(group, entries) {
+    const nodes = new Map();
+    const node = (path) => {
+      if (!nodes.has(path)) {
+        nodes.set(path, { path, name: path ? path.split("/").pop() : "", files: [], folders: [] });
+        if (path) node(path.split("/").slice(0, -1).join("/")).folders.push(nodes.get(path));
+      }
+      return nodes.get(path);
+    };
+    for (const entry of entries) {
+      const parts = String(entry.path ?? "").split("/");
+      const name = parts.pop();
+      node(parts.join("/")).files.push({ entry, name });
+    }
+    const rows = [];
+    const byName = (a, b) => a.name.toLowerCase() < b.name.toLowerCase() ? -1 : a.name.toLowerCase() > b.name.toLowerCase() ? 1 : 0;
+    const collectKeys = (n, out) => {
+      for (const file of n.files) out.push(file.entry.key);
+      for (const child of n.folders) collectKeys(child, out);
+      return out;
+    };
+    const emit = (n) => {
+      // Folders and files share one alphabetical order, the way lazygit's tree
+      // lists them.
+      const items = [
+        ...n.folders.map((folder) => ({ name: folder.name, folder })),
+        ...n.files.map((file) => ({ name: file.name, file })),
+      ].sort(byName);
+      for (const item of items) {
+        if (item.file) {
+          rows.push({ type: "file", entry: item.file.entry, key: item.file.entry.key, name: item.file.name });
+          continue;
+        }
+        // A folder holding only one folder holds nothing of its own: merge the
+        // chain into one row named for the whole path it covers.
+        let deep = item.folder, display = item.folder.name;
+        while (deep.files.length === 0 && deep.folders.length === 1) {
+          deep = deep.folders[0];
+          display += `/${deep.name}`;
+        }
+        const key = `folder:${group}:${deep.path}`;
+        const collapsed = this.changeFoldersCollapsed.has(key);
+        const keys = collectKeys(deep, []);
+        rows.push({ type: "folder", key, group, path: deep.path, name: display, collapsed,
+          keys, count: keys.length });
+        if (!collapsed) emit(deep);
+      }
+    };
+    emit(nodes.get(""));
     return rows;
   }
 
@@ -930,7 +1058,7 @@ export default class Gitstave extends View {
     const gen = this.gen, root = repo.root;
     const seq = ++this.changesSeq;
     this.changesBusy = true;
-    const wasLoading = !opts.quiet || !this.changes.entries.length;
+    const wasLoading = !opts.quiet || !this.changes.loaded;
     if (wasLoading) { this.loading.changes = true; cx.notify(); }
     const started = Date.now();
     let changed = false;
@@ -939,7 +1067,8 @@ export default class Gitstave extends View {
       if (!this.current(gen, root)) return;
       const oldKey = this.changes.diffKey, oldSig = this.changes.diffSignature;
       this.metrics.changesRead = Date.now() - started;
-      const fingerprint = changesFingerprint(raw);
+      const normalized = normalizeChanges(raw);
+      const fingerprint = changesFingerprint(normalized);
       const unchanged = this.changes.loaded && this.changesRoot === root
         && fingerprint === this.changesFingerprint && !opts.initial && !opts.validate;
       if (unchanged) {
@@ -958,7 +1087,7 @@ export default class Gitstave extends View {
       }
       this.metrics.refreshes++;
       const firstLoad = !this.changes.loaded;
-      this.applyChanges(normalizeChanges(raw), { initial: firstLoad || opts.initial });
+      this.applyChanges(normalized, { initial: firstLoad || opts.initial });
       this.metrics.firstUsable = this.metrics.firstUsable ?? (Date.now() - this.openAt);
       if (oldKey) {
         const entry = this.findChangeEntry(oldKey);
@@ -1034,10 +1163,63 @@ export default class Gitstave extends View {
     return state;
   }
 
-  changesRowClicked(key, cx) {
-    const mods = this.lastMods;
-    this.lastMods = null;
+  clickChangeRow(key, cx) {
+    const press = this.changePress;
+    this.changePress = null;
+    const previous = this.lastChangeClick;
+    this.lastChangeClick = null;
     if (key.startsWith("group:")) { this.toggleGroup(key.slice(6), cx); return; }
+    if (key.startsWith("folder:")) { this.clickFolderRow(key, press, previous, cx); return; }
+    const entry = this.findChangeEntry(key);
+    if (!entry) return;
+    const gen = this.gen, root = this.repo?.root;
+    if (press?.click_count === 2 && previous?.key === key && previous.gen === gen) {
+      if (!this.writing) this.performWrite(cx, entry.group === "staged" ? "unstage" : "stage", [entry]);
+      return;
+    }
+    if (press?.click_count > 2) return;
+    const click = { key, gen };
+    this.lastChangeClick = click;
+    if (!this.narrow) { this.selectClickedChange(key, press?.modifiers, cx); return; }
+    // Opening a compact diff hides the list. Give the second click time to land.
+    cx.timer.after(CHANGE_CLICK_DELAY, (cx) => {
+      if (this.lastChangeClick !== click) return;
+      this.lastChangeClick = null;
+      if (this.current(gen, root) && this.view === "changes" && this.pane === "list") {
+        this.selectClickedChange(key, press?.modifiers, cx);
+      }
+    });
+  }
+
+  // One click opens or closes the folder; a double-click puts the folder back
+  // the way it was and stages or unstages every file inside it, the way a
+  // double-clicked file row writes just that file.
+  clickFolderRow(key, press, previous, cx) {
+    const row = this.changeRows().find((r) => r.type === "folder" && r.key === key);
+    if (!row) return;
+    const gen = this.gen;
+    if (press?.click_count === 2 && previous?.key === key && previous.gen === gen) {
+      const toggle = this.lastFolderToggle?.key === key ? this.lastFolderToggle : null;
+      this.lastFolderToggle = null;
+      if (toggle) {
+        if (toggle.collapsed) this.changeFoldersCollapsed.add(key);
+        else this.changeFoldersCollapsed.delete(key);
+      }
+      const entries = row.keys.map((fileKey) => this.findChangeEntry(fileKey)).filter(Boolean)
+        .filter((entry) => row.group === "staged" || entry.group !== "staged");
+      if (!this.writing && entries.length) this.performWrite(cx, row.group === "staged" ? "unstage" : "stage", entries);
+      return;
+    }
+    if (press?.click_count > 2) return;
+    this.lastChangeClick = { key, gen };
+    const collapsed = this.changeFoldersCollapsed.has(key);
+    if (collapsed) this.changeFoldersCollapsed.delete(key);
+    else this.changeFoldersCollapsed.add(key);
+    this.lastFolderToggle = { key, collapsed };
+    cx.notify();
+  }
+
+  selectClickedChange(key, mods, cx) {
     const entry = this.findChangeEntry(key);
     if (!entry) return;
     const selected = new Set(this.changes.selected);
@@ -1163,14 +1345,17 @@ export default class Gitstave extends View {
       return;
     }
     const old = this.changes.diff;
+    const samePreview = old?.key === key;
     this.changes.diffKey = key;
     this.changes.diffSignature = this.changeEntrySignature(entry);
-    this.changes.diff = old?.key === key ? { ...old, loading: true } : { key, path: entry.path, side: entry.side, rows: [], loading: true, note: null };
+    if (!samePreview) this.changes.diff = { key, path: entry.path, side: entry.side, rows: [], loading: true, note: null };
     this.changes.diffLoading = true;
     const gen = this.gen, root = repo.root, seq = ++this.changeDiffSeq;
     this.changeDiffBusy = { key, epoch: this.changeDiffEpoch, seq };
-    if (this.narrow) this.pane = "detail";
-    if (this.view === "changes") cx.notify();
+    if (!samePreview) {
+      if (this.narrow) this.pane = "detail";
+      if (this.view === "changes") cx.notify();
+    }
     cx.spawn(async (cx) => {
       const started = Date.now();
       try {
@@ -1179,13 +1364,18 @@ export default class Gitstave extends View {
         const diff = normalizeChangeDiff(raw, entry);
         this.changes.diff = diff;
         this.changes.diffLoading = false;
+        // The rows are new: a hover or a selection pointing into the old ones
+        // would mark lines that are no longer there.
+        this.diffSelect = null; this.diffHover = null; this.diffDrag = null;
         if (this.changeDiffBusy?.seq === seq) this.changeDiffBusy = null;
         this.metrics.diffRead = Date.now() - started;
-        try { this.changeDiffScroll.scroll_to_item(0); } catch {}
+        if (!samePreview) {
+          try { this.changeDiffScroll.scroll_to_item(0); } catch {}
+        }
         cx.notify();
         this.rerunChangeDiff(cx, key, gen, root);
       } catch (e) {
-        if (!this.current(gen, root) || this.changeDiffSeq !== seq) return;
+        if (!this.current(gen, root) || this.changeDiffSeq !== seq || this.changes.diffKey !== key) return;
         this.changes.diff = { key, path: entry.path, side: entry.side, rows: [], note: String(e?.message ?? e), loading: false };
         this.changes.diffLoading = false;
         if (this.changeDiffBusy?.seq === seq) this.changeDiffBusy = null;
@@ -1199,16 +1389,14 @@ export default class Gitstave extends View {
   rerunChangeDiff(cx, key, gen, root) {
     if (!this.changeDiffAgain) return;
     this.changeDiffAgain = false;
-    if (!this.current(gen, root)) return;
+    if (!this.current(gen, root) || this.changes.diffKey !== key) return;
     const entry = this.findChangeEntry(key);
     if (entry) this.openChangeDiff(cx, entry, { force: true });
   }
 
-  backToChangesList() {
+  toggleChangeFiles() {
     if (this.narrow) this.pane = "list";
-    else {
-      this.changes.diff = null; this.changes.diffKey = null; this.changes.diffSignature = null;
-    }
+    else this.changeFilesCollapsed = !this.changeFilesCollapsed;
   }
 
   saveChangesSelection() {
@@ -1301,6 +1489,418 @@ export default class Gitstave extends View {
     });
   }
 
+  // ---- diff hover and line actions ------------------------------------------
+
+  // The hunk spans of the open diff's rows — from each "@" row to the row
+  // before the next — cached by the rows array's identity.
+  diffHunks() {
+    const rows = this.changes.diff?.rows;
+    if (!Array.isArray(rows) || !rows.length) return [];
+    let spans = diffHunksCache.get(rows);
+    if (!spans) {
+      spans = [];
+      let start = -1;
+      for (let i = 0; i < rows.length; i++) {
+        if (rows[i].kind === "@") {
+          if (start >= 0) spans.push({ start, end: i - 1 });
+          start = i;
+        }
+      }
+      if (start >= 0) spans.push({ start, end: rows.length - 1 });
+      diffHunksCache.set(rows, spans);
+    }
+    return spans;
+  }
+
+  // The first row a target's border and pills cover. A hunk's span begins at
+  // its "@" header — the hover needs it to find the hunk when the pointer is
+  // on the header itself — but the border starts below the header, the way
+  // delta leaves the @@ line its own row; wrapping it reads as one row too
+  // many.
+  diffMarkStart(target) {
+    const rows = this.changes.diff?.rows ?? [];
+    const start = Math.max(0, target?.start ?? 0);
+    return rows[start]?.kind === "@" ? start + 1 : start;
+  }
+
+  // The vertical offset the rows are actually drawn at, clamped to the
+  // scrollable extent. A wheel tick past the end can leave the handle
+  // reporting an offset beyond the content's last page while the rows
+  // themselves stay clamped — drawing the border and the pills at that raw
+  // offset slides them up off their rows — so every reader clamps the same
+  // way, against the extents the handle reports.
+  diffScrollY() {
+    let y = 0;
+    try { y = this.changeDiffScroll.offset().y; } catch { return 0; }
+    try {
+      const content = this.changeDiffScroll.content_size().height;
+      const view = this.changeDiffScroll.viewport_size().height;
+      if (Number.isFinite(content) && Number.isFinite(view) && content > view) {
+        y = Math.min(y, Math.max(0, content - view));
+      }
+    } catch {}
+    return Math.max(0, Number.isFinite(y) ? y : 0);
+  }
+
+  // Which diff row a pointer event lands on, or -1 outside the rows. Event
+  // positions are window pixels; rows are logical, so the zoom comes off
+  // before the list's scroll is added.
+  diffRowAt(e) {
+    const rows = this.changes.diff?.rows;
+    if (!Array.isArray(rows) || !rows.length) return -1;
+    const y = Number(e?.local_position?.y);
+    if (!Number.isFinite(y)) return -1;
+    const offset = this.diffScrollY();
+    const zoom = Number(settings().zoom) || 1;
+    const row = Math.floor((y / zoom + offset) / DIFF_ROW);
+    return row >= 0 && row < rows.length ? row : -1;
+  }
+
+  // A move over the diff highlights the hunk under the pointer. A finished
+  // selection owns the buttons instead, so hover waits for it to clear.
+  diffMouseMoved(e, cx) {
+    if (this.diffDrag || this.discardAsk || this.diffSelect) return;
+    const row = this.diffRowAt(e);
+    const span = row < 0 ? null : this.diffHunks().find((s) => row >= s.start && row <= s.end) ?? null;
+    if ((this.diffHover?.start ?? -1) === (span?.start ?? -1)) return;
+    this.diffHover = span;
+    cx.notify();
+  }
+
+  // Leaving the pane drops the hover; a press belongs to the window observer.
+  diffMouseLeft(cx) {
+    if (this.diffDrag || this.discardAsk) return;
+    if (this.diffHover) { this.diffHover = null; cx.notify(); }
+  }
+
+  // The floating action pills a file's diff offers, with the exact widths
+  // they are drawn at: the view lays the pills out by these numbers and the
+  // press hit-test below reads the same ones back.
+  diffButtons(entry) {
+    if (!entry) return [];
+    if (entry.untracked) return [{ kind: "stage", label: "Stage", width: 56 }];
+    if (entry.group === "staged") return [{ kind: "unstage", label: "Unstage", width: 68 }];
+    return [
+      { kind: "stage", label: "Stage", width: 56 },
+      { kind: "discard", label: "Discard…", width: 80 },
+    ];
+  }
+
+  // Which floating pill a press lands on, or null. The strip sits at the
+  // right edge of the rows container, whose on_size_change keeps its logical
+  // size in diffViewport; the press arrives at the pane's own mouse-down,
+  // exactly the handler whose mouse-move already tracks the hover — no
+  // synthesized click on an overlay is required for the buttons to work.
+  diffButtonAt(e) {
+    const d = this.changes.diff;
+    if (!d || d.kind !== "text" || d.truncated) return null;
+    const entry = this.findChangeEntry(d.key);
+    if (!entry || entry.unmerged) return null;
+    const buttons = this.diffButtons(entry);
+    if (!buttons.length) return null;
+    const x = Number(e?.local_position?.x), y = Number(e?.local_position?.y);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    const zoom = Number(settings().zoom) || 1;
+    // The press carries the container's own bounds in the same space as its
+    // local position, so the strip's right edge comes off the event itself.
+    // A size cached from the container's callback can disagree with the drawn
+    // strip — the callback reports physical pixels — and a hit-test anchored
+    // that far off answers the NEIGHBOURING pill: a Discard… press silently
+    // Staging the hunk, no dialog, the file gone from Unstaged. The stored
+    // logical size is only the fallback for events without bounds.
+    let vw = Number(e?.bounds?.width) / zoom;
+    if (!Number.isFinite(vw) || vw <= 0) vw = Number(this.diffViewport?.width);
+    if (!Number.isFinite(vw) || vw <= 0) return null;
+    const offset = this.diffScrollY();
+    const target = this.diffTarget();
+    if (!target) return null;
+    // The strip's top is the same row the pills are drawn at — the border's
+    // top plus its padding, beginning below a hunk header — so a hunk at the
+    // file's first lines still keeps its buttons a row below the pane.
+    const start = this.diffMarkStart(target);
+    const lx = x / zoom, ly = y / zoom;
+    const top = Math.max(start * DIFF_ROW - offset, DIFF_ROW) + DIFF_BUTTON_TOP_PAD;
+    if (ly < top || ly > top + DIFF_BUTTON_H) return null;
+    let right = vw - DIFF_BUTTON_RIGHT;
+    for (let i = buttons.length - 1; i >= 0; i--) {
+      const left = right - buttons[i].width;
+      if (lx >= left && lx <= right) return buttons[i].kind;
+      right = left - DIFF_BUTTON_GAP;
+    }
+    return null;
+  }
+
+  diffPressed(e, cx) {
+    if (this.discardAsk) return;
+    // A press on a floating pill acts at once: the pills are drawn chrome and
+    // the pane hit-tests them itself. A kind remembered from an earlier
+    // gesture is dropped first: a discard press unmounts the pills when its
+    // dialog opens, so the click that would have cleared the kind never
+    // comes, and a stale kind swallowing the next press reads as the button
+    // doing nothing. This press's own kind is remembered after the action, so
+    // the click the host may synthesize on the pill afterwards is recognized
+    // as the same gesture rather than a second one.
+    this.diffButtonPress = null;
+    const button = this.diffButtonAt(e);
+    if (button) {
+      this.diffDrag = null;
+      this.diffAction(cx, button);
+      this.diffButtonPress = button;
+      return;
+    }
+    const row = this.diffRowAt(e);
+    if (row < 0) {
+      if (this.diffSelect) { this.diffSelect = null; cx.notify(); }
+      return;
+    }
+    this.diffDrag = { anchor: row };
+  }
+
+  // The window observer carries a press that leaves the pane: while the left
+  // button is held the selection follows the pointer, and the first move
+  // without it finishes the gesture.
+  diffWindowMoved(e, cx) {
+    // A scrollbar drag scrolls the rows without any event of its own; the
+    // observer's moves are its only signal, and an offset that moved means
+    // the border and the pills are due their rows' new position.
+    if (!this.diffDrag) this.diffScrollCheck(cx);
+    if (!this.diffDrag || this.discardAsk) return;
+    if (e?.pressed_button !== "left") { this.finishDiffDrag(cx); return; }
+    const row = this.diffRowAt(e);
+    if (row < 0) return;
+    const anchor = this.diffDrag.anchor;
+    const next = { start: Math.min(anchor, row), end: Math.max(anchor, row) };
+    if (this.diffSelect?.start === next.start && this.diffSelect?.end === next.end) return;
+    this.diffSelect = next;
+    this.diffHover = null;
+    cx.notify();
+  }
+
+  // A wheel scroll over the rows: the kit offers no scroll callback — the
+  // offset is read off the handle at render time — so the handler repaints
+  // and the next frame draws the border and the pills where the rows now
+  // are. It fires per wheel tick, so a scrolling gesture repaints
+  // continuously.
+  diffWheelScrolled(cx) {
+    if (this.discardAsk || !this.diffTarget()) return;
+    cx.notify();
+  }
+
+  // The offset the window observer last saw: a scrollbar drag moves it with
+  // no other event, and the border and the pills follow on the repaint.
+  diffScrollCheck(cx) {
+    if (this.discardAsk || !this.diffTarget()) return;
+    const offset = this.diffScrollY();
+    if (offset === this.diffScrollSeen) return;
+    this.diffScrollSeen = offset;
+    cx.notify();
+  }
+
+  finishDiffDrag(cx) {
+    const drag = this.diffDrag;
+    this.diffDrag = null;
+    if (!drag) return;
+    // A press that never moved is a click: on a changed line it picks that
+    // line alone, anywhere else it clears the selection.
+    if (!this.diffSelect || (this.diffSelect.start === drag.anchor && this.diffSelect.end === drag.anchor)) {
+      const kind = (this.changes.diff?.rows ?? [])[drag.anchor]?.kind;
+      this.diffSelect = kind === "+" || kind === "-" ? { start: drag.anchor, end: drag.anchor } : null;
+    }
+    this.diffHover = null;
+    cx.notify();
+  }
+
+  // Whichever span the floating buttons act on: the dragged selection when
+  // there is one, else the hovered hunk.
+  diffTarget() {
+    return this.diffSelect ?? this.diffHover;
+  }
+
+  // The changed rows a target covers — the lines a floating button writes.
+  diffChangedRows(target) {
+    if (!target) return [];
+    const rows = this.changes.diff?.rows ?? [];
+    const out = [];
+    for (let i = Math.max(0, target.start); i <= target.end && i < rows.length; i++) {
+      if (rows[i].kind === "+" || rows[i].kind === "-") out.push(i);
+    }
+    return out;
+  }
+
+  // A floating button: stage, unstage or discard the hovered hunk's or the
+  // dragged selection's lines. Staging an untracked file has no line form —
+  // the button stages the whole file, exactly like its row's double-click —
+  // and a discard asks first, with the number of lines it would revert.
+  diffAction(cx, kind) {
+    // While the confirmation is up, the dialog owns the pointer: a stray
+    // pill click synthesized behind its back must not touch state.
+    if (this.discardAsk) return;
+    // The pane's mouse-down already handled the press that landed on this
+    // pill; the click the host may synthesize afterwards is the same gesture,
+    // not a second one.
+    if (this.diffButtonPress && this.diffButtonPress === kind) {
+      this.diffButtonPress = null;
+      return;
+    }
+    if (kind !== "stage" && kind !== "unstage" && kind !== "discard") return;
+    const d = this.changes.diff;
+    if (!d || d.kind !== "text" || d.truncated) return;
+    const entry = this.findChangeEntry(d.key);
+    if (!entry || entry.unmerged) return;
+    if (!this.validated) { this.lastMessage = "Validating the worktree before writing…"; cx.notify(); return; }
+    if (this.writing) return;
+    // A press on a floating button can still be delivered to the pane's own
+    // mouse-down (stopping the propagation is the intent, not a guarantee the
+    // host honors), leaving a phantom drag behind that used to swallow the
+    // click. The click itself proves the press was the button's — a drag over
+    // the rows never releases on the button — so the gesture ends here
+    // instead of blocking the write.
+    this.diffDrag = null;
+    if (kind === "stage" && entry.untracked) {
+      this.diffSelect = null; this.diffHover = null;
+      this.performWrite(cx, "stage", [entry]);
+      return;
+    }
+    const target = this.diffTarget();
+    const lines = this.diffChangedRows(target);
+    if (!lines.length) return;
+    if (kind === "discard") {
+      this.discardAsk = { key: entry.key, path: entry.path, lines, patch: d.text };
+      this.diffHover = null;
+      cx.notify();
+      return;
+    }
+    this.applyDiffLines(cx, kind, lines, d.text);
+  }
+
+  confirmDiscard(cx) {
+    const ask = this.discardAsk;
+    this.discardAsk = null;
+    if (!ask) return;
+    this.applyDiffLines(cx, "discard", ask.lines, ask.patch);
+  }
+
+  cancelDiscard(cx) {
+    this.discardAsk = null;
+    cx.notify();
+  }
+
+  // The line-level write behind the floating buttons: the same serialization,
+  // review token and worktree-switch guards as performWrite, aimed at the
+  // picked rows of the displayed diff. The backend refuses the write unless
+  // the file's diff still matches the text those rows were picked against.
+  applyDiffLines(cx, action, lines, patch) {
+    const repo = this.repo;
+    if (!repo) return;
+    const d = this.changes.diff;
+    const entry = d && this.findChangeEntry(d.key);
+    if (!d || !entry || typeof patch !== "string" || !patch) return;
+    if (this.syncSpace(cx)) return;
+    const root = repo.root, gen = this.gen;
+    const review = this.changes.review ?? null;
+    this.pendingWrites++;
+    this.writing = true;
+    cx.notify();
+    const prior = this.writeQueues.get(root) ?? Promise.resolve();
+    const task = prior.catch(() => {}).then(() => writeDiffLines(repo, review, entry, action, patch, lines, () => this.current(gen, root)));
+    this.writeQueues.set(root, task.catch(() => {}));
+    cx.spawn(async (cx) => {
+      let result;
+      try { result = await task; }
+      catch (e) { result = { ok: false, message: String(e?.message ?? e) }; }
+      this.pendingWrites = Math.max(0, this.pendingWrites - 1);
+      this.writing = this.pendingWrites > 0;
+      if (this.closed || !this.current(gen, root)) return;
+      // The displayed rows are spent: a line write moves every number after
+      // it, so the selection, the hover and any in-flight preview read all
+      // restart clean.
+      this.changeDiffEpoch++;
+      this.diffSelect = null; this.diffHover = null; this.diffDrag = null; this.discardAsk = null;
+      const ok = Boolean(result?.ok);
+      const said = action === "stage" ? "Staged the picked lines."
+        : action === "unstage" ? "Unstaged the picked lines." : "Discarded the picked lines.";
+      this.lastMessage = ok ? said : (result?.message ?? "The write failed.");
+      // A refused or failed line write says why in red above the Commit
+      // button — the one muted footer line let failures pass unnoticed.
+      this.commitError = ok ? null : (result?.message ?? "The write failed.");
+      if (result?.changes) this.applyChanges(normalizeChanges(result.changes), { initial: false });
+      else this.refreshChanges(cx, { refresh: true, quiet: true, dirty: true });
+      // Re-read the same file's diff when it still has a side to show.
+      const again = this.findChangeEntry(entry.key);
+      if (again) this.openChangeDiff(cx, again, { force: true });
+      else if (this.changes.diffKey === d.key) {
+        this.changes.diff = null; this.changes.diffKey = null; this.changes.diffSignature = null;
+      }
+      putChanges(root, this.changesCacheState());
+      cx.notify();
+    });
+  }
+
+  // The confirmation a floating Discard opened: how many changed lines the
+  // write would revert in the working tree. Its press stays inside the
+  // dialog, so nothing behind it changes while it is up.
+  discardDialog(t) {
+    const ask = this.discardAsk;
+    const n = ask?.lines.length ?? 0;
+    return v_flex().id("gcc-discard-ask").absolute().inset_0().items_center().justify_center()
+      .bg(`${t.background}e6`)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .child(v_flex().w(340).p(16).gap(10).rounded(8).bg(t.surface).border_1().border_color(t.border)
+        .child(div().text_size(13).font_semibold().text_color(t.ansi1)
+          .child(`Discard ${n} changed line${n === 1 ? "" : "s"}?`))
+        .child(div().text_size(11).text_color(t.muted)
+          .child(`Reverts those lines in ${ask?.path ?? "the file"} in the working tree. The index, the staged side and the rest of the file stay as they are. This cannot be undone.`))
+        .child(h_flex().gap(7).items_center()
+          .child(div().flex_1())
+          .child(actionButton("gcc-discard-cancel", "Cancel", (cx) => this.cancelDiscard(cx), t, { compact: true }))
+          .child(actionButton("gcc-discard-ok", "Discard", (cx) => this.confirmDiscard(cx), t, { primary: true, compact: true }))));
+  }
+
+  remoteDisabled(action) {
+    const repo = this.repo;
+    if (!repo || this.closed || !this.validated || this.remoteBusy || this.writing) return true;
+    if (action === "fetch") return false;
+    if (!repo.branch) return true;
+    if (action === "push") return !repo.head;
+    return repo.bare || Boolean(this.changes.operation || this.changes.conflictCount);
+  }
+
+  performRemote(cx, action) {
+    if (this.remoteDisabled(action) || this.syncSpace(cx)) return;
+    const repo = this.repo, gen = this.gen;
+    const { label } = REMOTE_ACTIONS[action];
+    this.remoteOpen = false;
+    this.remoteBusy = action;
+    this.lastMessage = null;
+    cx.notify();
+
+    // Preserve the order of remote actions and edits to this worktree.
+    const prior = this.writeQueues.get(repo.root) ?? Promise.resolve();
+    const task = prior.then(() => {
+      if (this.current(gen, repo.root)) return runRemote(repo, action);
+    });
+    const tail = task.catch(() => {});
+    this.writeQueues.set(repo.root, tail);
+    cx.spawn(async (cx) => {
+      let error = null;
+      try { await task; }
+      catch (e) { error = String(e?.message ?? e); }
+      if (this.writeQueues.get(repo.root) === tail) this.writeQueues.delete(repo.root);
+      this.remoteBusy = null;
+      if (this.closed) return;
+      if (this.current(gen, repo.root)) {
+        this.lastMessage = error ? `${label} failed. ${error}` : `${label} complete.`;
+        if (error) notify({ title: `Gitstave · ${label} failed`, body: error, level: "error" });
+      }
+      // Fetch and push can also update refs shared with a sibling worktree.
+      if (this.validated && this.repo &&
+        (samePath(this.repo.root, repo.root) || (repo.commonDir && samePath(this.repo.commonDir, repo.commonDir)))) {
+        this.refreshAll(cx);
+      }
+      cx.notify();
+    });
+  }
+
   // ---- worktrees -------------------------------------------------------
 
   loadWorktrees(cx, force = false) {
@@ -1331,6 +1931,7 @@ export default class Gitstave extends View {
 
   selectWorktree(path, cx) {
     this.worktreesOpen = false;
+    this.remoteOpen = false;
     if (!path || (this.repo && samePath(path, this.repo.root))) { cx.notify(); return; }
     this.saveSelections();
     this.storeDraft();
@@ -1401,11 +2002,13 @@ export default class Gitstave extends View {
   setView(view, cx) {
     if (view !== "history" && view !== "changes") return;
     if (this.view === view) { cx.notify(); return; }
-    this.view = view; this.pane = "list"; this.worktreesOpen = false;
+    this.lastChangeClick = null;
+    this.view = view; this.pane = "list"; this.worktreesOpen = false; this.remoteOpen = false;
     cx.notify();
     if (!this.repo) return;
     if (view === "history" && !this.history.loaded) cx.spawn(async (cx) => this.refreshHistory(cx, { refresh: true, quiet: false }));
     if (view === "changes" && !this.changes.loaded) cx.spawn(async (cx) => this.refreshChanges(cx, { refresh: true, initial: true, quiet: false }));
+    else if (view === "changes") this.queueChanges(cx, true);
   }
 
   refreshAll(cx) {
@@ -1433,21 +2036,16 @@ export default class Gitstave extends View {
     return Math.max(150, Math.min(360, Math.round((this.height || 520) * 0.44)));
   }
 
-  changesWidth() {
-    return Math.max(220, Math.min(380, Math.round((this.width || 600) * 0.4)));
-  }
-
   render(cx) {
-    const t = theme(), mono = settings().font_family ?? "JetBrains Mono";
+    const t = this.colors, mono = settings().font_family ?? "JetBrains Mono";
     if (this.checkingMode) {
       return v_flex().id("gitstave").size_full().bg(t.surface).text_color(t.foreground)
         .child(emptyState("Gitstave", "Checking the view.", t, { glyph: "graph" }));
     }
-    return v_flex().id("gitstave").size_full().min_h(0).overflow_hidden().bg(t.surface)
+    return v_flex().id("gitstave").size_full().min_h(0).relative().overflow_hidden().bg(t.surface)
       .text_color(t.foreground).text_size(11.5).track_focus(this.handle)
       .on_key_down((e, cx) => this.keyDown(e, cx))
-      .on_mouse_down("left", (e, cx) => {
-        this.lastMods = e.modifiers;
+      .on_mouse_down("left", (_e, cx) => {
         if (!this.inputFocused) this.handle.focus();
         cx.notify();
       })
@@ -1460,22 +2058,28 @@ export default class Gitstave extends View {
           || noCommit !== this.noCommit || Math.abs(height - this.height) > 1;
         this.width = width; this.height = height; this.narrow = narrow; this.wide = wide;
         this.noDate = noDate; this.noCommit = noCommit;
+        if (!narrow) this.remoteOpen = false;
         if (changed) cx.notify();
       })
       .child(this.header(t, cx))
       .when(this.worktreesOpen, (e) => e.child(this.worktreeMenu(t, cx)))
       .child(this.body(t, mono, cx))
-      .child(this.footer(t));
+      .child(this.footer(t))
+      // The confirmation paints last of all: children paint in order, and a
+      // dialog added before the body is painted over by it — present in the
+      // tree, freezing the pane's handlers, and invisible.
+      .when(Boolean(this.discardAsk), (e) => e.child(this.discardDialog(t)));
   }
 
   worktreeSelector(t, cx, label) {
     return h_flex().id("gc-worktree").h(26).px(7).gap(5).min_w(0).items_center().rounded(6)
       .when(this.narrow, (e) => e.flex_1().max_w(170))
-      .when(!this.narrow, (e) => e.max_w(260))
+      .when(!this.narrow, (e) => e.max_w(260).flex_shrink_1())
       .bg(this.worktreesOpen ? t.selected : t.raised).text_color(t.foreground).cursor_pointer()
       .hover((s) => s.bg(t.hover))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click((_e, cx) => {
+        this.remoteOpen = false;
         this.worktreesOpen = !this.worktreesOpen;
         // Refresh on open: a worktree added since the last poll must appear.
         if (this.worktreesOpen) this.loadWorktrees(cx, true);
@@ -1493,16 +2097,20 @@ export default class Gitstave extends View {
     const branch = target ? "opening…" : repo ? (repo.branch || (repo.head ? `detached ${shortSha(repo.head)}` : "unborn")) : null;
     const changeCount = this.changes.fileCount;
     const selector = this.worktreeSelector(t, cx, label);
+    const tracked = !target && repo?.branch && this.changes.branch === repo.branch && this.changes.upstream;
     const badge = branch
-      ? branchBadge(branch, t, { color: laneColor(t, this.history.rows[this.historyIndex(repo?.head)]?.lane), detached: Boolean(repo?.head && !repo?.branch), maxWidth: this.narrow ? 108 : 240 })
+      ? branchBadge(branch, t, {
+        color: laneColor(t, this.history.rows[this.historyIndex(repo?.head)]?.lane),
+        detached: Boolean(repo?.head && !repo?.branch),
+        ahead: tracked ? this.changes.ahead : 0, behind: tracked ? this.changes.behind : 0,
+        maxWidth: this.narrow ? 108 : 200,
+      })
       : null;
-    const controls = [
-      Boolean(repo) ? iconButton("gc-refresh", "refresh", null, (cx) => this.refreshAll(cx), t,
-        { active: this.loading.history || this.loading.changes }) : null,
-      this.overlay ? div().id("gc-close").h(24).px(7).rounded(5).text_size(14).text_color(t.muted).cursor_pointer()
+    const close = this.overlay
+      ? div().id("gc-close").h(24).px(7).rounded(5).text_size(14).text_color(t.muted).cursor_pointer()
         .hover((s) => s.bg(t.hover).text_color(t.foreground)).on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .on_click(() => closeOverlay(this.overlay)).child("×") : null,
-    ];
+        .on_click(() => closeOverlay(this.overlay)).child("×")
+      : null;
     if (this.narrow) {
       // Two rows: the repository and its branch cannot share one 375 px line
       // with the tabs, so the tabs get their own row.
@@ -1512,12 +2120,19 @@ export default class Gitstave extends View {
           .child(selector)
           .when(Boolean(badge), (e) => e.child(badge))
           .child(div().flex_1().min_w(0))
-          .when(Boolean(controls[0]), (e) => e.child(controls[0]))
-          .when(Boolean(controls[1]), (e) => e.child(controls[1])))
+          .when(Boolean(close), (e) => e.child(close)))
         .child(h_flex().h(30).flex_none().px(4).gap(3).items_center().border_t(1).border_color(t.border)
           .child(tab("gc-tab-history", "History", this.view === "history", (cx) => this.setView("history", cx), t))
           .child(tab("gc-tab-changes", "Changes", this.view === "changes", (cx) => this.setView("changes", cx), t, changeCount))
-          .child(div().flex_1()));
+          .child(div().flex_1().min_w(0))
+          .child(actionButton("gc-remote-menu", "Remote ▾", (cx) => {
+            this.remoteOpen = !this.remoteOpen;
+            this.worktreesOpen = false;
+            cx.notify();
+          }, t, { active: this.remoteOpen, compact: true })))
+        .when(this.remoteOpen, (e) => e.child(h_flex().h(32).px(4).gap(4).items_center()
+          .border_t(1).border_color(t.border).bg(t.raised)
+          .child(div().flex_1().min_w(0)).child(this.remoteButtons(t))));
     }
     return h_flex().h(42).flex_none().px(9).gap(6).items_center().border_b(1).border_color(t.border)
       .child(svg(icon("graph")).size(15).flex_none().text_color(t.accent))
@@ -1527,8 +2142,16 @@ export default class Gitstave extends View {
       .child(tab("gc-tab-history", "History", this.view === "history", (cx) => this.setView("history", cx), t))
       .child(tab("gc-tab-changes", "Changes", this.view === "changes", (cx) => this.setView("changes", cx), t, changeCount))
       .child(div().flex_1().min_w(0))
-      .when(Boolean(controls[0]), (e) => e.child(controls[0]))
-      .when(Boolean(controls[1]), (e) => e.child(controls[1]));
+      .child(this.remoteButtons(t))
+      .when(Boolean(close), (e) => e.child(close));
+  }
+
+  remoteButtons(t) {
+    return h_flex().gap(4).flex_none().items_center()
+      .children(Object.entries(REMOTE_ACTIONS).map(([action, { label, glyph }]) =>
+        actionButton(`gc-${action}`, label, (cx) => this.performRemote(cx, action), t, {
+          glyph, compact: this.narrow, disabled: this.remoteDisabled(action), active: this.remoteBusy === action,
+        })));
   }
 
   worktreeMenu(t, cx) {
@@ -1593,7 +2216,15 @@ export default class Gitstave extends View {
       .when(staged > 0, (e) => e.child(div().text_color(t.ansi2).child(`${staged} staged`)))
       .when(!this.validated, (e) => e.child(div().text_color(t.blocked).child(this.metrics.firstCached !== null ? "cached · validating" : "validating")))
       .when(this.writing, (e) => e.child(div().text_color(t.accent).child("writing…")))
-      .when(Boolean(this.lastMessage), (e) => e.child(div().max_w(this.narrow ? 140 : 300).truncate().text_color(t.muted).child(this.lastMessage)))
+      .when(Boolean(this.remoteBusy), (e) => e.child(div().text_color(t.accent).child(`${REMOTE_ACTIONS[this.remoteBusy].label}ing…`)))
+      .when(Boolean(this.lastMessage), (e) => e.child(div().max_w(this.narrow ? 140 : 300).truncate().text_color(t.muted)
+        .cursor_pointer().hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => {
+          cx.write_to_clipboard(String(this.lastMessage ?? ""));
+          this.lastMessage = "Copied.";
+          cx.notify();
+        })
+        .child(this.lastMessage)))
       .child(div().flex_1())
       .when(parts.length > 0 && !this.narrow, (e) => e.child(metricText(parts.join(" · "), t)))
       .when(this.watch.healthy && !this.narrow, (e) => e.child(div().size(5).rounded(3).bg(t.ansi2)));
@@ -1602,6 +2233,7 @@ export default class Gitstave extends View {
   // ---- keyboard --------------------------------------------------------
 
   keyDown(e, cx) {
+    this.lastChangeClick = null;
     const key = e.key;
     const ks = e.keystroke;
     if (this.inputFocused) {
@@ -1616,7 +2248,13 @@ export default class Gitstave extends View {
     if (ks === "ctrl-1" || ks === "ctrl-shift-h") { this.setView("history", cx); cx.stop_propagation(); return; }
     if (ks === "ctrl-2" || ks === "ctrl-shift-c") { this.setView("changes", cx); cx.stop_propagation(); return; }
     if (key === "escape") {
-      if (this.worktreesOpen) { this.worktreesOpen = false; cx.notify(); }
+      if (this.discardAsk) { this.cancelDiscard(cx); }
+      else if (this.view === "changes" && this.diffSelect) {
+        this.diffSelect = null; this.diffHover = null; this.diffDrag = null;
+        cx.notify();
+      }
+      else if (this.remoteOpen) { this.remoteOpen = false; cx.notify(); }
+      else if (this.worktreesOpen) { this.worktreesOpen = false; cx.notify(); }
       else if (this.view === "history" && this.history.diff) { this.closeCommitDiff(); cx.notify(); }
       else if (this.view === "history" && this.history.selected) { this.closeDetails(); cx.notify(); }
       else if (this.view === "changes" && this.changes.diff) {
@@ -1641,8 +2279,10 @@ export default class Gitstave extends View {
     if (this.narrow && this.pane === "detail") {
       if (key === "escape" || key === "backspace") { this.pane = "list"; cx.notify(); cx.stop_propagation(); return; }
     }
-    if (key === "arrowdown") { this.moveHistory(1, cx); cx.stop_propagation(); return; }
-    if (key === "arrowup") { this.moveHistory(-1, cx); cx.stop_propagation(); return; }
+    // The host spells the arrow keys "down" and "up" — the spelling every other
+    // mod compares against. "arrowdown" never matched, so the keys were dead.
+    if (key === "down") { this.moveHistory(1, cx); cx.stop_propagation(); return; }
+    if (key === "up") { this.moveHistory(-1, cx); cx.stop_propagation(); return; }
     if (key === "pagedown") { this.moveHistory(10, cx); cx.stop_propagation(); return; }
     if (key === "pageup") { this.moveHistory(-10, cx); cx.stop_propagation(); return; }
     if (key === "home") { this.firstHistory(cx); cx.stop_propagation(); return; }
@@ -1664,8 +2304,9 @@ export default class Gitstave extends View {
     if (this.narrow && this.pane === "detail" && (key === "escape" || key === "backspace")) {
       this.pane = "list"; cx.notify(); cx.stop_propagation(); return;
     }
-    if (key === "arrowdown") { this.moveChanges(1, cx); cx.stop_propagation(); return; }
-    if (key === "arrowup") { this.moveChanges(-1, cx); cx.stop_propagation(); return; }
+    // Same spelling as historyKey: the host says "down"/"up", not "arrowdown".
+    if (key === "down") { this.moveChanges(1, cx); cx.stop_propagation(); return; }
+    if (key === "up") { this.moveChanges(-1, cx); cx.stop_propagation(); return; }
     if (key === "pagedown") { this.moveChanges(10, cx); cx.stop_propagation(); return; }
     if (key === "pageup") { this.moveChanges(-10, cx); cx.stop_propagation(); return; }
     if (key === "home") { this.firstChange(cx); cx.stop_propagation(); return; }

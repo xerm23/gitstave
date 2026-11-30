@@ -1,36 +1,87 @@
 // Local Changes: rows grouped by Unstaged, Staged, and Conflicts beside the
-// selected file's diff, with the commit form under the diff. Narrow panes show
-// the list or the detail, never both.
-import { div, svg } from "gpui-kit";
+// selected file's diff, with the commit form across the bottom. Narrow panes
+// show one of the two views at a time.
+import { div, svg, image } from "gpui-kit";
 import { h_flex, v_flex, Scrollbar, v_virtual_list, Input, Textarea } from "gpui-base";
+import { settings } from "herdr";
 import { icon } from "./icons.js";
-import { actionButton, iconButton, emptyState, groupHeader, metricText } from "./chrome.js";
-import { diffWidth } from "./diff-rows.js";
+import { fileIcon, isLight } from "./file-icons.js";
+import { actionButton, emptyState, groupHeader, GROUP_HEADER_HEIGHT, GROUP_CORNER_RADIUS, metricText } from "./chrome.js";
+import { decorateDiffRows, diffWidth, wordBand } from "./diff-rows.js";
+import { syntaxColors } from "./syntax.js";
 
-const FILE_ROW = 24, DIFF_ROW = 20;
+const FILE_ROW = 24;
+// One diff row's height, shared with the controller, whose pointer handlers
+// turn mouse positions into row indices against it.
+export const DIFF_ROW = 20;
+// The floating action pills' layout, shared by the view that draws them and
+// the controller that hit-tests presses against them: right margin from the
+// rows area's edge, gap between pills, pill height, padding below the
+// border's top edge, and each pill's width rides with its definition in the
+// controller's diffButtons().
+export const DIFF_BUTTON_RIGHT = 12;
+export const DIFF_BUTTON_GAP = 5;
+export const DIFF_BUTTON_H = 22;
+export const DIFF_BUTTON_TOP_PAD = 5;
+// The files pane never narrows under MIN_FILES_WIDTH while it is open; a drag
+// that reaches COLLAPSE_FILES_WIDTH hides it for the rest of the gesture, and
+// a drag back past the minimum shows it again. The span between the two is
+// hysteresis: an open pane holds at the minimum rather than snapping shut, a
+// collapsed one waits rather than flickering open.
+export const MIN_FILES_WIDTH = 250, COLLAPSE_FILES_WIDTH = 100, MIN_DIFF_WIDTH = 260;
+const GROUP_GAP = 6;
+
+const groupBorder = (group, t) => group === "staged" ? t.diffAdded : t.border;
 
 const statusColor = (code, t) => code === "A" || code === "?" ? t.ansi2 : code === "D" ? t.ansi1
   : code === "R" || code === "C" ? t.ansi5 : code === "U" ? t.ansi1 : t.blocked;
 
-function entryPath(entry, t, mono) {
-  const parts = String(entry.path ?? "").split("/"), name = parts.pop();
-  return h_flex().flex_1().min_w(0).child(div().text_color(t.dim).truncate().text_size(10).child(parts.length ? `${parts.join("/")}/` : ""))
-    .child(div().min_w(0).truncate().text_size(11).text_color(t.foreground).child(name));
+// A row's picture on the left of the name: Better Icons' full-colour one when
+// it's installed, else this mod's own tinted glyph. t: the palette the caller
+// already holds, so a row asks Herdr for nothing more.
+function filePicture(app, entry, t) {
+  const picture = fileIcon(app.fileIcons, entry.path, { light: isLight(t.background) });
+  return picture
+    ? image(picture).size(13).flex_none()
+    : svg(icon("file")).size(12).flex_none().text_color(t.dim);
 }
 
-function fileRow(app, row, t, mono) {
+// A folder row: the chevron, the folder's picture (Better Icons carries open
+// and closed folder glyphs), the merged chain name, and the count of files it
+// covers — so a collapsed folder still says how much it hides.
+function folderRow(app, row, t, lastInGroup) {
+  const picture = fileIcon(app.fileIcons, `${row.path}/`, { dir: true, open: !row.collapsed, light: isLight(t.background) });
+  return h_flex().id(`gccf-${row.key.replace(/[^a-zA-Z0-9_.:-]/g, "-")}`).w_full().h(FILE_ROW).flex_none().px(7).gap(6).items_center().cursor_pointer()
+    .border_l(2).border_r(2).border_color(groupBorder(row.group, t))
+    .when(lastInGroup, (e) => e.border_b(2).rounded_b(GROUP_CORNER_RADIUS))
+    .hover((s) => s.bg(t.hover))
+    .child(div().w(9).flex_none().text_size(9).text_color(t.dim).child(row.collapsed ? "▸" : "▾"))
+    .child(picture ? image(picture).size(13).flex_none() : svg(icon("folder")).size(12).flex_none().text_color(t.dim))
+    .child(div().min_w(0).truncate().text_size(11).font_semibold().text_color(t.foreground).child(row.name))
+    .child(div().flex_1())
+    .child(div().flex_none().text_size(9.5).text_color(t.dim).child(String(row.count)));
+}
+
+function fileRow(app, row, t, mono, lastInGroup) {
   const entry = row.entry;
   const selected = app.changes.selected.has(entry.key);
   const primary = app.changes.primary === entry.key;
   return h_flex().id(`gcc-${entry.key.replace(/[^a-zA-Z0-9_.:-]/g, "-")}`).w_full().h(FILE_ROW).flex_none().px(7).gap(6).items_center()
-    .when(selected, (e) => e.bg(t.selected)).when(!selected && primary, (e) => e.bg(t.hover)).hover((s) => s.bg(t.hover))
-    .child(div().w(13).flex_none().flex().items_center().justify_center()
-      .child(selected ? svg(icon("check")).size(10).text_color(t.accent) : div().size(9).rounded(2).border_1().border_color(t.input)))
-    .child(div().w(12).flex_none().text_size(10).font_family(mono).text_color(statusColor(entry.code, t)).child(entry.code ?? "?"))
-    .child(entryPath(entry, t, mono))
-    .when(entry.rename, (e) => e.child(div().text_size(9).text_color(t.dim).child("rename")))
-    .when(entry.untracked, (e) => e.child(div().text_size(9).text_color(t.ansi2).child("new")))
-    .when(entry.conflict, (e) => e.child(div().text_size(9).text_color(t.ansi1).child(entry.conflict ?? "conflict")));
+    .border_l(2).border_r(2).border_color(groupBorder(entry.group, t))
+    .when(lastInGroup, (e) => e.border_b(2).rounded_b(GROUP_CORNER_RADIUS))
+    .when(selected, (e) => e.bg(t.selected))
+    .when(!selected && primary, (e) => e.bg(t.hover))
+    .when(!selected, (e) => e.hover((s) => s.bg(t.hover)))
+    // A file under a folder sits under the folder's chevron; the folder row
+    // above already carries the path.
+    .when(String(entry.path ?? "").includes("/"), (e) => e.child(div().w(15).flex_none()))
+    .child(filePicture(app, entry, t))
+    .child(div().min_w(0).flex_1().truncate().text_size(11).text_color(t.foreground).child(row.name ?? entry.path))
+    .when(entry.rename, (e) => e.child(div().flex_none().text_size(9).text_color(t.dim).child("rename")))
+    .when(entry.untracked, (e) => e.child(div().flex_none().text_size(9).text_color(t.ansi2).child("new")))
+    .when(entry.conflict, (e) => e.child(div().flex_none().text_size(9).text_color(t.ansi1).child(entry.conflict ?? "conflict")))
+    .child(div().w(12).flex_none().text_right().text_size(10).font_family(mono)
+      .text_color(entry.group === "unstaged" ? t.unstaged : statusColor(entry.code, t)).child(entry.code ?? "?"));
 }
 
 function groupRows(app, list, t, mono) {
@@ -53,15 +104,24 @@ function groupRows(app, list, t, mono) {
 function fileList(app, t, mono, cx) {
   const rows = app.changeRows();
   const count = rows.length;
-  return v_flex().relative().flex_1().min_h(0)
-    .on_mouse_down("left", (e) => { app.lastMods = e.modifiers; app.handle.focus(); })
+  // pr(10) leaves a gutter between the group blocks and the overlay scrollbar
+  // the pane pins to its right edge: the bar rides the padding strip instead of
+  // crossing the blocks' borders and rounded corners. pl keeps the left edge
+  // tight against the pane.
+  return v_flex().relative().flex_1().min_h(0).pl(5).pr(10)
+    .on_mouse_down("left", (e) => { app.changePress = e; app.handle.focus(); })
     .when(count === 0, (e) => e.child(emptyState("No local changes", "Working tree and index match HEAD.", t, { glyph: "check" })))
-    .when(count > 0, (e) => e.child(v_virtual_list(app.ids.files, count, rows.map((row) => row.type === "header" ? 26 : FILE_ROW), (i) => rows[i]?.key ?? String(i),
-      (range) => rows.slice(range.start, range.end).map((row, k) => row.type === "header"
-        ? groupHeader(row.group, row.count, t, row.selected)
-        : fileRow(app, row, t, mono)))
+    .when(count > 0, (e) => e.child(v_virtual_list(app.ids.files, count, rows.map((row) => row.type === "header" ? GROUP_HEADER_HEIGHT + GROUP_GAP : FILE_ROW), (i) => rows[i]?.key ?? String(i),
+      (range) => rows.slice(range.start, range.end).map((row, index) => {
+        if (row.type === "header") return v_flex().pt(GROUP_GAP).child(groupHeader(row.group, row.count, t, row.selected, groupBorder(row.group, t)));
+        // The bordered block runs to the next group header; its last row — a
+        // file or a collapsed folder — carries the rounded bottom.
+        const next = rows[range.start + index + 1]?.type;
+        const lastInGroup = next !== "file" && next !== "folder";
+        return row.type === "folder" ? folderRow(app, row, t, lastInGroup) : fileRow(app, row, t, mono, lastInGroup);
+      }))
       .track_scroll(app.filesScroll)
-      .on_item_click((key, cx) => app.changesRowClicked(key, cx))
+      .on_item_click((key, cx) => app.clickChangeRow(key, cx))
       .size_full()))
     .when(count > 0, (e) => e.child(Scrollbar.vertical(app.ids.files).viewport_from_layout().absolute().inset_0()));
 }
@@ -82,39 +142,162 @@ function toolbar(app, t) {
     .when(!app.writing && c.entries.length > 0, (e) => e.child(metricText(`${c.stagedCount ?? 0} staged`, t)));
 }
 
-function diffRow(row, t, mono) {
-  if (row.kind === "@") return div().w_full().px(10).h(DIFF_ROW).flex_none().truncate().bg(t.raised).text_color(t.dim).font_family(mono).text_size(10.5).child(row.text ?? "");
-  if (row.kind === "+" || row.kind === "-") return h_flex().w_full().h(DIFF_ROW).flex_none().gap(8)
-    .when(row.kind === "+", (e) => e.bg(t.ansi2 + "18")).when(row.kind === "-", (e) => e.bg(t.ansi1 + "18"))
-    .child(div().w(34).flex_none().text_right().text_color(t.dim).text_size(9.5).child(row.number === undefined ? "" : String(row.number)))
-    .child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(10.5).child(row.text ?? " "));
+// The row's text as the lexer's coloured runs, the way Better Files' viewer
+// draws code: one child per run, the changed words banded like delta. A row
+// with no runs (patch noise, a plain-text file) stays one plain child.
+function diffText(row, deco, t, mono, SYNTAX, band) {
+  const runs = row.kind === "+" || row.kind === "-" || row.kind === " " ? deco?.runs : null;
+  if (!runs) return div().flex_1().min_w(0).truncate().font_family(mono).text_size(10.5)
+    .when(row.kind === "", (e) => e.text_color(t.dim)).child(row.text ?? " ");
+  return h_flex().flex_1().min_w(0).whitespace_nowrap().font_family(mono).text_size(10.5)
+    .children(runs.map((run) => div().flex_none().whitespace_nowrap()
+      .text_color(SYNTAX[run.kind] ?? t.foreground)
+      .when(Boolean(run.word), (e) => e.bg(band))
+      .child(run.text || " ")));
+}
+
+function diffRow(row, deco, t, mono, SYNTAX, band, mark = null) {
+  // The rows stay plain: the highlight is the rounded border with its faint
+  // fill that the pane draws over the hunk's rows (diffMark), never a row
+  // background of its own, so the added and removed lines keep their colors
+  // while a hunk is marked. (Colors are #hex only: a "transparent" here once
+  // painted the whole pane empty.)
+  if (row.kind === "@") {
+    const bg = mark === "select" ? t.selected : t.raised;
+    return div().w_full().px(10).h(DIFF_ROW).flex_none().truncate()
+      .bg(bg)
+      .text_color(t.dim).font_family(mono).text_size(10.5).child(row.text ?? "");
+  }
+  if (row.kind === "+" || row.kind === "-") {
+    const bg = mark === "select" ? t.selected : row.kind === "+" ? t.diffAdded : t.diffRemoved;
+    return h_flex().w_full().h(DIFF_ROW).flex_none().gap(8)
+      .bg(bg)
+      .child(div().w(34).flex_none().text_right().text_color(row.kind === "+" ? t.diffAddedNumber : t.diffRemovedNumber).text_size(9.5)
+        .child(row.number === undefined ? "" : String(row.number)))
+      .child(diffText(row, deco, t, mono, SYNTAX, band));
+  }
   return h_flex().w_full().h(DIFF_ROW).flex_none().gap(8)
-    .child(div().w(34).flex_none().text_right().text_color(t.dim).text_size(9.5).child(row.number === undefined ? "" : String(row.number)))
-    .child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(10.5).when(row.kind === "", (e) => e.text_color(t.dim)).child(row.text ?? " "));
+    .when(mark === "select", (e) => e.bg(t.selected))
+    .child(div().w(34).flex_none().text_right().text_color(t.diffContextNumber).text_size(9.5).child(row.number === undefined ? "" : String(row.number)))
+    .child(diffText(row, deco, t, mono, SYNTAX, band));
+}
+
+// The rounded border around the hovered hunk or the dragged selection, with a
+// fill of the same accent at almost full transparency — roughly a twentieth
+// — painted OVER the rows, so the added and removed colors shade through it
+// untouched. The pills draw above it; the mark itself is drawn, not
+// interactive, and the pane's handlers see straight through it. It starts
+// below a hunk's "@@" header — the header keeps its own row, the way delta
+// draws it — and is clipped to the rows the list shows.
+function diffMark(t, app, target) {
+  const offset = app.diffScrollY();
+  const vh = Number(app.diffViewport?.height);
+  const top = Math.max(app.diffMarkStart(target) * DIFF_ROW - offset, 0);
+  let bottom = (target.end + 1) * DIFF_ROW - offset;
+  if (Number.isFinite(vh)) bottom = Math.min(bottom, vh);
+  if (bottom - top <= 1) return null;
+  return div().id("gcc-diff-mark").absolute().left(0).right(0).top(top).h(bottom - top)
+    .rounded(6).border_1().border_color(t.accent).bg(`${t.accent}0d`);
+}
+
+// The floating actions over the hovered hunk or the dragged selection:
+// Unstage for a staged file, Stage and Discard for an unstaged tracked one,
+// and a whole-file Stage for an untracked one, whose content has no line form.
+// They sit in the top-right corner of the highlighted border — whose top
+// begins below a hunk's "@@" header — with a few pixels of padding below the
+// border's top edge, so the rectangle reads as having a top inset; a hunk at
+// the file's first lines still keeps its buttons a row below the pane's top,
+// so they never sit flush against the header.
+//
+// The pills are drawn chrome — the pane's own mouse-down hit-tests them
+// (diffButtonAt in the controller, against these exact layout numbers),
+// because no host mod vouches for a click synthesized on an absolutely
+// positioned overlay above a virtual list. The pills still carry on_click as
+// a backup; the controller de-duplicates whichever of the two fires.
+function diffActions(app, d, entry, target, t) {
+  const offset = app.diffScrollY();
+  const top = Math.max(app.diffMarkStart(target) * DIFF_ROW - offset, DIFF_ROW) + DIFF_BUTTON_TOP_PAD;
+  const disabled = app.writing || !app.validated;
+  const pills = app.diffButtons(entry).map(({ kind, label, width }) =>
+    h_flex().id(`gcc-diff-${kind}`).h(DIFF_BUTTON_H).w(width).flex_none().items_center().justify_center()
+      .rounded(6).bg(t.surface).border_1().border_color(t.dim)
+      .text_size(11).text_color(t.foreground)
+      .when(!disabled, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      .when(disabled, (e) => e.opacity(0.45))
+      .on_click((_e, cx) => app.diffAction(cx, kind))
+      .child(label));
+  return h_flex().id("gcc-diff-actions").absolute().top(top).right(DIFF_BUTTON_RIGHT).gap(DIFF_BUTTON_GAP).items_center()
+    .children(pills);
 }
 
 function diffPane(app, t, mono, cx) {
   const d = app.changes.diff;
-  if (!d) return emptyState("Select a file", "Choose a row to see its staged, unstaged, or untracked diff.", t, { glyph: "commit" });
+  const filesLabel = !app.narrow && app.changeFilesCollapsed ? "> Files" : "< Files";
+  const header = h_flex().h(30).flex_none().px(8).gap(6).items_center().border_b(1).border_color(t.border)
+    .child(actionButton("gcc-toggle-files", filesLabel, (cx) => {
+      app.toggleChangeFiles();
+      cx.notify();
+    }, t, { compact: true }));
+  const pane = v_flex().flex_1().min_h(0);
+  if (!d) return pane.child(header).child(emptyState("Select a file", "Choose a row to see its staged, unstaged, or untracked diff.", t, { glyph: "commit" }));
   const rows = d.rows ?? [];
   const width = diffWidth(rows);
+  const deco = decorateDiffRows(rows, d.path);
+  const SYNTAX = syntaxColors(t);
+  const band = wordBand(t);
   const side = d.side === "staged" ? "Staged" : d.key?.startsWith("conflict:") ? "Conflict" : "Unstaged";
-  return v_flex().flex_1().min_h(0)
-    .child(h_flex().h(30).flex_none().px(8).gap(6).items_center().border_b(1).border_color(t.border)
-      .child(iconButton("gcc-diff-back", "back", "Files", (_cx) => app.backToChangesList(), t))
-      .child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(10.5).text_color(t.foreground).child(d.path))
-      .child(div().h(17).px(5).rounded(4).bg(t.raised).text_size(9).text_color(t.muted).child(side))
-      .when(d.added > 0, (e) => e.child(div().text_size(10).text_color(t.ansi2).child(`+${d.added}`)))
-      .when(d.removed > 0, (e) => e.child(div().text_size(10).text_color(t.ansi1).child(`−${d.removed}`)))
-      .child(div().w(14).flex_none()))
+  // The hovered hunk or the dragged selection owns the rows it covers; the
+  // buttons sit over its first visible row.
+  const target = app.diffTarget();
+  const entry = target ? app.findChangeEntry(d.key) : null;
+  const actionable = Boolean(target && entry && !entry.unmerged && !d.truncated && d.kind === "text");
+  header.child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(10.5).text_color(t.foreground).child(d.path))
+    .child(div().h(17).px(5).rounded(4).bg(t.raised).text_size(9).text_color(t.muted).child(side))
+    .when(d.added > 0, (e) => e.child(div().text_size(10).text_color(t.ansi2).child(`+${d.added}`)))
+    .when(d.removed > 0, (e) => e.child(div().text_size(10).text_color(t.ansi1).child(`−${d.removed}`)))
+    .child(div().w(14).flex_none());
+  return pane.child(header)
     .when(Boolean(d.note), (e) => e.child(div().px(10).py(6).text_size(10.5).bg(t.raised).text_color(t.blocked).child(d.note)))
-    .child(v_flex().relative().flex_1().min_h(0)
+    .child(v_flex().id("gcc-diff-rows").relative().flex_1().min_h(0)
+      // The pointer never reaches the rows themselves (handlers are refused
+      // inside a virtual list's renderer), so the pane reads it: a move says
+      // which hunk is under the pointer, a press may become a dragged line
+      // selection — or land on a floating pill, which the pane hit-tests
+      // itself against the press's own bounds, with this size as the
+      // fallback — and the window observer carries a press that leaves. The
+      // container's size, logical pixels (the host's callback reports
+      // physical, so the zoom comes off first), anchors the fallback and the
+      // border's clip.
+      .on_size_change((size, cx) => {
+        const zoom = Number(settings().zoom) || 1;
+        const viewport = { width: size.width / zoom, height: size.height / zoom };
+        if (app.diffViewport?.width === viewport.width && app.diffViewport?.height === viewport.height) return;
+        app.diffViewport = viewport;
+        cx.notify();
+      })
+      .on_mouse_move((e, cx) => app.diffMouseMoved(e, cx))
+      .on_mouse_down("left", (e, cx) => app.diffPressed(e, cx))
+      .on_window_mouse_move((e, cx) => app.diffWindowMoved(e, cx))
+      // A wheel scroll moves the rows with no callback the kit offers — the
+      // offset is read off the handle at render time — so the wheel repaints
+      // and the next frame draws the border and the pills at their rows' new
+      // position.
+      .on_scroll_wheel((_e, cx) => app.diffWheelScrolled(cx))
+      .on_hover((hovered, cx) => { if (!hovered) app.diffMouseLeft(cx); })
       .when(d.loading && rows.length === 0, (e) => e.child(div().p(12).text_size(11).text_color(t.dim).child("Reading diff…")))
       .when(rows.length === 0 && !d.note && !d.loading, (e) => e.child(div().p(12).text_size(11).text_color(t.dim).child("No text changes.")))
       .when(rows.length > 0, (e) => e.child(div().id(`${app.ids.changeDiff}-x`).size_full().overflow_x_scrollbar()
         .child(div().w_full().min_w(width).h_full().child(v_virtual_list(app.ids.changeDiff, rows.length, DIFF_ROW, (i) => String(i),
-          (range) => rows.slice(range.start, range.end).map((row) => diffRow(row, t, mono))).track_scroll(app.changeDiffScroll).size_full()))))
-      .when(rows.length > 0, (e) => e.child(Scrollbar.vertical(app.ids.changeDiff).viewport_from_layout().absolute().inset_0())));
+          (range) => rows.slice(range.start, range.end).map((row, j) => {
+            const i = range.start + j;
+            const sel = app.diffSelect, hov = app.diffHover;
+            const mark = sel && i >= sel.start && i <= sel.end ? "select"
+              : hov && i >= hov.start && i <= hov.end ? "hover" : null;
+            return diffRow(row, deco ? deco[i] : null, t, mono, SYNTAX, band, mark);
+          })).track_scroll(app.changeDiffScroll).size_full()))))
+      .when(rows.length > 0, (e) => e.child(Scrollbar.vertical(app.ids.changeDiff).viewport_from_layout().absolute().inset_0()))
+      .when(actionable, (e) => e.child(diffMark(t, app, target)))
+      .when(actionable, (e) => e.child(diffActions(app, d, entry, target, t))));
 }
 
 function commitForm(app, t, mono, cx) {
@@ -124,6 +307,8 @@ function commitForm(app, t, mono, cx) {
     || (c.conflicts.length ? "Resolve conflicts before committing." : null)
     || (!staged ? "Stage files to commit." : null);
   return v_flex().flex_none().border_t(1).border_color(t.border).bg(t.surface).p(8).gap(5)
+    // The native fields handle their own focus. Keep the view's background press off the form.
+    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
     .when(Boolean(c.operation || c.conflictCount > 0), (e) => e.child(h_flex().h(22).px(7).gap(6).items_center().rounded(5).bg(t.raised)
       .child(svg(icon(c.conflictCount > 0 ? "merge" : "commit")).size(11).text_color(c.conflictCount > 0 ? t.ansi1 : t.blocked))
       .child(div().text_size(10.5).text_color(c.conflictCount > 0 ? t.ansi1 : t.blocked)
@@ -133,29 +318,97 @@ function commitForm(app, t, mono, cx) {
     .child(Textarea.new(app.commitBody).id("gcc-body").h(46).w_full().text_size(11).text_color(t.foreground)
       .bg(t.input).border_1().border_color(t.border).rounded(5).px(7).py(5))
     .child(h_flex().gap(7).items_center()
-      .when(Boolean(app.commitError), (e) => e.child(div().flex_1().min_w(0).truncate().text_size(10).text_color(t.ansi1).child(app.commitError)))
+      .when(Boolean(app.commitError), (e) => e.child(div().id("gcc-commit-error").flex_1().min_w(0).truncate().text_size(10).text_color(t.ansi1)
+        .cursor_pointer().hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => {
+          cx.write_to_clipboard(String(app.commitError ?? ""));
+          app.lastMessage = "Copied the error message.";
+          cx.notify();
+        })
+        .child(app.commitError)))
       .when(!app.commitError, (e) => e.child(div().flex_1().min_w(0).text_size(9.5).text_color(t.dim).child(blocked ?? "Commits run your configured hooks and signing.")))
       .child(actionButton("gcc-commit", `Commit ${staged} file${staged === 1 ? "" : "s"}`, (cx) => app.commit(cx), t,
         { primary: true, disabled: Boolean(blocked) || app.writing || !c.canCommit })));
 }
 
-export function renderChangeDetail(app, t, mono, cx) {
-  return v_flex().flex_1().min_h(0)
-    .child(diffPane(app, t, mono, cx))
-    .child(commitForm(app, t, mono, cx));
+// The draggable edge between the file list and its diff — six pixels wide so
+// it is an easy hit, with the one-pixel seam it draws on the list's side. A
+// double-click toggles the pane between hidden and its last width.
+function filesDivider(app, t) {
+  return div().id("gcc-files-divider").w(6).flex_none().h_full().cursor_col_resize()
+    .border_r(1).border_color(t.border)
+    .hover((s) => s.bg(t.hover))
+    .when(app.changeFilesDrag, (e) => e.bg(t.selected))
+    .on_mouse_down("left", (e, cx) => {
+      if (e.click_count === 2) {
+        app.changeFilesDrag = false;
+        app.toggleChangeFiles();
+      } else {
+        app.changeFilesDrag = true;
+      }
+      cx.notify();
+    });
+}
+
+// One press of the divider owns the whole gesture: while the left button is
+// held, every window pointer move is read against the split's left edge as
+// the width being asked for, so the pane follows the pointer, clamps at the
+// minimum, collapses at the threshold, and reopens past the minimum — without
+// the click ever being lifted. The first move without the button ends it.
+function dragFilesDivider(app, e, cx) {
+  if (!app.changeFilesDrag) return;
+  if (e.pressed_button !== "left") { app.changeFilesDrag = false; cx.notify(); return; }
+  const x = e.local_position?.x;
+  if (x === undefined || x === null) return;
+  if (x <= COLLAPSE_FILES_WIDTH) {
+    app.changeFilesCollapsed = true;
+  } else if (x >= MIN_FILES_WIDTH) {
+    app.changeFilesCollapsed = false;
+    const max = Math.max(MIN_FILES_WIDTH, (app.width || 600) - MIN_DIFF_WIDTH);
+    app.changeFilesWidth = Math.min(x, max);
+  } else if (!app.changeFilesCollapsed) {
+    // Inside the hysteresis band an open pane holds at the minimum width.
+    app.changeFilesWidth = MIN_FILES_WIDTH;
+  }
+  cx.notify();
 }
 
 export function renderChanges(app, t, mono, cx) {
-  const c = app.changes;
-  if (app.narrow && app.pane === "detail") return renderChangeDetail(app, t, mono, cx);
-  const list = v_flex().flex_1().min_h(0).child(toolbar(app, t)).child(fileList(app, t, mono, cx));
-  if (app.narrow) return v_flex().flex_1().min_h(0).child(list).child(commitForm(app, t, mono, cx));
-  return v_flex().flex_1().min_h(0)
-    .child(toolbar(app, t))
-    .child(h_flex().flex_1().min_h(0)
-      .child(v_flex().w(app.changesWidth()).flex_none().min_w(220).h_full().border_r(1).border_color(t.border).child(fileList(app, t, mono, cx)))
-      .child(v_flex().flex_1().min_w(0).h_full()
-        .when(Boolean(c.error), (e) => e.child(div().p(8).text_size(10.5).text_color(t.ansi1).child(c.error)))
-        .child(diffPane(app, t, mono, cx))
-        .child(commitForm(app, t, mono, cx))));
+  const showToolbar = !app.narrow || app.pane === "list";
+  const view = v_flex().flex_1().min_h(0)
+    .when(showToolbar, (e) => e.child(toolbar(app, t)));
+  // minW: beside the split the diff keeps MIN_DIFF_WIDTH; the narrow swap
+  // needs no floor of its own. h_full: a column in a row takes its content's
+  // height and centers there (h_flex's cross axis), which left the diff's
+  // header floating mid-pane and its list at zero height — the column must
+  // resolve against the row's height.
+  const detail = (minW) => v_flex().flex_1().min_w(minW).min_h(0).h_full().overflow_hidden()
+    .when(Boolean(app.changes.error), (e) => e.child(div().p(8).text_size(10.5).text_color(t.ansi1).child(app.changes.error)))
+    .child(diffPane(app, t, mono, cx));
+  // Both split layouts carry the window pointer observer, and its box starts
+  // where the files pane starts, so the move's local x is the width the drag
+  // is asking for — even after the pointer leaves the pane entirely.
+  const splitArea = () => h_flex().w_full().flex_1().min_h(0)
+    .on_window_mouse_move((e, cx) => dragFilesDivider(app, e, cx));
+
+  if (app.narrow) {
+    view.child(v_flex().flex_1().min_h(0).child(app.pane === "list" ? fileList(app, t, mono, cx) : detail(0)));
+  } else if (app.changeFilesCollapsed) {
+    // Collapsed keeps a thin grab edge at the pane's side: press it and drag
+    // right to reopen the pane where the pointer stops, or double-click for
+    // its last width.
+    view.child(splitArea()
+      .child(filesDivider(app, t))
+      .child(detail(0)));
+  } else {
+    const width = app.width || 600;
+    const maxFilesWidth = Math.max(MIN_FILES_WIDTH, width - MIN_DIFF_WIDTH);
+    const filesWidth = Math.min(app.changeFilesWidth ?? Math.min(380, Math.round(width * 0.4)), maxFilesWidth);
+    view.child(splitArea()
+      .child(v_flex().w(filesWidth).flex_none().h_full().min_h(0).overflow_hidden()
+        .child(fileList(app, t, mono, cx)))
+      .child(filesDivider(app, t))
+      .child(detail(MIN_DIFF_WIDTH)));
+  }
+  return view.child(commitForm(app, t, mono, cx));
 }

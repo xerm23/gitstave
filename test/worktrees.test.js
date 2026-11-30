@@ -4,7 +4,8 @@ import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
-import { git, resolveRepo, listWorktrees } from "../git.js";
+import { git, resolveRepo, listWorktrees, runRemote } from "../git.js";
+import { readChanges } from "../changes.js";
 import { cleanup, commit, initRepo, normalized, sh, temp } from "./helpers.js";
 
 after(cleanup);
@@ -17,6 +18,54 @@ test("git() returns Herdr's raw exec result", async () => {
   assert.equal(version.stderr, "");
   const missing = await git(dir, ["rev-parse", "-q", "--verify", "no-such-ref"]);
   assert.notEqual(missing.code, 0);
+});
+
+test("remote actions fetch, fast-forward and push using a linked worktree", async () => {
+  const origin = temp("gitstave-origin-");
+  sh(origin, ["init", "-q", "--bare", "-b", "main"]);
+  const source = initRepo(temp("gitstave-source-"));
+  commit(source, "base", { files: { "base.txt": "base\n" } });
+  await assert.rejects(runRemote(await resolveRepo(source), "fetch"), /No Git remote/);
+  sh(source, ["remote", "add", "origin", origin]);
+  sh(source, ["push", "-qu", "origin", "main"]);
+
+  const main = temp("gitstave-clone-");
+  sh(main, ["clone", "-q", origin, "."]);
+  sh(main, ["config", "user.name", "Fixture Author"]);
+  sh(main, ["config", "user.email", "fixture@example.com"]);
+  sh(main, ["config", "commit.gpgsign", "false"]);
+  sh(main, ["config", "status.aheadBehind", "false"]);
+  const linked = join(temp("gitstave-sync-"), "linked");
+  sh(main, ["worktree", "add", "-q", "-b", "sync", linked, "main"]);
+  sh(linked, ["branch", "--set-upstream-to", "origin/main"]);
+  sh(linked, ["config", "push.default", "upstream"]);
+  const repo = await resolveRepo(linked);
+  const counts = async () => {
+    const { ahead, behind } = await readChanges(repo);
+    return [ahead, behind];
+  };
+
+  const incoming = commit(source, "incoming", { files: { "incoming.txt": "incoming\n" } });
+  await runRemote(await resolveRepo(source), "push");
+  await runRemote(repo, "fetch");
+  assert.deepEqual(await counts(), [0, 1]);
+  assert.notEqual(sh(linked, ["rev-parse", "HEAD"]).trim(), incoming);
+
+  await runRemote(repo, "pull");
+  assert.equal(sh(linked, ["rev-parse", "HEAD"]).trim(), incoming);
+  const outgoing = commit(linked, "outgoing", { files: { "outgoing.txt": "outgoing\n" } });
+  assert.deepEqual(await counts(), [1, 0]);
+  await runRemote(repo, "push");
+  assert.equal(sh(origin, ["rev-parse", "main"]).trim(), outgoing);
+  assert.deepEqual(await counts(), [0, 0]);
+
+  sh(source, ["pull", "-q", "--ff-only"]);
+  commit(source, "remote diverges", { files: { "remote.txt": "remote\n" } });
+  await runRemote(await resolveRepo(source), "push");
+  const local = commit(linked, "local diverges", { files: { "local.txt": "local\n" } });
+  await assert.rejects(runRemote(repo, "pull"), /fast-forward/i);
+  assert.equal(sh(linked, ["rev-parse", "HEAD"]).trim(), local);
+  assert.deepEqual(await counts(), [1, 1]);
 });
 
 test("resolveRepo() finds the worktree, Git dir and common dir", async () => {

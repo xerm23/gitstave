@@ -1,5 +1,4 @@
-// A stand-in for changes.js in the UI-layer tests: an empty, clean worktree, so
-// the history pagination path is the only thing under test.
+// A controllable stand-in for changes.js, clean by default.
 import { sleep } from "./host.mjs";
 
 const ctl = () => globalThis.__gcBackend;
@@ -11,10 +10,20 @@ export async function readChanges() {
   await sleep(c.changesDelay ?? 0);
   return {
     head: hash(c.total - 1), branch: "main", detached: false, unborn: false,
-    groups: { unstaged: [], staged: [], conflicts: [] },
+    upstream: c.upstream ?? null, ahead: c.ahead ?? 0, behind: c.behind ?? 0,
+    groups: { unstaged: [], staged: [], conflicts: [], ...c.changeGroups },
     canCommit: true, review: null, operation: null,
   };
 }
 
-export function changeDiff() { return Promise.resolve({ rows: [], text: "" }); }
+// No rows: the controller's normalizeChangeDiff parses the stub's text, so a
+// test shapes the diff pane by setting backend.diffText.
+export function changeDiff() { return Promise.resolve({ text: ctl().diffText ?? "" }); }
 export function writeChanges() { return Promise.resolve({ ok: true }); }
+
+export function writeDiffLines(_repo, _reviewed, entry, action, patch, picked) {
+  const c = ctl();
+  c.lineWrites ??= [];
+  c.lineWrites.push({ key: entry?.key ?? null, action, patch, picked: [...picked] });
+  return Promise.resolve({ ok: true, action, code: "ok", message: "", changes: null });
+}

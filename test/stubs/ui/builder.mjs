@@ -9,16 +9,20 @@ export class El {
     this._children = [];
     this.attrs = {};
     this.calls = [];
-    this._proxy = null;
-    return new Proxy(this, {
+    this._proxy = new Proxy(this, {
       get: (t, p, r) => {
         if (p in t) return Reflect.get(t, p, r);
         return (...args) => { t.calls.push(String(p)); return args.length ? t.self() : t.self(); };
       },
     });
+    return this._proxy;
   }
   self() { return this._proxy ?? this; }
   set(k, v) { this.attrs[k] = v; return this.self(); }
+  id(value) { return this.set("id", value); }
+  top(value) { return this.set("top", value); }
+  h(value) { return this.set("h", value); }
+  size(...args) { return this.set("size", args); }
   child(c) { if (c !== undefined && c !== null) this._children.push(c); return this.self(); }
   text_color(color) { return this.set("color", color); }
   bg(color) { return this.set("background", color); }
@@ -28,12 +32,15 @@ export class El {
   hover(_fn) { return this.self(); }
   on_click(fn) { this.attrs.on_click = fn; return this.self(); }
   on_double_click(_fn) { return this.self(); }
-  on_mouse_down(_btn, _fn) { return this.self(); }
+  on_mouse_down(btn, fn) { return this.set(`on_mouse_down:${btn}`, fn); }
   on_mouse_up(_btn, _fn) { return this.self(); }
   on_mouse_move(_fn) { return this.self(); }
+  on_window_mouse_move(fn) { return this.set("on_window_mouse_move", fn); }
+  on_scroll_wheel(fn) { return this.set("on_scroll_wheel", fn); }
   on_hover(_fn) { return this.self(); }
   on_key_down(_fn) { return this.self(); }
-  on_size_change(_fn) { return this.self(); }
+  on_resize(fn) { return this.set("on_resize", fn); }
+  on_size_change(fn) { return this.set("on_size_change", fn); }
   on_item_click(fn) { this.attrs.on_item_click = fn; return this.self(); }
   on_item_secondary_click(_fn) { return this.self(); }
   track_focus(_h) { return this.self(); }
@@ -41,16 +48,14 @@ export class El {
   viewport_from_layout() { return this.self(); }
 }
 
-function make(tag) {
-  const e = new El(tag);
-  e._proxy = e;
-  return e;
-}
+const make = (tag) => new El(tag);
 
 export const el = make;
 export const div = (opts) => make(typeof opts === "string" ? opts : "div");
 export const h_flex = () => make("h_flex").set("dir", "row");
 export const v_flex = () => make("v_flex").set("dir", "col");
+export const h_resizable = (id) => make("h_resizable").set("id", id);
+export const resizable_panel = () => make("resizable_panel");
 export const svg = (path) => make("svg").set("path", path);
 export const img = (src) => make("img").set("src", src);
 
@@ -133,7 +138,7 @@ export class Textarea extends Input {
 }
 
 export class VirtualListScrollHandle {
-  constructor() { this.calls = []; }
+  constructor() { this.calls = []; this.pos = { x: 0, y: 0 }; this.contentH = 0; this.viewH = 0; }
   static new() { return new VirtualListScrollHandle(); }
   scroll_to_item(index, align) {
     const call = { index, align: align ?? null, at: Date.now() };
@@ -141,6 +146,9 @@ export class VirtualListScrollHandle {
     globalThis.__bench?.scrollCalls?.push(call);
     return call;
   }
+  offset() { return this.pos; }
+  content_size() { return { width: 0, height: this.contentH }; }
+  viewport_size() { return { width: 0, height: this.viewH }; }
   release() {}
 }
 

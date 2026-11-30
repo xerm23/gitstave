@@ -86,6 +86,10 @@
 //
 // - writeChanges serializes per worktree (queue keyed by gitDir), so two mod
 //   actions cannot interleave their index updates.
+// - writeDiffLines stages, unstages or discards the picked rows of one file's
+//   displayed diff, through `git apply` with a patch rebuilt to carry only
+//   those rows. It rides the same queue and the same review token, and refuses
+//   unless the file's diff still matches the text the caller displayed.
 // - Before touching Git it re-reads HEAD, the index and the selected entries.
 //   A changed HEAD/index (or selected content) returns "stale" without writing.
 // - `isCurrent`, when given, is called before the write starts and again just
@@ -98,6 +102,26 @@
 //   while conflicts remain, and runs plain `git commit -m`, leaving hooks and
 //   signing exactly as configured.
 import { git } from "./git.js";
+import { appHome } from "herdr";
+// The one filesystem touch in this layer: the rebuilt patch has to reach
+// `git apply` as a file, since Herdr's exec takes no stdin. The host's
+// filesystem sandbox grants exactly one write root for it — the mod's own
+// `.patches` directory, `capabilities.fs.write` in gpui-shell.json — so the
+// file is written there under a unique name and unlinked right after the
+// apply, in a finally so a failed Git call leaves nothing behind.
+import { mkdir, writeFile, unlink } from "fs/promises";
+
+// The granted directory: the installed mod's own `.patches`. Herdr's host
+// leaves `import.meta.url` undefined, so the directory cannot be derived
+// from this module's URL; the app home names the one location both the
+// overlay and a pane load the mod from, and the `${pluginDir}` of that load
+// is this directory. A write that cannot use it says so in its refusal,
+// which the red error line above the Commit button copies out.
+const PATCH_DIR = (() => {
+  const home = String(appHome()).replace(/[\\/]+$/, "");
+  return home ? `${home}/mods/gitstave/.patches` : "";
+})();
+export { PATCH_DIR };
 
 export const MAX_DIFF_LINES = 4000;
 export const MAX_DIFF_BYTES = 512 * 1024;
@@ -105,7 +129,7 @@ export const MAX_DIFF_BYTES = 512 * 1024;
 const READ = ["--no-optional-locks", "--no-pager", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
 const LITERAL = "--literal-pathspecs";
 const NULL_DEVICE = "/dev/null";
-const STATUS_ARGS = [...READ, LITERAL, "status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all"];
+const STATUS_ARGS = [...READ, LITERAL, "status", "--porcelain=v2", "-z", "--branch", "--ahead-behind", "--untracked-files=all"];
 const STATUS_NAMES = {
   A: "added", M: "modified", D: "deleted", R: "renamed", C: "copied",
   T: "typechange", U: "conflict", "?": "untracked",
@@ -366,6 +390,122 @@ async function stagedFingerprint(root, head) {
   const list = await git(root, [...READ, "ls-files", "--stage", "-z"]);
   if (list.code !== 0) throw new Error(`git index read failed: ${gitMessage(list)}`);
   return digest(`${head ?? "(unborn)"}\n${list.stdout}`);
+}
+
+// ---- partial writes ----------------------------------------------------------
+
+// Rebuilds a unified patch that carries only the picked change rows — the "+"
+// and "-" lines the person chose, by their row index in the same order
+// ui/diff-rows.js parseDiffRows numbers them: one row per line from the first
+// "@@", hunk headers included. Unpicked rows survive as context on the side
+// the apply target already matches and vanish on the other side:
+//
+//   contextSide "old" — staging. The patch applies forward to the index with
+//     `git apply --cached`, and the index is the patch's old side: an unpicked
+//     "-" line stays (as context), an unpicked "+" line drops, so the index
+//     gains exactly the picked changes.
+//   contextSide "new" — unstaging and discarding. The patch applies in
+//     reverse, and the target (the index for --cached --reverse, the working
+//     tree for --reverse) is the patch's new side: an unpicked "+" line stays,
+//     an unpicked "-" line drops, so reversing removes exactly the picked
+//     changes from the target.
+//
+// The headers are recomputed (starts, counts, and each hunk's trailing
+// section heading kept). Hunks with no picked rows drop out entirely. Pure
+// and exported so the mapping itself can be tested without a repository.
+export function filterPatch(text, picked, contextSide) {
+  const pick = new Set(Array.isArray(picked) ? picked.filter((n) => Number.isInteger(n) && n >= 0) : []);
+  const lines = String(text ?? "").replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n");
+  const first = lines.findIndex((line) => line.startsWith("@@"));
+  if (first < 0) return "";
+  // The file header (diff --git, index, rename from/to, --- and +++) is kept
+  // verbatim: git apply needs it exactly as the original diff spelled it.
+  const out = lines.slice(0, first);
+  let i = first, row = 0;
+  const unpickedKeep = contextSide === "new" ? "+" : "-";
+  while (i < lines.length) {
+    const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/.exec(lines[i]);
+    if (!match) { i++; row++; continue; }
+    const oldStart = Number(match[1]);
+    const newStart = Number(match[3]);
+    const tail = match[5] ?? "";
+    const body = [];
+    // How the row before a "\ No newline" marker was kept: "same" keeps its
+    // original kind, so the marker still tells the truth; anything else drops
+    // the marker rather than describing a line that changed sides.
+    const keptAs = new Map();
+    let oldCount = 0, newCount = 0;
+    let oldFirst = -1, newFirst = -1;
+    let oldPos = oldStart, newPos = newStart;
+    let pickedAny = false;
+    const context = (text2, r) => {
+      keptAs.set(r, "mapped");
+      oldFirst = oldFirst < 0 ? oldPos : oldFirst;
+      newFirst = newFirst < 0 ? newPos : newFirst;
+      oldCount++; newCount++;
+      body.push(` ${text2}`);
+    };
+    i++; row++;
+    while (i < lines.length && !lines[i].startsWith("@@")) {
+      const line = lines[i];
+      const kind = line[0];
+      const rest = line.slice(1);
+      if (kind === "+") {
+        if (pick.has(row)) {
+          keptAs.set(row, "same");
+          pickedAny = true;
+          newFirst = newFirst < 0 ? newPos : newFirst;
+          newCount++;
+          body.push(line);
+        } else if (unpickedKeep === "+") {
+          context(rest, row);
+          // A synthetic old-side line: it takes the current old position but
+          // does not advance it, so the original "-" rows after it keep their
+          // own numbering.
+        }
+        newPos++;
+      } else if (kind === "-") {
+        if (pick.has(row)) {
+          keptAs.set(row, "same");
+          pickedAny = true;
+          oldFirst = oldFirst < 0 ? oldPos : oldFirst;
+          oldCount++;
+          body.push(line);
+        } else if (unpickedKeep === "-") {
+          context(rest, row);
+        }
+        oldPos++;
+      } else if (kind === "\\" || line === "") {
+        // "\ No newline at end of file" rides the previous line when its kind
+        // survived; an empty line inside a hunk is context of empty text.
+        if (kind === "\\") {
+          if (keptAs.get(row - 1) === "same") body.push(line);
+        } else {
+          keptAs.set(row, "same");
+          oldFirst = oldFirst < 0 ? oldPos : oldFirst;
+          newFirst = newFirst < 0 ? newPos : newFirst;
+          oldCount++; newCount++;
+          body.push(line);
+        }
+      } else {
+        // A context line always survives, whichever side is being filtered.
+        keptAs.set(row, "same");
+        oldFirst = oldFirst < 0 ? oldPos : oldFirst;
+        newFirst = newFirst < 0 ? newPos : newFirst;
+        oldCount++; newCount++;
+        body.push(line);
+        oldPos++; newPos++;
+      }
+      i++; row++;
+    }
+    if (!pickedAny) continue;
+    // A side with no lines keeps its original start: for a whole-file addition
+    // or deletion that is the -0,0 / +0,0 git itself prints.
+    const oldOut = oldCount ? oldFirst : oldStart;
+    const newOut = newCount ? newFirst : newStart;
+    out.push(`@@ -${oldOut},${oldCount} +${newOut},${newCount} @@${tail}`, ...body);
+  }
+  return out.length > lines.slice(0, first).length ? `${out.join("\n")}\n` : "";
 }
 
 // ---- operations ------------------------------------------------------------
@@ -816,6 +956,106 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
       return writeResult(act, "cancelled", "The worktree is no longer the selected one.", before);
     }
     const result = await git(root, args);
+    const changes = await refresh(repo);
+    if (result.code === 0) return writeResult(act, "ok", "", changes);
+    return writeResult(act, "git-error", gitMessage(result), changes, result.stderr);
+  });
+}
+
+/**
+ * Stages, unstages or discards the picked change rows of one file's preview:
+ * the rows index the diff the caller displayed (in parseDiffRows order), and
+ * the write refuses as stale when the file's diff no longer matches it, so a
+ * pointer that moved on a changed file never writes to the wrong lines.
+ * Serialized per worktree on the same queue as writeChanges and guarded by
+ * the same review token. Untracked and conflicted files are refused — they
+ * can only be acted on whole.
+ * @param {{root: string, gitDir: string}} repo
+ * @param {object|null} reviewed the review token from readChanges
+ * @param {object} entry the row the displayed diff belongs to
+ * @param {"stage"|"unstage"|"discard"} action
+ * @param {string} patch the diff text the caller displayed
+ * @param {number[]} picked the chosen change rows
+ * @param {boolean|(() => boolean)} [isCurrent] false once the worktree is no longer shown
+ * @returns {Promise<object>} WriteResult, as documented above.
+ */
+export async function writeDiffLines(repo, reviewed, entry, action, patch, picked, isCurrent) {
+  const root = rootOf(repo);
+  gitDirOf(repo);
+  const act = String(action ?? "");
+  const current = currentCheck(isCurrent);
+
+  return enqueue(queueKey(repo), async () => {
+    if (!current()) {
+      return writeResult(act, "cancelled", "The worktree is no longer the selected one.", null);
+    }
+    if (act !== "stage" && act !== "unstage" && act !== "discard") {
+      return writeResult(act, "invalid", "Unknown line action.", null);
+    }
+    if (!entry || typeof entry.path !== "string" || !entry.path || typeof patch !== "string" || !patch) {
+      return writeResult(act, "invalid", "A file and its displayed diff are required.", null);
+    }
+    if (entry.untracked || entry.code === "?") {
+      return writeResult(act, "invalid", "An untracked file can only be staged whole.", null);
+    }
+    if (entry.unmerged) {
+      return writeResult(act, "invalid", "A conflicted file can only be staged whole.", null);
+    }
+
+    let before;
+    try {
+      before = await readChanges(repo);
+    } catch (error) {
+      return writeResult(act, "git-error", error?.message ?? "Could not read the repository.", null);
+    }
+
+    const stale = staleReason(repo, reviewed, before, [entry.key]);
+    if (stale) return writeResult(act, "stale", stale, before);
+
+    // The picked rows are positions in the diff the caller displayed, and the
+    // file may have changed since it was read. Re-read the diff and refuse
+    // unless it is still exactly the one the person looked at.
+    let fresh;
+    try {
+      fresh = await changeDiff(repo, entry);
+    } catch (error) {
+      return writeResult(act, "git-error", error?.message ?? "Could not read the diff.", before);
+    }
+    if (fresh.kind !== "text" || fresh.text !== patch) {
+      return writeResult(act, "stale", "The file changed since the diff was shown. Review it again.", before);
+    }
+
+    const filtered = filterPatch(patch, picked, act === "stage" ? "old" : "new");
+    if (!filtered) return writeResult(act, "nothing", "No changed lines are selected.", before);
+    if (!current()) {
+      return writeResult(act, "cancelled", "The worktree is no longer the selected one.", before);
+    }
+
+    // git apply reads the patch from a file: exec takes no stdin, so it is
+    // written into the mod's granted .patches directory under a unique name
+    // and unlinked right after, in a finally, so a failed apply leaves
+    // nothing. --cached touches only the index; --reverse walks the patch
+    // backwards through the side the target already matches (the index for an
+    // unstage, the working tree for a discard).
+    if (!PATCH_DIR) {
+      return writeResult(act, "invalid", "The app home could not be resolved for the patch directory.", before);
+    }
+    const name = `gitstave-lines-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}.patch`;
+    const file = `${PATCH_DIR}/${name}`;
+    const args = [...READ, "apply", "--whitespace=nowarn"];
+    if (act === "stage") args.push("--cached", file);
+    else if (act === "unstage") args.push("--cached", "--reverse", file);
+    else args.push("--reverse", file);
+    let result;
+    try {
+      await mkdir(PATCH_DIR, { recursive: true });
+      await writeFile(file, filtered, "utf8");
+      result = await git(root, args);
+    } catch (error) {
+      return writeResult(act, "git-error", error?.message ?? "Could not write the patch.", before);
+    } finally {
+      try { await unlink(file); } catch {}
+    }
     const changes = await refresh(repo);
     if (result.code === 0) return writeResult(act, "ok", "", changes);
     return writeResult(act, "git-error", gitMessage(result), changes, result.stderr);
