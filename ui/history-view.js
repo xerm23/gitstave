@@ -1,15 +1,17 @@
 // The History view: a virtualized commit table with graph lanes, ref chips,
 // and a drawer for the selected commit's metadata, files, and diff. Narrow
-// layouts show the table and drawer one at a time.
+// layouts show the table and drawer one at a time. A search field in the
+// toolbar swaps the graph for a flat, paged result list.
 import { div, svg } from "gpui-kit";
-import { h_flex, v_flex, Scrollbar, v_virtual_list } from "gpui-base";
+import { h_flex, v_flex, Scrollbar, v_virtual_list, Input } from "gpui-base";
 import { icon } from "./icons.js";
 import { graphCell, laneColor, laneWidth } from "./lanes.js";
 import { actionButton, iconButton, emptyState, chip, metricText, separator } from "./chrome.js";
-import { decorateDiffRows, wordBand } from "./diff-rows.js";
+import { decorateDiffRows, wordBand, sidePairs } from "./diff-rows.js";
+import { DIFF_ROW, diffText, diffToggles, findStrip, sideRow } from "./diff-chrome.js";
 import { syntaxColors } from "./syntax.js";
 
-const ROW = 26, DIFF_ROW = 20;
+const ROW = 26;
 export { ROW };
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const pad2 = (n) => String(n).padStart(2, "0");
@@ -51,15 +53,17 @@ function commitRow(app, commit, row, width, t, mono) {
   const pair = app.history.pair;
   const selected = app.history.selected === commit.hash;
   // A complete comparison paints both ends: the To like a selection, the From
-  // as a quieter accent band so the two reads stay distinguishable.
+  // as a quieter accent band so the two reads stay distinguishable. Rows of
+  // an extended selection (three or more marks, no pair) share the From band.
   const isTo = Boolean(pair?.to) && pair.to === commit.hash;
   const isFrom = Boolean(pair?.from) && pair.from === commit.hash;
+  const isMarked = !pair?.to && (app.history.marks?.size ?? 0) > 0 && app.history.marks.has(commit.hash);
   const fg = commit.parents.length > 1 ? t.dim : t.foreground;
   const short = commit.short ?? commit.hash.slice(0, 8);
   return h_flex().id(`hc-${commit.hash}`).w_full().h(ROW).flex_none().pr(8).gap(6).items_center().overflow_hidden()
     .when(commit.head, (e) => e.bg(t.accent + "10"))
-    .when(isTo || (!isFrom && selected), (e) => e.bg(t.selected))
-    .when(isFrom, (e) => e.bg(t.accent + "1f"))
+    .when(isTo || (!isFrom && !isMarked && selected), (e) => e.bg(t.selected))
+    .when(isFrom || isMarked, (e) => e.bg(t.accent + "1f"))
     .hover((s) => s.bg(t.hover))
     .child(graphCell(row, width, ROW, t, { head: commit.head, pixelWidth: graphWidth(app) }))
     // Labels and subject clip together so they never push the fixed columns away.
@@ -86,6 +90,20 @@ function columns(app, t) {
     .when(!app.noDate, (e) => e.child(div().w(100).flex_none().text_right().child("Date")));
 }
 
+// The History search's controls: the field (`/` focuses it), the mode picker
+// and the branch scope picker. The pickers open small panels under the
+// toolbar; the content modes only run on Enter, which the panel says.
+const SEARCH_MODES = [
+  ["message", "Message"],
+  ["author", "Author"],
+  ["sha", "Commit id"],
+  ["path", "Path"],
+  ["content:s", "Content — text whose occurrences changed (-S)"],
+  ["content:g", "Content — added or removed lines matching (-G)"],
+];
+
+const MODE_LABEL = { message: "msg", author: "author", sha: "sha", path: "path", content: "content" };
+
 function scopeToggle(app, t) {
   const segment = (id, text, active, scope) => div().id(id).h(22).px(8).flex().items_center().rounded(5).text_size(10.5).cursor_pointer()
     .bg(active ? t.raised : t.background).text_color(active ? t.foreground : t.muted)
@@ -99,15 +117,168 @@ function scopeToggle(app, t) {
     .child(segment("gch-current", "Current branch", app.scope === "current", "current"));
 }
 
+// The search field with its mode and scope buttons. The mode button names the
+// active mode; the scope button names the branches picked (or HEAD). Both
+// open panels pinned under the toolbar.
+function searchControls(app, t) {
+  const s = app.search;
+  const picked = s.branches ?? [];
+  const scopeLabel = !picked.length ? "HEAD"
+    : picked.length === 1 ? picked[0] : `${picked.length} branches`;
+  return h_flex().flex_none().gap(5).items_center()
+    .child(h_flex().id("gch-search-box").h(24).min_w(110).max_w(210).px(6).gap(5).items_center()
+      .rounded(5).bg(t.input).border_1().border_color(t.border)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .child(svg(icon("search")).size(11).flex_none().text_color(t.dim))
+      .child(Input.new(app.commitSearch).id("gch-search-input").flex_1().min_w(0).h(22).text_size(11)
+        .text_color(t.foreground))
+      .when(Boolean(s.text), (e) => e.child(div().flex_none().text_size(12).text_color(t.dim).cursor_pointer()
+        .hover((h) => h.text_color(t.foreground))
+        .on_click((_e, cx) => app.clearSearch(cx))
+        .child("×"))))
+    .child(h_flex().id("gch-search-mode").h(22).px(6).flex_none().items_center().gap(4).rounded(5)
+      .bg(s.modeOpen ? t.selected : t.raised).text_size(10).text_color(t.muted).cursor_pointer()
+      .hover((h) => h.bg(t.hover))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => app.toggleSearchModePanel(cx))
+      .child(MODE_LABEL[s.mode] ?? "msg")
+      .child(div().text_size(8).child("▾")))
+    .child(h_flex().id("gch-search-branches").h(22).px(6).flex_none().items_center().gap(4).rounded(5)
+      .max_w(140)
+      .bg(s.branchesOpen ? t.selected : t.raised).text_size(10).text_color(t.muted).cursor_pointer()
+      .hover((h) => h.bg(t.hover))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => app.toggleSearchBranchPanel(cx))
+      .child(div().min_w(0).truncate().child(`in ${scopeLabel}`))
+      .child(div().text_size(8).child("▾")));
+}
+
+// One picked row of a search panel.
+function panelRow(id, text, active, onPick, t) {
+  return h_flex().id(id).h(24).px(8).gap(7).items_center().rounded(5).cursor_pointer().text_size(10.5)
+    .bg(active ? t.selected : t.raised)
+    .hover((h) => h.bg(t.hover))
+    .on_click((_e, cx) => onPick(cx))
+    .child(div().w(10).flex_none().text_color(active ? t.accent : t.dim).child(active ? "✓" : ""))
+    .child(div().min_w(0).flex_1().truncate().text_color(t.foreground).child(text));
+}
+
+// The mode and scope panels, pinned under the toolbar and closed by any pick.
+function searchPanels(app, t) {
+  const s = app.search;
+  if (!s.modeOpen && !s.branchesOpen) return null;
+  const frame = (rows) => v_flex().absolute().top(30).left(44).w(250).max_h(260).overflow_y_scrollbar()
+    .p(4).gap(1).rounded(7).border_1().border_color(t.border).bg(t.raised)
+    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+    .on_mouse_down("right", (_e, cx) => cx.stop_propagation())
+    .on_mouse_down_out((_e, cx) => {
+      s.modeOpen = false; s.branchesOpen = false;
+      cx.notify();
+    })
+    .children(rows);
+  if (s.modeOpen) {
+    return frame(SEARCH_MODES.map(([key, label]) => panelRow(`gch-mode-${key.replace(":", "-")}`, label,
+      s.mode === key.split(":")[0] && (key.includes(":") ? s.pick === key.split(":")[1] : true),
+      (cx) => {
+        const [mode, pick] = key.split(":");
+        app.setSearchMode(mode, cx);
+        if (pick) app.setSearchPick(pick, cx);
+      }, t))
+      .concat([div().px(8).py(4).text_size(9.5).text_color(t.dim)
+        .child(s.mode === "content" ? "Content walks every blob: it runs on Enter." : "Runs as you type; Enter runs it at once.")]));
+  }
+  const options = app.searchBranchOptions();
+  const rows = options.map((name) => panelRow(`gch-branch-${name.replace(/[^a-zA-Z0-9_.:-]/g, "-")}`, name,
+    (s.branches ?? []).includes(name), (cx) => app.toggleSearchBranch(name, cx), t));
+  if ((s.branches ?? []).length) {
+    rows.push(panelRow("gch-branch-none", "Just HEAD (clear the picked branches)", false, (cx) => {
+      s.branches = [];
+      app.invalidateSearch(cx, true);
+    }, t));
+  }
+  return frame(rows.concat([div().px(8).py(4).text_size(9.5).text_color(t.dim).child("Pick one or more branches; unpicked searches run over HEAD.")]));
+}
+
 function toolbar(app, t) {
   const h = app.history;
+  const s = app.search;
   return h_flex().h(32).flex_none().px(8).gap(7).items_center().border_b(1).border_color(t.border)
     .child(scopeToggle(app, t))
+    .child(searchControls(app, t))
     .child(div().flex_1())
-    .when(Boolean(h.snapshot) && !app.noCommit, (e) => e.child(div().text_size(10).text_color(t.dim)
+    .when(s.active, (e) => e
+      .when(s.loading, (e2) => e2.child(div().text_size(10).text_color(t.dim).child("searching…")))
+      .when(s.timedOut, (e2) => e2.child(div().max_w(260).truncate().text_size(10).text_color(t.ansi1)
+        .child("The search reached Gitstave's 30 s limit. Narrow it: fewer branches, or a shorter path.")))
+      .when(!s.loading && !s.timedOut && s.results, (e2) => e2.child(div().text_size(10).text_color(t.dim)
+        .child(`${s.results.length}${s.hasMore ? "+" : ""} result${s.results.length === 1 && !s.hasMore ? "" : "s"}`)))
+      .when(Boolean(s.error), (e2) => e2.child(div().max_w(240).truncate().text_size(10).text_color(t.ansi1).child(s.error))))
+    .when(!s.active && Boolean(h.snapshot) && !app.noCommit, (e) => e.child(div().text_size(10).text_color(t.dim)
       .child(`${h.commits.length}${h.hasMore ? "+" : ""} commit${h.commits.length === 1 ? "" : "s"}`)))
     .when(app.loading.history, (e) => e.child(div().text_size(10).text_color(t.dim).child("reading…")))
     .when(Boolean(h.error), (e) => e.child(div().max_w(240).truncate().text_size(10).text_color(t.ansi1).child(h.error)));
+}
+
+// The search results: a flat list without lanes. The row shares the graph
+// row's columns minus the graph itself, so the two read alike; a right-click
+// opens the same row menu the graph's rows open.
+function searchRow(app, commit, t, mono) {
+  const selected = app.search.selected === commit.hash || app.history.marks?.has(commit.hash);
+  const short = commit.short ?? commit.hash.slice(0, 8);
+  return h_flex().id(`hs-${commit.hash}`).w_full().h(ROW).flex_none().pl(9).pr(8).gap(6).items_center().overflow_hidden()
+    .when(selected, (e) => e.bg(t.selected))
+    .when(!selected && commit.head, (e) => e.bg(t.accent + "10"))
+    .when(!selected && !commit.head, (e) => e.hover((s) => s.bg(t.hover)))
+    .child(div().w(64).flex_none().font_family(mono).text_size(10.5).text_color(commit.head ? t.accent : t.dim).child(short))
+    .child(refsCell(commit.refs, t, 0, app.narrow ? 2 : 4, app.narrow ? 118 : null))
+    .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(commit.subject))
+    .when(app.wide, (e) => e.child(div().w(112).flex_none().truncate().text_color(t.muted).text_size(11.5).child(commit.author ?? "")))
+    .when(!app.noDate, (e) => e.child(div().w(100).flex_none().text_right().truncate().text_size(10.5).text_color(t.dim).child(stamp(commit.time))));
+}
+
+function searchMoreRow(app, t) {
+  return h_flex().id("gch-search-more").w_full().h(ROW).flex_none().px(12).items_center().text_size(11).text_color(t.accent).hover((s) => s.bg(t.hover))
+    .child(app.loadingMore ? "Loading more results…" : "Load more results");
+}
+
+function searchList(app, t, mono, cx) {
+  const s = app.search;
+  const results = s.results ?? [];
+  const count = results.length + (s.hasMore ? 1 : 0);
+  return v_flex().relative().flex_1().min_h(0)
+    .on_mouse_down("left", (e) => {
+      app.lastMods = e.modifiers;
+      app.handle.focus();
+    })
+    .child(v_virtual_list(app.ids.search, count, ROW, (i) => results[i]?.hash ?? "__more",
+      (range) => {
+        if (s.hasMore && !app.searchRead && range.end >= count - 2) app.requestMore();
+        return Array.from({ length: range.end - range.start }, (_x, k) => range.start + k)
+          .map((i) => i < results.length ? searchRow(app, results[i], t, mono) : searchMoreRow(app, t));
+      })
+      .track_scroll(app.searchScroll)
+      .on_item_click((key, cx2) => app.searchRowClicked(key, cx2))
+      .on_item_secondary_click((key, event, cx2) => app.openHistoryRowMenu(key, event, cx2))
+      .size_full())
+    .child(Scrollbar.vertical(app.ids.search).viewport_from_layout().absolute().inset_0());
+}
+
+// The results area: the searching, error and empty states, or the list.
+function searchBody(app, t, mono, cx) {
+  const s = app.search;
+  if (s.loading && !s.results) return emptyState("Searching…", "The results appear as soon as git answers.", t, { glyph: "search" });
+  if (s.error) return emptyState("The search failed", s.error, t, { glyph: "search", error: true });
+  if (s.timedOut && !(s.results ?? []).length) {
+    return emptyState("The search was too slow",
+      "It reached Gitstave's 30 s limit. Narrow it: pick fewer branches, or search a shorter path.",
+      t, { glyph: "search", error: true });
+  }
+  if (!(s.results ?? []).length) {
+    return emptyState("No commits match",
+      `Nothing in ${!(s.branches ?? []).length ? "HEAD" : (s.branches ?? []).join(", ")} matches “${s.text.trim()}”.`,
+      t, { glyph: "search" });
+  }
+  return searchList(app, t, mono, cx);
 }
 
 function moreRow(app, t) {
@@ -146,26 +317,38 @@ function commitList(app, t, mono, cx) {
 // The right-click menu, drawn the way Better Files Search draws its popup:
 // plain rows over a popover background, grouped with separators. Disabled
 // commands stay visible and inert. The controller computed the anchor from the
-// History body's pointer coordinates, so the menu opens at the pointer's
-// row whatever the page state is.
+// History body's pointer coordinates (or the selected row, for the keyboard),
+// so the menu opens at the pointer's row whatever the page state is. The
+// keyboard cursor highlights its item the way the Changes popup does.
 function rowMenuView(app, t) {
   const groups = app.rowMenuItems();
+  const active = app.rowMenuActiveItem();
   const items = groups.flat().length, separators = groups.length - 1;
   const height = 10 + items * 24 + separators * 7 + items + separators - 1;
-  const wrapper = v_flex().id("gch-menu").absolute().left(app.rowMenu.anchor.left).top(app.rowMenu.anchor.top)
+  const viewport = app.historyViewport?.height ?? 248;
+  const shown = Math.min(height, Math.max(1, viewport - 8));
+  const top = Math.max(4, Math.min(app.rowMenu.anchor.top, viewport - shown - 4));
+  const wrapper = v_flex().id("gch-menu").absolute().left(app.rowMenu.anchor.left).top(top)
     .w(Math.min(246, Math.max(1, (app.historyViewport?.width ?? 254) - 8)))
-    .h(Math.min(height, Math.max(1, (app.historyViewport?.height ?? 248) - 8)))
+    .h(shown)
     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
     .on_mouse_down("right", (_e, cx) => cx.stop_propagation())
     .on_mouse_down_out((_e, cx) => { app.rowMenu = null; cx.notify(); });
-  return wrapper.child(v_flex().id("gch-menu-items").size_full().overflow_y_scroll()
+  return wrapper.child(v_flex().id("gch-menu-items").size_full().overflow_y_scroll().track_scroll(app.rowMenuScroll)
     .p(4).gap(1).rounded(7).border_1().border_color(t.border).bg(t.raised)
     .text_color(t.foreground).text_size(11)
     .children(groups.flatMap((group, gi) => {
       const out = [];
       if (gi) out.push(div().h(1).my(3).flex_none().bg(t.border));
       for (const item of group) {
+        if (item.note) {
+          out.push(h_flex().id(`gch-menu-${item.id}`).flex_none().h(20).px(8).items_center()
+            .text_size(9.5).text_color(t.dim).child(item.label));
+          continue;
+        }
+        const isActive = Boolean(active) && active.id === item.id;
         out.push(h_flex().id(`gch-menu-${item.id}`).flex_none().h(24).px(8).gap(7).items_center().rounded(5)
+          .when(isActive, (e) => e.bg(t.hover))
           .when(!item.disabled, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)))
           .when(item.disabled, (e) => e.opacity(0.45))
           .when(!item.disabled, (e) => e.on_click((_e, cx) => app.menuAction(item.id, cx)))
@@ -173,7 +356,8 @@ function rowMenuView(app, t) {
             .text_color(item.danger ? t.ansi1 : t.muted)))
           .child(div().min_w(0).flex_1().truncate()
             .text_color(item.disabled ? t.dim : item.danger ? t.ansi1 : t.foreground)
-            .child(item.label)));
+            .child(item.label))
+          .when(Boolean(item.hint), (e) => e.child(div().flex_none().text_size(9).text_color(t.dim).child(item.hint))));
       }
       return out;
     })));
@@ -272,6 +456,9 @@ function detailsBody(app, t, mono, full) {
       (range) => d.files.slice(range.start, range.end).map((file, k) => fileRow(app, file, range.start + k, t, mono)))
       .track_scroll(app.commitFilesScroll)
       .on_item_click((key, cx) => app.commitFileClicked(key, cx))
+      // A right-click on a file restores it from this commit, after the
+      // dialog that says what it overwrites.
+      .on_item_secondary_click((key, _event, cx) => app.restoreFileClicked(key, cx))
       .size_full()))
     .when((d.files?.length ?? 0) > 0, (e) => e.child(Scrollbar.vertical(app.ids.commitFiles).viewport_from_layout().absolute().inset_0()));
   const message = detailMessage(app, t, full);
@@ -286,26 +473,19 @@ function diffWidth(rows) {
 
 // The row's text as the lexer's coloured runs, one child per run with the
 // changed words banded like delta; a row with no runs stays one plain child.
-function diffText(row, deco, t, mono, SYNTAX, band) {
-  const runs = row.kind === "+" || row.kind === "-" || row.kind === " " ? deco?.runs : null;
-  if (!runs) return div().flex_1().min_w(0).truncate().font_family(mono).text_size(10.5).child(row.text ?? " ");
-  return h_flex().flex_1().min_w(0).whitespace_nowrap().font_family(mono).text_size(10.5)
-    .children(runs.map((run) => div().flex_none().whitespace_nowrap()
-      .text_color(SYNTAX[run.kind] ?? t.foreground)
-      .when(Boolean(run.word), (e) => e.bg(band))
-      .child(run.text || " ")));
-}
-
-function diffRow(row, deco, t, mono, SYNTAX, band) {
-  if (row.kind === "@") return div().w_full().px(10).h(DIFF_ROW).flex_none().truncate().bg(t.raised).text_color(t.dim).font_family(mono).text_size(10.5).child(row.text ?? "");
+function diffRow(row, deco, t, mono, SYNTAX, band, mark = null) {
+  if (row.kind === "@") return div().w_full().px(10).h(DIFF_ROW).flex_none().truncate()
+    .bg(mark ? t.selected : t.raised)
+    .text_color(t.dim).font_family(mono).text_size(10.5).child(row.text ?? "");
   if (row.kind === "+" || row.kind === "-") return h_flex().w_full().h(DIFF_ROW).flex_none().gap(8)
-    .bg(row.kind === "+" ? t.diffAdded : t.diffRemoved)
+    .bg(mark ? t.selected : row.kind === "+" ? t.diffAdded : t.diffRemoved)
     .child(div().w(34).flex_none().text_right().text_color(row.kind === "+" ? t.diffAddedNumber : t.diffRemovedNumber).text_size(9.5)
       .child(row.number === undefined ? "" : String(row.number)))
     .child(diffText(row, deco, t, mono, SYNTAX, band));
   if (row.kind === "" || row.kind === "!") return h_flex().w_full().h(DIFF_ROW).flex_none().gap(8)
     .child(div().w(34).flex_none()).child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(10).text_color(t.dim).child(row.text ?? " "));
   return h_flex().w_full().h(DIFF_ROW).flex_none().gap(8)
+    .when(Boolean(mark), (e) => e.bg(t.selected))
     .child(div().w(34).flex_none().text_right().text_color(t.diffContextNumber).text_size(9.5).child(row.number === undefined ? "" : String(row.number)))
     .child(diffText(row, deco, t, mono, SYNTAX, band));
 }
@@ -314,23 +494,42 @@ function diffPane(app, t, mono) {
   const d = app.history.diff;
   if (!d) return null;
   const rows = d.rows ?? [];
+  const pairs = app.diffOptions.side && rows.length ? sidePairs(rows) : null;
   const width = diffWidth(rows);
   const deco = decorateDiffRows(rows, d.path);
   const SYNTAX = syntaxColors(t);
   const band = wordBand(t);
+  const matches = app.diffFind ? new Set(app.diffFindMatches()) : null;
   return v_flex().flex_1().min_h(0)
     .child(h_flex().h(30).flex_none().px(8).gap(6).items_center().border_b(1).border_color(t.border)
       .child(iconButton("gch-diff-back", "back", "Files", (_cx) => app.closeCommitDiff(), t, { compact: true }))
       .child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(10.5).text_color(t.foreground).child(d.path))
       .when(d.add > 0, (e) => e.child(div().text_size(10).text_color(t.ansi2).child(`+${d.add}`)))
       .when(d.del > 0, (e) => e.child(div().text_size(10).text_color(t.ansi1).child(`−${d.del}`)))
-      .child(div().w(16).flex_none()))
+      .when(d.whitespace, (e) => e.child(div().h(17).px(5).rounded(4).bg(t.raised).text_size(9).text_color(t.muted).child("-w")))
+      .when(Boolean(app.diffSelect), (e) => e.child(iconButton("gch-diff-copy", "copy", "Copy lines", (cx) => app.copyDiffSelection(cx), t, { compact: true })))
+      .child(diffToggles(app, t, "gch-diffopt")))
+    .child(findStrip(app, t, "gch-diffopt"))
     .when(Boolean(d.note), (e) => e.child(div().px(10).py(6).text_size(10.5).bg(t.raised).text_color(d.binary || d.oversized ? t.blocked : t.dim).child(d.note)))
     .when(Boolean(d.loading) && rows.length === 0, (e) => e.child(div().p(12).text_size(11).text_color(t.dim).child("Reading diff…")))
-    .child(v_flex().relative().flex_1().min_h(0)
+    .child(v_flex().id("gch-diff-selection").relative().flex_1().min_h(0)
+      .on_mouse_down("left", (e, cx) => app.diffPressed(e, cx))
+      .on_window_mouse_move((e, cx) => app.diffWindowMoved(e, cx))
+      .on_window_mouse_up("left", (_e, cx) => app.finishDiffDrag(cx))
       .child(div().id(app.ids.commitDiff + "-x").size_full().overflow_x_scrollbar()
-        .child(div().w_full().min_w(width).h_full().child(v_virtual_list(app.ids.commitDiff, rows.length, DIFF_ROW, (i) => String(i),
-          (range) => rows.slice(range.start, range.end).map((row, j) => diffRow(row, deco ? deco[range.start + j] : null, t, mono, SYNTAX, band))).track_scroll(app.commitDiffScroll).size_full())))
+        .child(div().w_full().min_w(pairs ? Math.max(width, width * 2 - 180) : width).h_full()
+          .child(pairs
+            ? v_virtual_list(app.ids.commitDiff, pairs.length, DIFF_ROW, (i) => String(i),
+              (range) => pairs.slice(range.start, range.end)
+                .map((item) => sideRow(item, deco, t, mono, SYNTAX, band, matches))
+                ).track_scroll(app.commitDiffScroll).size_full()
+            : v_virtual_list(app.ids.commitDiff, rows.length, DIFF_ROW, (i) => String(i),
+              (range) => rows.slice(range.start, range.end).map((row, j) => {
+                const i = range.start + j;
+                const sel = app.diffSelect;
+                const mark = sel && i >= sel.start && i <= sel.end ? "select" : matches?.has(i) ? "find" : null;
+                return diffRow(row, deco ? deco[i] : null, t, mono, SYNTAX, band, mark);
+              })).track_scroll(app.commitDiffScroll).size_full())))
       .when(rows.length > 0, (e) => e.child(Scrollbar.vertical(app.ids.commitDiff).viewport_from_layout().absolute().inset_0())));
 }
 
@@ -387,7 +586,7 @@ function renderCompare(app, t, mono, cx, full) {
 // The selected commit: its row when the page still holds it, or its details.
 function detailCommit(app) {
   const h = app.history, d = h.details;
-  return h.commits[app.historyIndex()]
+  return app.commitOf(h.selected)
     ?? (d ? { hash: d.sha, short: d.short, subject: d.subject, author: d.author, time: d.time, refs: d.refs } : null);
 }
 
@@ -410,12 +609,26 @@ export function renderDetail(app, t, mono, cx, full) {
             .child(div().flex_none().font_family(mono).text_size(10.5).text_color(t.accent).child(commit.hash))
             .when(refs.length > 0, (e2) => e2.child(h_flex().flex_1().min_w(0).overflow_hidden()
               .child(refsCell(refs, t, h.rows[app.historyIndex()]?.lane, 4)))))))
+        // The drawer's one-click actions: copy the id or the message, open the
+        // commit on its remote host, save it as a patch, create a worktree at
+        // it. The row menu carries the same commands with their words.
+        .child(h_flex().id("gch-detail-actions").flex_none().gap(2).items_center()
+          .child(iconButton("gch-detail-copy-sha", "commit", "id", (cx) => app.copyCommitField(cx, "sha"), t, { compact: true }))
+          .child(iconButton("gch-detail-copy-subject", "tag", "subject", (cx) => app.copyCommitField(cx, "subject"), t, { compact: true }))
+          .child(iconButton("gch-detail-copy-message", "file", "msg", (cx) => app.copyCommitField(cx, "message"), t, { compact: true }))
+          .child(iconButton("gch-detail-host", "cloud", "host", (cx) => app.openDetailHost(cx), t, { compact: true }))
+          .child(iconButton("gch-detail-patch", "save", "patch", (cx) => app.detailPatch(cx), t, { compact: true }))
+          .child(iconButton("gch-detail-worktree", "folder", "wt", (cx) => app.detailWorktree(cx), t, { compact: true })))
         .child(div().flex_none().text_size(9.5).text_color(t.dim).child(h.detailsLoading ? "reading…" : ""))
         .child(h_flex().id("gch-detail-close").size(36).flex_none().items_center().justify_center().rounded(6).text_size(28).text_color(t.muted).cursor_pointer()
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .on_click((_e, cx) => { app.closeDetails(); cx.notify(); }).child("×")))
       .when(shown, (e) => e.child(detailMeta(app, t))))
+    .when(Boolean(h.details?.files?.length), (e) => e.child(h_flex().px(8).h(24).flex_none().gap(8).items_center()
+      .child(iconButton("gch-detail-restore", "rotate-cw", h.restoreFrom ? "Cancel restore" : "Restore a file",
+        (cx) => app.toggleRestoreFiles(cx), t, { compact: true }))
+      .when(Boolean(h.restoreFrom), (e) => e.child(div().text_size(10).text_color(t.muted).child("Choose a file to restore.")))))
     .child(detailsBody(app, t, mono, full));
 }
 
@@ -462,6 +675,17 @@ export function renderHistory(app, t, mono, cx) {
   if (onePane && app.pane === "detail" && (h.pair?.to || h.selected)) {
     return area.child(h.pair?.to ? renderCompare(app, t, mono, cx, true) : renderDetail(app, t, mono, cx, true));
   }
+  // Search results replace the graph: flat rows, no columns, the drawer still
+  // follows the picked result. The pickers stay reachable from the toolbar.
+  if (app.search.active) {
+    area.child(toolbar(app, t)).child(searchBody(app, t, mono, cx));
+    if (!onePane && h.selected) {
+      area.child(detailDivider(app, t)).child(h.pair?.to ? renderCompare(app, t, mono, cx, false) : renderDetail(app, t, mono, cx, false));
+    }
+    return area
+      .when(Boolean(app.rowMenu), (el) => el.child(rowMenuView(app, t)))
+      .when(Boolean(app.search.modeOpen || app.search.branchesOpen), (el) => el.child(searchPanels(app, t)));
+  }
   if (!h.commits.length) {
     if (h.error) return emptyState("Can't read history", h.error, t, { glyph: "graph", error: true });
     if (app.loading.history || app.resolving) return emptyState("Reading history…", "The commit table appears as soon as the first page arrives.", t, { glyph: "graph" });
@@ -473,5 +697,7 @@ export function renderHistory(app, t, mono, cx) {
     area.child(detailDivider(app, t))
       .child(h.pair?.to ? renderCompare(app, t, mono, cx, false) : renderDetail(app, t, mono, cx, false));
   }
-  return area.when(Boolean(app.rowMenu), (el) => el.child(rowMenuView(app, t)));
+  return area
+    .when(Boolean(app.rowMenu), (el) => el.child(rowMenuView(app, t)))
+    .when(Boolean(app.search.modeOpen || app.search.branchesOpen), (el) => el.child(searchPanels(app, t)));
 }

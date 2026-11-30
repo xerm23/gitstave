@@ -1,11 +1,16 @@
 // UI-layer regression tests for the History improvements: the resizable
 // split drawer and full-pane file preview (phase 1), the row context menu
-// and its eight actions with their dialogs and stale guards (phase 2), and
-// the ordered two-commit comparison (phase 3).
+// and its actions with their dialogs and stale guards (phase 2), the ordered
+// comparison and its extended ctrl-click selection (phase 3), and phase 9's
+// commit actions: the batch cherry-pick and revert of a marked selection, the
+// keyboard row menu, the drawer's copy/host/patch/worktree buttons, and the
+// restore-a-file dialog.
 //
 // The real controller and views run under the stub host that enforces the
 // layout rules, with the controllable history/changes backends. No Git is
-// spawned; every write goes through the recorded fake.
+// spawned for the writes; every write goes through the recorded fake. The
+// drawer's host, patch and worktree buttons reach commit-extras.js, whose git
+// reads go through bench.exec when a test provides one.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { register } from "node:module";
@@ -247,6 +252,11 @@ test("opening a file expands its diff over the whole content area and Back resto
     const full = bodyOf(client, host);
     assert.equal(findById(full, client.ids.commitDiff) != null, true, "the virtualized diff is drawn");
     assert.equal(client.history.diff.rows.length, 2);
+    const rows = findById(full, "gch-diff-selection");
+    rows.attrs["on_mouse_down:left"]({ local_position: { y: 30 * (bench.settings?.zoom ?? 1.1) } }, host.cx);
+    rows.attrs["on_window_mouse_up:left"]({}, host.cx);
+    findById(bodyOf(client, host), "gch-diff-copy").attrs.on_click({}, host.cx);
+    assert.deepEqual(bench.clipboard, ["new line"]);
 
     // Files back: the split returns with its height, and neither the graph
     // nor the file list lost its place (no scroll reset was issued).
@@ -687,7 +697,7 @@ test("Interactive rebase previews the replayed commits and hands off to a termin
 
 // ---------------------------------------------------------------- phase 3
 
-test("Ctrl+click builds, removes and replaces the ordered pair; a normal click returns to one", async () => {
+test("Ctrl+click builds, removes and extends the ordered selection; a normal click returns to one", async () => {
   const { client, host, bench, backend } = newClient();
   try {
     assert.equal(await host.settle(), true);
@@ -706,21 +716,30 @@ test("Ctrl+click builds, removes and replaces the ordered pair; a normal click r
     assert.deepEqual(backend.compareCalls, [{ from: hash(3), to: hash(9) }]);
     assert.equal(findById(bodyOf(client, host), "gch-compare-single") != null, true);
 
-    // A third row replaces the second selection.
+    // A third pick no longer replaces the second: it extends the selection
+    // into a batch for the row menu's cherry-pick and revert, and the
+    // comparison steps aside.
     clickRow(client, host, 11, { control: true });
-    assert.deepEqual(pair(), { from: hash(3), to: hash(11) });
-    assert.equal(await host.settle(), true);
-    assert.deepEqual(backend.compareCalls.at(-1), { from: hash(3), to: hash(11) });
+    assert.equal(pair(), null);
+    assert.deepEqual([...client.history.marks], [hash(3), hash(9), hash(11)]);
+    assert.equal(findById(bodyOf(client, host), "gch-compare-single"), null);
 
-    // Ctrl+click the From: the To becomes the single first selection.
+    // Unmarking the third returns the pair of the two that remain, in click
+    // order, and the comparison reads again.
+    clickRow(client, host, 11, { control: true });
+    assert.deepEqual(pair(), { from: hash(3), to: hash(9) });
+    assert.equal(await host.settle(), true);
+    assert.deepEqual(backend.compareCalls.at(-1), { from: hash(3), to: hash(9) });
+
+    // Unmarking the From: the To becomes the single first selection.
     clickRow(client, host, 3, { control: true });
-    assert.deepEqual(pair(), { from: hash(11), to: null });
-    assert.equal(client.history.selected, hash(11));
+    assert.deepEqual(pair(), { from: hash(9), to: null });
+    assert.equal(client.history.selected, hash(9));
     assert.equal(client.history.compare, null);
     assert.equal(findById(bodyOf(client, host), "gch-detail-close") != null, true, "the drawer is a commit's again");
 
     // Ctrl+click the only pick of a partial pair cancels the comparison.
-    clickRow(client, host, 11, { control: true });
+    clickRow(client, host, 9, { control: true });
     assert.equal(pair(), null);
     assert.equal(client.history.selected, null);
 
@@ -731,7 +750,7 @@ test("Ctrl+click builds, removes and replaces the ordered pair; a normal click r
     clickRow(client, host, 6, { control: true });
     assert.deepEqual(pair(), { from: hash(4), to: null });
 
-    // Ctrl+click the selected row with no pair removes the selection.
+    // Ctrl+click the only remaining mark removes the selection.
     clickRow(client, host, 4, { control: true });
     assert.equal(pair(), null);
     assert.equal(client.history.selected, null);
@@ -781,7 +800,9 @@ test("the comparison's files open in the full-pane preview, and stale reads cann
     assert.equal(client.history.diffKey, `${hash(3)}|${hash(9)}|${file}`);
     assert.equal(findById(bodyOf(client, host), "gch-diff-back") != null, true);
     assert.equal(await host.settle(), true);
-    assert.deepEqual(backend.compareDiffCalls, [{ from: hash(3), to: hash(9), path: file }]);
+    assert.deepEqual(backend.compareDiffCalls, [{
+      from: hash(3), to: hash(9), path: file, ignoreWhitespace: false, context: 3,
+    }]);
     assert.equal(client.history.diff.rows.length, 2);
 
     // Files back returns to the comparison drawer, file list still in place.
@@ -790,24 +811,30 @@ test("the comparison's files open in the full-pane preview, and stale reads cann
     assert.equal(findById(bodyOf(client, host), "gch-compare-single") != null, true);
     assert.equal(client.compareFilesScroll.calls.length, 0, "the file list kept its place");
 
-    // A slow read for an abandoned pair cannot replace the newer one: the
-    // read is dropped by its ordered-pair key before it lands.
+    // Extending the selection to three drops the comparison; unmarking the
+    // To leaves a new pair whose read is the only one that can land.
     backend.compareDelay = 160;
-    clickRow(client, host, 4, { control: true }); // replaces the second pick
-    await sleep(30);
+    clickRow(client, host, 4, { control: true }); // extends to three marks
+    assert.equal(client.history.pair, null);
+    clickRow(client, host, 9, { control: true }); // unmark the To: marks 3,4
     assert.deepEqual(client.history.pair, { from: hash(3), to: hash(4) });
+    await sleep(30);
     assert.equal(await host.settle({ quietMs: 300 }), true);
     assert.match(client.history.compare.files[0].path, /0004/, "only the newest pair's result is shown");
     assert.equal(backend.compareCalls.length, 2);
 
-    // The same guard holds for a file read whose pair changed under it:
-    // the diff is closed and the second pick replaced while the read flies.
+    // The same guard holds for a file read whose pair changed under it: the
+    // diff is closed and the abandoned read never lands.
     backend.compareDiffDelay = 200;
     const file4 = client.history.compare.files[0].path;
     findById(bodyOf(client, host), client.ids.compareFiles).attrs.on_item_click(file4, host.cx);
     await sleep(30);
     key(client, host, "escape"); // close the preview
-    clickRow(client, host, 6, { control: true }); // replace the second pick again
+    clickRow(client, host, 6, { control: true }); // extend to three again
+    assert.equal(client.history.pair, null);
+    assert.equal(client.history.diff, null);
+    clickRow(client, host, 4, { control: true }); // unmark: marks 3,6
+    assert.deepEqual(client.history.pair, { from: hash(3), to: hash(6) });
     assert.equal(await host.settle({ quietMs: 300 }), true);
     assert.equal(client.history.diff, null, "the abandoned read never landed");
     assert.match(client.history.compare.files[0].path, /0006/);
@@ -977,4 +1004,240 @@ test("pair preview survives a ref refresh, returns to the To commit's own parent
     assert.equal(client.history.pair, null);
     assert.equal(client.history.selected, hash(3));
   } finally { host.shutdown(); }
+});
+
+// ---------------------------------------------------------------- phase 9
+
+test("a marked selection opens the row menu as a batch: cherry-pick oldest first, revert newest first", async () => {
+  const { client, host, bench, backend } = newClient();
+  const writes = () => backend.actionWrites ?? [];
+  try {
+    assert.equal(await host.settle(), true);
+    // Mark three rows with ctrl+click: two make the pair, the third extends.
+    clickRow(client, host, 3, { control: true });
+    clickRow(client, host, 9, { control: true });
+    clickRow(client, host, 11, { control: true });
+    assert.equal(client.history.pair, null);
+    assert.equal(client.history.marks.size, 3);
+
+    // Right-clicking a marked row captures the whole batch, ordered by the
+    // list's own order (the real graph lists newest first; the write's
+    // ordering is what matters here, and it is covered against real git in
+    // commit-actions.test.js).
+    secondaryClick(client, host, hash(9), menuEvent(100, 0, 200, 174));
+    await host.settle();
+    assert.deepEqual(client.rowMenu.marks, [hash(3), hash(9), hash(11)]);
+    const menu = bodyOf(client, host);
+    assert.equal(findByText(menu, "Cherry pick 3 commits…") != null, true);
+    assert.equal(findByText(menu, "Revert 3 commits…") != null, true);
+    assert.equal(findById(menu, "gch-menu-checkout").attrs.on_click, undefined, "checkout stays single");
+
+    // The cherry dialog lists them in application order and the write takes
+    // exactly that order: the list's order reversed.
+    findById(menu, "gch-menu-cherry").attrs.on_click({}, host.cx);
+    assert.deepEqual(client.rowAsk.shas, [hash(11), hash(9), hash(3)]);
+    assert.deepEqual(client.rowAsk.commits.map((c) => c.hash), [hash(11), hash(9), hash(3)]);
+    findById(client.render(host.cx), "gch-ask-ok").attrs.on_click({}, host.cx);
+    assert.equal(await host.settle(), true);
+    assert.deepEqual(writes().at(-1), {
+      action: "cherry-pick",
+      plan: { sha: hash(9), head: hash(999), branch: "main", shas: [hash(11), hash(9), hash(3)] },
+    });
+    assert.match(client.lastMessage, /Cherry-picked 3 commits/);
+
+    // Revert of the same selection keeps the list's order.
+    secondaryClick(client, host, hash(9), menuEvent(100, 0, 200, 174));
+    await host.settle();
+    findById(bodyOf(client, host), "gch-menu-revert").attrs.on_click({}, host.cx);
+    assert.deepEqual(client.rowAsk.shas, [hash(3), hash(9), hash(11)]);
+    findById(client.render(host.cx), "gch-ask-ok").attrs.on_click({}, host.cx);
+    assert.equal(await host.settle(), true);
+    assert.deepEqual(writes().at(-1).plan.shas, [hash(3), hash(9), hash(11)]);
+    assert.equal(writes().at(-1).action, "revert");
+
+    // A merge in the selection keeps both batch items inert, with the reason
+    // spelled out in the menu itself.
+    client.history.commits[9].parents = [hash(8), hash(5)];
+    clickRow(client, host, 9, { control: true }); // unmark 9
+    clickRow(client, host, 9, { control: true }); // re-mark it as a merge
+    secondaryClick(client, host, hash(3), menuEvent(100, 0, 200, 174));
+    await host.settle();
+    const blocked = bodyOf(client, host);
+    assert.equal(findById(blocked, "gch-menu-cherry").attrs.on_click, undefined);
+    assert.equal(findById(blocked, "gch-menu-merge-note") != null, true);
+    assert.deepEqual(bench.errors, []);
+  } finally {
+    host.shutdown();
+  }
+});
+
+test("the context-menu key opens the row menu on the selected row, and the arrows and Enter drive it", async () => {
+  const { client, host, bench } = newClient();
+  try {
+    assert.equal(await host.settle(), true);
+    client.render(host.cx).attrs.on_size_change({ width: 900, height: 700 }, host.cx);
+    clickRow(client, host, 5);
+    assert.equal(client.history.selected, hash(5));
+
+    // The host's context-menu key opens the menu without a pointer, anchored
+    // at the selected row's place in the list.
+    client.keyDown({ key: "contextmenu", keystroke: "contextmenu", modifiers: {} }, host.cx);
+    assert.equal(client.rowMenu.hash, hash(5));
+    assert.ok(client.rowMenu.anchor.left >= 0 && client.rowMenu.anchor.top > 24, "anchored inside the list area");
+
+    // The keyboard cursor starts on the first enabled item; the arrows move
+    // it and the view highlights whichever item it names.
+    assert.equal(client.rowMenuActiveItem().id, "branch");
+    key(client, host, "down");
+    assert.equal(client.rowMenuActiveItem().id, "tag");
+    assert.equal(client.rowMenuScroll.calls.at(-1).index, 1, "the keyboard reveals the highlighted row");
+    key(client, host, "up");
+    assert.equal(client.rowMenuActiveItem().id, "branch");
+    const withCursor = bodyOf(client, host);
+    assert.equal(withCursor != null, true);
+    key(client, host, "down");
+    key(client, host, "enter");
+    assert.equal(client.rowAsk.kind, "tag", "Enter runs the highlighted item");
+    assert.equal(client.rowMenu, null, "the menu closed behind the dialog");
+    key(client, host, "escape");
+
+    // A copy item lands on the clipboard through the keyboard path too.
+    client.keyDown({ key: "contextmenu", keystroke: "contextmenu", modifiers: {} }, host.cx);
+    for (let i = 0; i < 6; i++) key(client, host, "down");
+    const picked = client.rowMenuActiveItem();
+    assert.equal(picked.id, "copysha", "the cursor reached the copy group");
+    key(client, host, "enter");
+    assert.deepEqual(bench.clipboard, [hash(5)]);
+    assert.match(client.lastMessage, /Copied/);
+    assert.deepEqual(bench.errors, []);
+  } finally {
+    host.shutdown();
+  }
+});
+
+test("the drawer copies commit fields, opens the permalink, exports a patch and creates a worktree", async () => {
+  const { client, host, bench, backend } = newClient();
+  try {
+    assert.equal(await host.settle(), true);
+    backend.headMessage = { subject: "fixture subject", body: "fixture body" };
+    clickRow(client, host, 5);
+    assert.equal(await host.settle(), true);
+    const view = bodyOf(client, host);
+
+    findById(view, "gch-detail-copy-sha").attrs.on_click({}, host.cx);
+    assert.deepEqual(bench.clipboard, [hash(5)]);
+
+    findById(view, "gch-detail-copy-subject").attrs.on_click({}, host.cx);
+    assert.equal(bench.clipboard.at(-1), client.commitOf(hash(5)).subject);
+    findById(view, "gch-detail-copy-message").attrs.on_click({}, host.cx);
+    assert.equal(await host.settle(), true);
+    assert.deepEqual(bench.clipboard.at(-1), "fixture subject\n\nfixture body");
+    assert.match(client.lastMessage, /Copied the commit message/);
+
+    // No remote is configured in the fixture (exec is refused), so the host
+    // button says that instead of opening anything.
+    findById(view, "gch-detail-host").attrs.on_click({}, host.cx);
+    assert.equal(await host.settle(), true);
+    assert.match(client.lastMessage, /No Git remote is configured/);
+
+    // Cancelling the destination picker leaves the previous status intact.
+    findById(view, "gch-detail-patch").attrs.on_click({}, host.cx);
+    assert.equal(await host.settle(), true);
+    assert.match(client.lastMessage, /No Git remote is configured/);
+
+    bench.pickedFolder = "D:/fixture/patch output";
+    const patchPath = bench.pickedFolder + "/0001-fixture.patch";
+    const outbound = [];
+    bench.exec = async (command, args) => {
+      outbound.push([command, ...args]);
+      if (args.includes("remote")) {
+        return { code: 0, stdout: args.includes("get-url") ? "git@github.com:acme/repo.git" : "origin", stderr: "" };
+      }
+      return { code: 0, stdout: args.includes("format-patch") ? patchPath : "", stderr: "" };
+    };
+    findById(view, "gch-detail-host").attrs.on_click({}, host.cx);
+    assert.equal(await host.settle(), true);
+    assert.ok(outbound.some(([command, ...args]) => command === "powershell.exe"
+      && args.at(-1).includes("Start-Process") && args.at(-1).includes("https://github.com/acme/repo/commit/" + hash(5))));
+    findById(view, "gch-detail-patch").attrs.on_click({}, host.cx);
+    assert.equal(await host.settle(), true);
+    const format = outbound.find((argv) => argv.includes("format-patch"));
+    assert.equal(format[format.indexOf("--output-directory") + 1], bench.pickedFolder);
+    assert.ok(client.lastMessage.includes(patchPath));
+
+    // The worktree dialog takes a folder and runs git worktree add through
+    // bench.exec when the test provides one.
+    const execCalls = [];
+    bench.exec = (command, args) => {
+      execCalls.push([command, ...args]);
+      if (args.includes("rev-parse")) return Promise.resolve({ code: 0, stdout: hash(5), stderr: "" });
+      return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+    };
+    findById(view, "gch-detail-worktree").attrs.on_click({}, host.cx);
+    const dialog = client.render(host.cx);
+    assert.ok(findById(dialog, "gc-worktree-ask"), "the dialog opens");
+    assert.equal(client.worktreeInput.value().startsWith("D:/fixture/repo-"), true, "the folder is prefilled beside the checkout");
+    client.worktreeInput.set("D:/fixture/elsewhere");
+    findById(client.render(host.cx), "gc-worktree-ok").attrs.on_click({}, host.cx);
+    assert.equal(await host.settle(), true);
+    assert.equal(client.worktreeAsk, null);
+    const added = execCalls.find((argv) => argv.includes("worktree"));
+    assert.deepEqual(added, [
+      "git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false",
+      "worktree", "add", "--detach", "D:/fixture/elsewhere", hash(5),
+    ]);
+    assert.match(client.lastMessage, /worktree/);
+    assert.deepEqual(bench.errors, []);
+  } finally {
+    host.shutdown();
+  }
+});
+
+test("a right-click on a drawer file restores it from this commit, asking when it overwrites local changes", async () => {
+  const { client, host, bench, backend } = newClient();
+  try {
+    assert.equal(await host.settle(), true);
+    backend.detailsResult = {
+      sha: hash(5), short: "00000005", subject: "fixture commit", parent: null, parents: [],
+      author: "Fixture", email: "fixture@example.com", time: 1_700_000_000,
+      files: [{ path: "src/app.js", status: "M", add: 2, del: 1 }],
+      stats: { files: 1, add: 2, del: 1 },
+    };
+    clickRow(client, host, 5);
+    assert.equal(await host.settle(), true);
+
+    // A clean path: the dialog names the file and the commit, and the write
+    // takes exactly that pair.
+    client.openHistoryRowMenu(hash(5), {}, host.cx);
+    findById(bodyOf(client, host), "gch-menu-restore").attrs.on_click({}, host.cx);
+    const view = bodyOf(client, host);
+    assert.ok(findByText(view, "Choose a file to restore."));
+    findById(view, client.ids.commitFiles).attrs.on_item_click("src/app.js", host.cx);
+    assert.equal(await host.settle(), true);
+    assert.ok(findById(client.render(host.cx), "gc-restore-ask"));
+    assert.equal(client.restoreAsk.path, "src/app.js");
+    assert.equal(client.restoreAsk.sha, hash(5));
+    assert.equal(client.restoreAsk.dirty, false);
+    findById(client.render(host.cx), "gc-restore-ok").attrs.on_click({}, host.cx);
+    assert.equal(await host.settle(), true);
+    assert.deepEqual(backend.restoreWrites, [{ sha: hash(5), path: "src/app.js", force: false }]);
+    assert.match(client.lastMessage, /Restored src\/app\.js/);
+
+    // A dirty path asks first — the button says what it overwrites — and the
+    // write is forced only after that confirmation.
+    backend.changeGroups = { unstaged: [{ key: "unstaged:src/app.js", group: "unstaged", side: "unstaged", path: "src/app.js", code: "M" }] };
+    await client.refreshChanges(host.cx, { refresh: true });
+    assert.equal(await host.settle(), true);
+    findById(bodyOf(client, host), client.ids.commitFiles).attrs.on_item_secondary_click("src/app.js", {}, host.cx);
+    assert.equal(await host.settle(), true);
+    assert.equal(client.restoreAsk.dirty, true);
+    const dirtyDialog = client.render(host.cx);
+    assert.equal(findById(dirtyDialog, "gc-restore-ok")._children.includes("Restore anyway"), true);
+    findById(dirtyDialog, "gc-restore-ok").attrs.on_click({}, host.cx);
+    assert.equal(await host.settle(), true);
+    assert.deepEqual(backend.restoreWrites.at(-1), { sha: hash(5), path: "src/app.js", force: true });
+    assert.deepEqual(bench.errors, []);
+  } finally {
+    host.shutdown();
+  }
 });

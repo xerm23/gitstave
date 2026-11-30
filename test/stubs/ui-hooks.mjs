@@ -8,6 +8,7 @@ import { registerHooks } from "node:module";
 const url = (name) => new URL(`./ui/${name}`, import.meta.url).href;
 const FAKE_HISTORY = url("fake-history.mjs");
 const FAKE_CHANGES = url("fake-changes.mjs");
+const FAKE_SEARCH = url("fake-search.mjs");
 
 registerHooks({
   resolve(specifier, context, next) {
@@ -16,6 +17,7 @@ registerHooks({
     const fromApp = String(context.parentURL ?? "").replace(/\\/g, "/").endsWith("/ui/app.js");
     if (fromApp && specifier === "../history.js") return { url: FAKE_HISTORY, shortCircuit: true };
     if (fromApp && specifier === "../changes.js") return { url: FAKE_CHANGES, shortCircuit: true };
+    if (fromApp && specifier === "../search.js") return { url: FAKE_SEARCH, shortCircuit: true };
     return next(specifier, context);
   },
 });

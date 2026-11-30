@@ -460,3 +460,100 @@ test("a checkout the host rejected that completed is not reported as failed", as
     delete globalThis.__gcExecTimeoutCap;
   }
 });
+
+// ---- several commits at once --------------------------------------------------
+
+// Three feature commits, newest first as the graph lists them: feature3,
+// feature2, feature1. A cherry-pick takes them oldest first; a revert takes
+// them newest first.
+async function freshStack() {
+  const { dir, repo, tip1, other } = await fresh();
+  sh(dir, ["checkout", "-q", "-b", "stack", other]);
+  write(dir, "shared.txt", "one\ns1\n");
+  const s1 = commit(dir, "stack one", { day: 11 });
+  write(dir, "shared.txt", "one\ns1\ns2\n");
+  const s2 = commit(dir, "stack two", { day: 12 });
+  write(dir, "shared.txt", "one\ns1\ns2\ns3\n");
+  const s3 = commit(dir, "stack three", { day: 13 });
+  sh(dir, ["checkout", "-q", "main"]);
+  return { dir, repo, s1, s2, s3 };
+}
+
+test("writeCommitAction() cherry-picks several commits in the given order, oldest first", async () => {
+  const { dir, repo, s1, s2, s3 } = await freshStack();
+  const head = headOf(dir);
+  // The caller orders them; the write refuses nothing else about the set.
+  const result = await writeCommitAction(repo, "cherry-pick", {
+    shas: [s1, s2, s3], head, branch: "main",
+  });
+  assert.equal(result.ok, true, result.message);
+  // Three new commits, in application order, carrying the whole stack.
+  const subjects = sh(dir, ["log", "--format=%s", "-4"]).trim().split("\n");
+  assert.deepEqual(subjects, ["stack three", "stack two", "stack one", "third on main"]);
+  assert.equal(sh(dir, ["show", "HEAD:shared.txt"]).trim(), "one\ns1\ns2\ns3");
+  assert.equal(sh(dir, ["cat-file", "-p", "HEAD"]).match(/parent (\w+)/g)?.length, 1, "no merge was made");
+  // The order is the caller's: newest first would conflict, which is exactly
+  // why the controller passes cherry-picks oldest first.
+  sh(dir, ["reset", "-q", "--hard", head]);
+  const backwards = await writeCommitAction(repo, "cherry-pick", {
+    shas: [s3, s2, s1], head, branch: "main",
+  });
+  assert.equal(backwards.ok, false);
+  assert.equal(backwards.code, "conflict", "the newest commit's context is not there yet");
+  sh(dir, ["cherry-pick", "--abort"]);
+
+  // A stale HEAD refuses before anything is picked.
+  sh(dir, ["reset", "-q", "--hard", head]);
+  const stale = await writeCommitAction(repo, "cherry-pick", {
+    shas: [s1, s2], head: "0".repeat(40), branch: "main",
+  });
+  assert.equal(stale.code, "stale");
+  assert.equal(sh(dir, ["log", "--format=%s", "-1"]).trim(), "third on main");
+});
+
+test("writeCommitAction() reverts several commits newest first and reports a conflict whole", async () => {
+  const { dir, repo, s1, s2, s3 } = await freshStack();
+  // Bring the stack onto main, then revert it as one batch.
+  sh(dir, ["merge", "-q", "--ff-only", "stack"]);
+  const head = headOf(dir);
+  const result = await writeCommitAction(repo, "revert", {
+    shas: [s3, s2, s1], head, branch: "main",
+  });
+  assert.equal(result.ok, true, result.message);
+  const subjects = sh(dir, ["log", "--format=%s", "-4"]).trim().split("\n");
+  assert.deepEqual(subjects, [
+    `Revert "stack one"`, `Revert "stack two"`, `Revert "stack three"`, "stack three",
+  ], "one reversing commit per picked commit, newest first");
+  assert.equal(sh(dir, ["show", "HEAD:shared.txt"]).trim(), "one");
+
+  // A list holding a merge is refused as invalid before any git runs.
+  sh(dir, ["merge", "--no-ff", "-m", "merge feature", "feature"]);
+  const mergeSha = headOf(dir);
+  const withMerge = await writeCommitAction(repo, "revert", {
+    shas: [s1, mergeSha], head: mergeSha, branch: "main",
+  });
+  assert.equal(withMerge.ok, false);
+  assert.equal(withMerge.code, "invalid");
+  assert.match(withMerge.message, /merge/);
+  assert.equal((await detectOperation(repo))?.name ?? null, null, "nothing was started");
+});
+
+test("writeCommitAction() refuses a bad batch: repeats, short ids, other actions", async () => {
+  const { repo, s1, s2 } = await freshStack();
+  const plan = (shas) => ({ shas, head: null, branch: "main" });
+  const repeat = await writeCommitAction(repo, "cherry-pick", plan([s1, s1]));
+  assert.equal(repeat.code, "invalid");
+  assert.match(repeat.message, /repeats/);
+
+  const short = await writeCommitAction(repo, "cherry-pick", plan([s1.slice(0, 8), s2]));
+  assert.equal(short.code, "invalid");
+  assert.match(short.message, /Full commit IDs/);
+
+  const otherAction = await writeCommitAction(repo, "reset", plan([s1, s2]));
+  assert.equal(otherAction.code, "invalid");
+  assert.match(otherAction.message, /Only cherry-pick and revert/);
+
+  const gone = await writeCommitAction(repo, "cherry-pick", plan([s1, "4".repeat(40)]));
+  assert.equal(gone.code, "stale");
+  assert.match(gone.message, /no longer available/);
+});

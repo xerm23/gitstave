@@ -171,11 +171,13 @@ function oldPathsOf(entry) {
   if (entry.side === "staged" && typeof entry.origPath === "string" && entry.origPath && entry.origPath !== entry.path) paths.push(entry.origPath);
   return paths;
 }
-// Today's changeDiff, verbatim: numstat first, then the patch.
+// Today's changeDiff, verbatim: numstat first, then the patch. The Phase 9
+// whitespace/context echo fields ride along on every result now, so the
+// reference carries them too.
 async function oldChangeDiff(repo, entry) {
   const root = repo.root;
   const side = entry.group === "conflict" ? "conflict" : entry.group === "staged" ? "staged" : "unstaged";
-  const base = { key: entry.key, side, path: entry.path, origPath: entry.origPath ?? null, kind: "text", text: "", added: 0, removed: 0, truncated: false, note: null };
+  const base = { key: entry.key, side, path: entry.path, origPath: entry.origPath ?? null, kind: "text", text: "", added: 0, removed: 0, truncated: false, note: null, whitespace: false, context: 3 };
   const paths = oldPathsOf(entry);
   const untracked = Boolean(entry.untracked) || (side === "unstaged" && entry.code === "?");
   let added = 0, removed = 0;

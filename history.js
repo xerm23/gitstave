@@ -97,6 +97,9 @@
 //     entry for a rename so both sides are compared; a bare string names the
 //     new side only. Paths are literal pathspecs, including [brackets] and
 //     wildcard characters.
+//     options.ignoreWhitespace (default false) passes -w, options.context
+//     (default 3) passes -U<n>; both are echoed on the diff as
+//     { whitespace, context } so the caller knows what was shown.
 //     diff = {
 //       path, oldPath, parent, status, add, del,
 //       binary, oversized, truncated, reason,    // reason: binary|oversized|
@@ -121,10 +124,11 @@
 //     comparison = { from, to, files, filesOffset, filesLimit, totalFiles,
 //                    filesTruncated, nextFilesOffset, stats }
 //
-//   compareDiff(repo, from, to, file) -> Promise<diff>
+//   compareDiff(repo, from, to, file, options?) -> Promise<diff>
 //     One file of the same comparison, with commitDiff's diff shape: rename
 //     sides, literal pathspecs, binary and size limits, row caps. `from` may
-//     be any commit id, not just `to`'s parent.
+//     be any commit id, not just `to`'s parent. options.ignoreWhitespace and
+//     options.context are passed and echoed the way commitDiff passes them.
 //
 //   commitAncestor(repo, base, tip) -> Promise<boolean>
 //     True when base is an ancestor of tip (`git merge-base --is-ancestor`).
@@ -159,7 +163,10 @@ const FILE_HISTORY_LIMIT = 500;
 const FORMAT = "%H%x00%h%x00%P%x00%an%x00%ae%x00%at%x00%s";
 const METADATA = "%H%x00%h%x00%P%x00%an%x00%ae%x00%at%x00%cn%x00%ce%x00%ct%x00%D%x00%s%x00%B";
 const objectId = (s) => typeof s === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(s) && !/^0+$/.test(s);
-const refName = (s) => typeof s === "string" && s.length > 0 && !/^[-/]/.test(s)
+// Git's own ref-name rules, enough to refuse names the UI should never hand
+// to a log command as an argument-shaped option. Exported for search.js,
+// whose branch scope carries names from the snapshot's refs.
+export const refName = (s) => typeof s === "string" && s.length > 0 && !/^[-/]/.test(s)
   && !/[\x00-\x20\x7f~^:?*\[\\]/.test(s) && !s.includes("..") && !s.includes("@{")
   && s !== "@" && !s.endsWith(".") && s.split("/").every((p) => p && !p.startsWith(".") && !p.endsWith(".lock"));
 
@@ -173,8 +180,9 @@ function checkCommit(commit) {
 
 // Ref decorations from `git for-each-ref` and `%D`, in the shape the table
 // draws. Annotated tags are peeled to their commit; refs that don't name a
-// commit (a tag of a blob) are left out.
-function parseRefs(text) {
+// commit (a tag of a blob) are left out. Exported for search.js, whose
+// results carry each commit's own %D decorations instead of a ref list.
+export function parseRefs(text) {
   const refs = [];
   for (let name of text ? text.split(", ") : []) {
     const head = name.startsWith("HEAD -> ");
@@ -187,7 +195,9 @@ function parseRefs(text) {
   return refs;
 }
 
-function sortRefs(refs) {
+// The order the table and the search results draw ref chips in: HEAD first,
+// then branches, tags and remotes by name. Exported for search.js.
+export function sortRefs(refs) {
   const order = { detached: 0, branch: 0, tag: 1, remote: 2 };
   return refs.slice().sort((a, b) => Number(Boolean(b.head)) - Number(Boolean(a.head))
     || order[a.kind] - order[b.kind] || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
@@ -715,24 +725,32 @@ export async function commitDiff(repo, sha, parent, file, options = {}) {
   const chosen = parent == null || parent === "" ? (parents[0] ?? null) : String(parent);
   if (chosen && !objectId(chosen)) throw new Error("Invalid parent identity");
   if (chosen && !parents.includes(chosen)) throw new Error(`Commit ${sha.slice(0, 8)} has no parent ${chosen}.`);
-  return snapshotFileDiff(root, chosen, sha, file);
+  return snapshotFileDiff(root, chosen, sha, file, diffTweaks(options));
 }
 
 /** One file of a two-commit comparison: the same diff shape as commitDiff,
  *  with `from` allowed to be any commit id, not just `to`'s parent. */
-export async function compareDiff(repo, from, to, file) {
+export async function compareDiff(repo, from, to, file, options = {}) {
   const root = repo?.root;
   if (!root) throw new Error("compareDiff needs a resolved repository");
   if (!objectId(from) || !objectId(to)) throw new Error("Invalid commit identity");
   await verifyCommits(root, [from, to]);
-  return snapshotFileDiff(root, from, to, file);
+  return snapshotFileDiff(root, from, to, file, diffTweaks(options));
+}
+
+// The whitespace and context options the drawers toggle, as diff arguments
+// (-w and -U<n>) plus the plain fields the result echoes back.
+function diffTweaks(options) {
+  const whitespace = Boolean(options?.ignoreWhitespace);
+  const context = Number.isInteger(options?.context) && options.context >= 0 ? Math.min(1000, options.context) : 3;
+  return { args: whitespace ? ["-w"] : [], context, whitespace };
 }
 
 // The diff of one file between a base snapshot (a commit id, or null for the
 // empty tree) and a commit. Renames send both sides to git; binary, oversized
 // and truncated changes stay bounded exactly the way the drawer's own diff
-// does.
-async function snapshotFileDiff(root, base, sha, file) {
+// does. `tweaks` (from diffTweaks) adds -w/-U<n> and the fields echoed back.
+async function snapshotFileDiff(root, base, sha, file, tweaks = { args: [], context: 3, whitespace: false }) {
   const path = typeof file === "string" ? file : file?.path;
   if (typeof path !== "string" || !path) throw new Error("A file path is required");
   const oldPath = typeof file === "object" && file && typeof file.oldPath === "string" ? file.oldPath : null;
@@ -741,8 +759,8 @@ async function snapshotFileDiff(root, base, sha, file) {
   // Both rename sides go to git, or -M sees only an add and no old blob.
   const paths = oldPath && oldPath !== path ? [literal(oldPath), literal(path)] : [literal(path)];
   const diffBase = base
-    ? ["diff", "--no-ext-diff", "--no-textconv", "-M", "-z", base, sha]
-    : ["diff-tree", "--root", "--no-commit-id", "-r", "--no-ext-diff", "--no-textconv", "-M", "-z", sha];
+    ? ["diff", "--no-ext-diff", "--no-textconv", "-M", "-z", ...tweaks.args, base, sha]
+    : ["diff-tree", "--root", "--no-commit-id", "-r", "--no-ext-diff", "--no-textconv", "-M", "-z", ...tweaks.args, sha];
   const [numstatResult, newSize, oldSize] = await Promise.all([
     git(root, [...READ, ...FULL_IDS, ...diffBase, "--numstat", "--", ...paths]),
     blobSize(root, sha, path),
@@ -783,8 +801,8 @@ async function snapshotFileDiff(root, base, sha, file) {
   }
 
   const patch = base
-    ? ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", "--unified=3", base, sha, "--", ...paths]
-    : ["diff-tree", "--root", "--no-commit-id", "-r", "-p", "--no-color", "--no-ext-diff", "--no-textconv", "-M", "--unified=3", sha, "--", ...paths];
+    ? ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", ...tweaks.args, `--unified=${tweaks.context}`, base, sha, "--", ...paths]
+    : ["diff-tree", "--root", "--no-commit-id", "-r", "-p", "--no-color", "--no-ext-diff", "--no-textconv", "-M", ...tweaks.args, `--unified=${tweaks.context}`, sha, "--", ...paths];
   const result = await git(root, [...READ, ...FULL_IDS, ...patch]);
   if (result.code !== 0) throw new Error(gitError(result, "git diff failed"));
   const parsed = diffRows(result.stdout);
@@ -795,6 +813,7 @@ async function snapshotFileDiff(root, base, sha, file) {
     path, oldPath, parent: base, status, add: counts.add, del: counts.del,
     binary: false, oversized: false, truncated: parsed.truncated, reason,
     size, note, rows: parsed.rows, lines: parsed.rows.length, preview: null,
+    whitespace: tweaks.whitespace, context: tweaks.context,
   };
 }
 

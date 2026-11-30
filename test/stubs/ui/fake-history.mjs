@@ -111,7 +111,10 @@ export async function commitDetails(repo, sha, parent) {
 
 export async function commitDiff(repo, sha, parent, file, options = {}) {
   const c = ctl();
-  (c.diffCalls ??= []).push({ sha, parent: parent ?? null, parents: options?.parents ?? null });
+  (c.diffCalls ??= []).push({
+    sha, parent: parent ?? null, parents: options?.parents ?? null,
+    ignoreWhitespace: Boolean(options?.ignoreWhitespace), context: options?.context ?? null,
+  });
   await sleep(c.diffDelay ?? 0);
   return c.diffResult ?? { path: file?.path ?? "", rows: [], text: "", add: 0, del: 0 };
 }
@@ -135,9 +138,12 @@ export async function compareDetails(repo, from, to) {
   };
 }
 
-export async function compareDiff(repo, from, to, file) {
+export async function compareDiff(repo, from, to, file, options = {}) {
   const c = ctl();
-  (c.compareDiffCalls ??= []).push({ from, to, path: file?.path ?? String(file ?? "") });
+  (c.compareDiffCalls ??= []).push({
+    from, to, path: file?.path ?? String(file ?? ""),
+    ignoreWhitespace: Boolean(options?.ignoreWhitespace), context: options?.context ?? null,
+  });
   await sleep(c.compareDiffDelay ?? 0);
   return c.compareDiffResult ?? { path: file?.path ?? "", rows: [], text: "", add: 0, del: 0 };
 }

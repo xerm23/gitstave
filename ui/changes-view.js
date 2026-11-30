@@ -9,13 +9,14 @@ import { settings } from "herdr";
 import { icon } from "./icons.js";
 import { fileIcon, isLight } from "./file-icons.js";
 import { actionButton, emptyState, groupHeader, GROUP_HEADER_HEIGHT, GROUP_CORNER_RADIUS, metricText } from "./chrome.js";
-import { decorateDiffRows, diffWidth, wordBand } from "./diff-rows.js";
+import { decorateDiffRows, diffWidth, wordBand, sidePairs } from "./diff-rows.js";
+import { DIFF_ROW, diffText, diffToggles, findStrip, sideRow } from "./diff-chrome.js";
 import { syntaxColors } from "./syntax.js";
 
 const FILE_ROW = 24;
 // One diff row's height, shared with the controller, whose pointer handlers
 // turn mouse positions into row indices against it.
-export const DIFF_ROW = 20;
+export { DIFF_ROW };
 // The floating action pills' layout, shared by the view that draws them and
 // the controller that hit-tests presses against them: right margin from the
 // rows area's edge, gap between pills, pill height, padding below the
@@ -176,31 +177,21 @@ function toolbar(app, t) {
 // The row's text as the lexer's coloured runs, the way Better Files' viewer
 // draws code: one child per run, the changed words banded like delta. A row
 // with no runs (patch noise, a plain-text file) stays one plain child.
-function diffText(row, deco, t, mono, SYNTAX, band) {
-  const runs = row.kind === "+" || row.kind === "-" || row.kind === " " ? deco?.runs : null;
-  if (!runs) return div().flex_1().min_w(0).truncate().font_family(mono).text_size(10.5)
-    .when(row.kind === "", (e) => e.text_color(t.dim)).child(row.text ?? " ");
-  return h_flex().flex_1().min_w(0).whitespace_nowrap().font_family(mono).text_size(10.5)
-    .children(runs.map((run) => div().flex_none().whitespace_nowrap()
-      .text_color(SYNTAX[run.kind] ?? t.foreground)
-      .when(Boolean(run.word), (e) => e.bg(band))
-      .child(run.text || " ")));
-}
-
 function diffRow(row, deco, t, mono, SYNTAX, band, mark = null) {
   // The rows stay plain: the highlight is the rounded border with its faint
   // fill that the pane draws over the hunk's rows (diffMark), never a row
   // background of its own, so the added and removed lines keep their colors
   // while a hunk is marked. (Colors are #hex only: a "transparent" here once
-  // painted the whole pane empty.)
+  // painted the whole pane empty.) A find match paints its rows with the
+  // selection color — it is the one mark a row carries by itself.
   if (row.kind === "@") {
-    const bg = mark === "select" ? t.selected : t.raised;
+    const bg = mark === "select" || mark === "find" ? t.selected : t.raised;
     return div().w_full().px(10).h(DIFF_ROW).flex_none().truncate()
       .bg(bg)
       .text_color(t.dim).font_family(mono).text_size(10.5).child(row.text ?? "");
   }
   if (row.kind === "+" || row.kind === "-") {
-    const bg = mark === "select" ? t.selected : row.kind === "+" ? t.diffAdded : t.diffRemoved;
+    const bg = mark === "select" || mark === "find" ? t.selected : row.kind === "+" ? t.diffAdded : t.diffRemoved;
     return h_flex().w_full().h(DIFF_ROW).flex_none().gap(8)
       .bg(bg)
       .child(div().w(34).flex_none().text_right().text_color(row.kind === "+" ? t.diffAddedNumber : t.diffRemovedNumber).text_size(9.5)
@@ -208,7 +199,7 @@ function diffRow(row, deco, t, mono, SYNTAX, band, mark = null) {
       .child(diffText(row, deco, t, mono, SYNTAX, band));
   }
   return h_flex().w_full().h(DIFF_ROW).flex_none().gap(8)
-    .when(mark === "select", (e) => e.bg(t.selected))
+    .when(mark === "select" || mark === "find", (e) => e.bg(t.selected))
     .child(div().w(34).flex_none().text_right().text_color(t.diffContextNumber).text_size(9.5).child(row.number === undefined ? "" : String(row.number)))
     .child(diffText(row, deco, t, mono, SYNTAX, band));
 }
@@ -272,6 +263,7 @@ function diffPane(app, t, mono, cx) {
   const pane = v_flex().flex_1().min_h(0);
   if (!d) return pane.child(header).child(emptyState("Select a file", "Choose a row to see its staged, unstaged, or untracked diff.", t, { glyph: "commit" }));
   const rows = d.rows ?? [];
+  const pairs = app.diffOptions.side && rows.length ? sidePairs(rows) : null;
   // The snapshot's own width: normalizeChangeDiff computed it once when the
   // diff was read, and re-scanning every row on each render was the pane's
   // remaining per-redraw cost at thousands of lines.
@@ -284,13 +276,16 @@ function diffPane(app, t, mono, cx) {
   // buttons sit over its first visible row.
   const target = app.diffTarget();
   const entry = target ? app.findChangeEntry(d.key) : null;
-  const actionable = Boolean(target && entry && !entry.unmerged && !d.truncated && d.kind === "text");
+  const actionable = !pairs && Boolean(target && entry && !entry.unmerged && !d.truncated && d.kind === "text");
+  const matches = app.diffFind ? new Set(app.diffFindMatches()) : null;
   header.child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(10.5).text_color(t.foreground).child(d.path))
     .child(div().h(17).px(5).rounded(4).bg(t.raised).text_size(9).text_color(t.muted).child(side))
     .when(d.added > 0, (e) => e.child(div().text_size(10).text_color(t.ansi2).child(`+${d.added}`)))
     .when(d.removed > 0, (e) => e.child(div().text_size(10).text_color(t.ansi1).child(`−${d.removed}`)))
-    .child(div().w(14).flex_none());
+    .when(d.whitespace, (e) => e.child(div().h(17).px(5).rounded(4).bg(t.raised).text_size(9).text_color(t.muted).child("-w")))
+    .child(diffToggles(app, t, "gcc-diffopt"));
   return pane.child(header)
+    .child(findStrip(app, t, "gcc-diffopt"))
     .when(Boolean(d.note), (e) => e.child(div().px(10).py(6).text_size(10.5).bg(t.raised).text_color(t.blocked).child(d.note)))
     .child(v_flex().id("gcc-diff-rows").relative().flex_1().min_h(0)
       // The pointer never reaches the rows themselves (handlers are refused
@@ -320,12 +315,20 @@ function diffPane(app, t, mono, cx) {
       .on_hover((hovered, cx) => { if (!hovered) app.diffMouseLeft(cx); })
       .when(d.loading && rows.length === 0, (e) => e.child(div().p(12).text_size(11).text_color(t.dim).child("Reading diff…")))
       .when(rows.length === 0 && !d.note && !d.loading, (e) => e.child(div().p(12).text_size(11).text_color(t.dim).child("No text changes.")))
-      .when(rows.length > 0, (e) => e.child(div().id(`${app.ids.changeDiff}-x`).size_full().overflow_x_scrollbar()
+      // The side-by-side layout pairs the rows into two columns; it is for
+      // reading, so the hover, the pills and the line selection stay with the
+      // unified rows.
+      .when(Boolean(pairs), (e) => e.child(div().id(`${app.ids.changeDiff}-x`).size_full().overflow_x_scrollbar()
+        .child(div().w_full().min_w(Math.max(width, width * 2 - 180)).h_full().child(v_virtual_list(app.ids.changeDiff, pairs.length, DIFF_ROW, (i) => String(i),
+          (range) => pairs.slice(range.start, range.end).map((item) => sideRow(item, deco, t, mono, SYNTAX, band, matches)))
+          .track_scroll(app.changeDiffScroll).size_full()))))
+      .when(!pairs && rows.length > 0, (e) => e.child(div().id(`${app.ids.changeDiff}-x`).size_full().overflow_x_scrollbar()
         .child(div().w_full().min_w(width).h_full().child(v_virtual_list(app.ids.changeDiff, rows.length, DIFF_ROW, (i) => String(i),
           (range) => rows.slice(range.start, range.end).map((row, j) => {
             const i = range.start + j;
             const sel = app.diffSelect, hov = app.diffHover;
             const mark = sel && i >= sel.start && i <= sel.end ? "select"
+              : matches?.has(i) ? "find"
               : hov && i >= hov.start && i <= hov.end ? "hover" : null;
             return diffRow(row, deco ? deco[i] : null, t, mono, SYNTAX, band, mark);
           })).track_scroll(app.changeDiffScroll).size_full()))))

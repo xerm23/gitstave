@@ -20,7 +20,35 @@ The Local Changes rows show each file's icon on the left of its name. With the B
 
 The Local Changes list groups files by folder, the way lazygit's file tree does. Each folder row shows its icon, the files it covers (a collapsed folder keeps its count), and single-child chains merge into one row (`src/ui/components`). Click a folder to collapse or expand it; double-click it to stage or unstage every file inside, the same write a double-clicked file row makes.
 
+## History search and commit actions
+
+Press `/` in History to focus the search box. Search by commit message,
+author, SHA, path, or changed content. Content search runs on Enter and
+supports `-S` for changes in the number of occurrences of a literal string
+and `-G` for added or removed lines matching a regular expression. Pick
+branches to search together. With no branch picked, searches walk HEAD.
+An exact or uniquely abbreviated SHA can also open a commit directly.
+Results appear in a paged list. Escape returns to the graph.
+
+Right-click a commit or press Shift+F10 on the selected row for its actions.
+Copy its SHA, subject or message, open its GitHub or GitLab permalink, save a
+patch to a chosen folder, or create a detached worktree at the commit.
+The commit drawer offers these actions too. Choose **Restore a file** from
+the menu or drawer and pick a file. You can also right-click a file in the
+drawer to restore its working copy from that commit. Gitstave asks before
+overwriting local changes.
+
+Ctrl-click commits to select several. Exactly two selections open a
+comparison in click order. Open the row menu on a selected commit to
+cherry-pick the selection oldest first or revert it newest first.
+
 ## Diff highlighting
+
+In History and Changes previews, use the toolbar to ignore whitespace,
+increase context from 3 to 10 or 25 lines, find text, or pair old and new
+lines side by side. Drag over lines in the unified view and use Copy to
+copy their text. Line staging requires a unified diff with whitespace
+comparison enabled.
 
 Both diffs — a file's local changes and a commit's — colour each line by the file's format, the way lazygit pipes its diffs through delta: keywords, strings, comments and the rest are tinted on top of the added/removed backgrounds, and a paired removed/added line marks just the words that changed. The colours come from the active Gitstave palette, so light and dark themes both read well. A format the built-in lexer doesn't know, and a diff too large to colour, stays plain.
 

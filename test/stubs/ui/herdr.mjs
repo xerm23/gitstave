@@ -40,7 +40,7 @@ export function layout() { return null; }
 export function machines() { return []; }
 export function updates() { return { app: { version: "test" }, mods: {}, checks: true, checking: false }; }
 
-export function pickFolder() { return Promise.resolve(null); }
+export function pickFolder() { return Promise.resolve(bench().pickedFolder ?? null); }
 export function closeOverlay() {}
 export function openOverlay(spec) {
   const b = bench();

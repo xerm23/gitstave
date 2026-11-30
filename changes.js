@@ -65,6 +65,9 @@
 // Diff (changeDiff): one `diff --numstat --patch` process for a text file, run
 // with core.bigFileThreshold=1 MiB so Git itself withholds the patch of any
 // bigger side (it then reads as binary and the numstat-then-patch path runs).
+// opts.ignoreWhitespace passes -w and opts.context passes -U<n> (default 3);
+// both are echoed on the diff as { whitespace, context } so the caller knows
+// which text was shown.
 //   {
 //     key, side, path, origPath,
 //     kind: "text" | "binary" | "oversized" | "empty",
@@ -72,6 +75,7 @@
 //     added: number, removed: number,   // 0 for binary/empty
 //     truncated: boolean,           // text was cut at MAX_DIFF_BYTES
 //     note: string | null,          // why there is no text, or that it was cut
+//     whitespace: boolean, context: number,
 //   }
 //
 // WriteResult (writeChanges):
@@ -102,11 +106,21 @@
 // - writeCommitAction runs the History row menu's branch/tag/merge/reset/
 //   cherry-pick/checkout/revert on the same queue, rechecking HEAD and the
 //   source ref against the state the menu captured and refusing as stale
-//   when they moved.
+//   when they moved. With plan.shas (an ordered array of full ids) a
+//   cherry-pick or a revert takes every commit in one git command, in the
+//   order given: the caller passes cherry-picks oldest first and reverts
+//   newest first, and a list holding a merge is refused as invalid.
 // - writeDiffLines stages, unstages or discards the picked rows of one file's
 //   displayed diff, through `git apply` with a patch rebuilt to carry only
 //   those rows. It rides the same queue and the same review token, and refuses
-//   unless the file's diff still matches the text the caller displayed.
+//   unless the file's diff at the displayed context still matches that text.
+// - writeRestoreFile restores one file's working copy from a commit
+//   (`git restore --worktree --source=<sha>`), on the same queue with the
+//   same review token. It rechecks inside the queue that the commit still
+//   exists and still holds the file, and compares the fingerprint captured
+//   for the dialog when supplied. It refuses as "dirty" when the path has
+//   local changes and the caller did not pass opts.force after asking.
+//
 // - Before touching Git it re-reads HEAD, the index and the selected entries.
 //   A changed HEAD/index (or selected content) returns "stale" without writing.
 // - `isCurrent`, when given, is called before the write starts and again just
@@ -774,10 +788,15 @@ function pathsOf(entry) {
  * @param {object} entry a row from readChanges
  * @returns {Promise<object>} Diff, as documented above.
  */
-export async function changeDiff(repo, entry) {
+export async function changeDiff(repo, entry, opts = {}) {
   const root = rootOf(repo);
   if (!entry || typeof entry.path !== "string" || !entry.path) throw new Error("A changed file is required.");
   const side = entry.group === "conflict" ? "conflict" : entry.group === "staged" ? "staged" : "unstaged";
+  // The drawers' whitespace and context toggles: -w and -U<n> on every diff
+  // read, echoed on the result so the caller knows which text was shown.
+  const whitespace = Boolean(opts.ignoreWhitespace);
+  const context = Number.isInteger(opts.context) && opts.context >= 0 ? Math.min(1000, opts.context) : 3;
+  const tweaks = whitespace ? ["-w", `-U${context}`] : context === 3 ? [] : [`-U${context}`];
   const base = {
     key: entry.key,
     side,
@@ -789,6 +808,8 @@ export async function changeDiff(repo, entry) {
     removed: 0,
     truncated: false,
     note: null,
+    whitespace,
+    context,
   };
   const paths = pathsOf(entry);
 
@@ -805,8 +826,9 @@ export async function changeDiff(repo, entry) {
   if (!entry.unmerged) {
     // One process for numstat and patch. A binary (or over-1-MiB) answer, an
     // error or an unexpected shape drops to the two commands, unchanged.
-    const where = untracked ? ["--no-index", "--", NULL_DEVICE, ...paths]
-      : side === "staged" ? ["--cached", "--find-renames", "--", ...paths] : ["--find-renames", "--", ...paths];
+    const where = untracked ? ["--no-index", ...tweaks, "--", NULL_DEVICE, ...paths]
+      : side === "staged" ? ["--cached", "--find-renames", ...tweaks, "--", ...paths]
+      : ["--find-renames", ...tweaks, "--", ...paths];
     combined = await combinedDiff(root, where, expected);
     rows = combined ? countRows(combined.numstat) : null;
     if (!rows || rows.some((row) => row.added === null || row.removed === null)) { combined = null; rows = null; }
@@ -814,10 +836,10 @@ export async function changeDiff(repo, entry) {
   if (!entry.unmerged) {
     if (!rows) {
       const args = untracked
-        ? ["--no-index", "--numstat", "-z", "--", NULL_DEVICE, ...paths]
+        ? ["--no-index", ...tweaks, "--numstat", "-z", "--", NULL_DEVICE, ...paths]
         : side === "staged"
-          ? ["--cached", "--find-renames", "--numstat", "-z", "--", ...paths]
-          : ["--find-renames", "--numstat", "-z", "--", ...paths];
+          ? ["--cached", "--find-renames", ...tweaks, "--numstat", "-z", "--", ...paths]
+          : ["--find-renames", ...tweaks, "--numstat", "-z", "--", ...paths];
       const numstat = await diffBase(root, args);
       if (!expected.includes(numstat.code)) {
         return { ...base, kind: "empty", note: gitMessage(numstat) };
@@ -843,18 +865,18 @@ export async function changeDiff(repo, entry) {
   if (combined) {
     patch = { code: 0, stdout: combined.patch };
   } else if (untracked) {
-    patch = await diffBase(root, ["--no-index", "--", NULL_DEVICE, ...paths]);
+    patch = await diffBase(root, ["--no-index", ...tweaks, "--", NULL_DEVICE, ...paths]);
     if (patch.code !== 0 && patch.code !== 1) {
       return { ...base, kind: "empty", added, removed, note: gitMessage(patch) };
     }
   } else if (entry.unmerged) {
-    patch = await diffBase(root, ["--", ...paths]);
+    patch = await diffBase(root, [...tweaks, "--", ...paths]);
     if (patch.code !== 0) return { ...base, kind: "empty", added, removed, note: gitMessage(patch) };
   } else if (side === "staged") {
-    patch = await diffBase(root, ["--cached", "--find-renames", "--", ...paths]);
+    patch = await diffBase(root, ["--cached", "--find-renames", ...tweaks, "--", ...paths]);
     if (patch.code !== 0) return { ...base, kind: "empty", added, removed, note: gitMessage(patch) };
   } else {
-    patch = await diffBase(root, ["--find-renames", "--", ...paths]);
+    patch = await diffBase(root, ["--find-renames", ...tweaks, "--", ...paths]);
     if (patch.code !== 0) return { ...base, kind: "empty", added, removed, note: gitMessage(patch) };
   }
 
@@ -995,11 +1017,12 @@ export function validPath(path) {
 
 /** HEAD's commit message, split the way the commit form draws it, or null in
  *  an unborn repository. One read, cached by the caller until HEAD moves. */
-export async function headCommitMessage(repo) {
+export async function headCommitMessage(repo, { raw = false } = {}) {
   const root = rootOf(repo);
-  const result = await git(root, [...READ, "log", "-1", "--format=%B", repo.head || "HEAD", "--"]);
+  const result = await git(root, [...READ, "-c", "core.warnAmbiguousRefs=false", "log", "-1", "--format=%B", repo.head || "HEAD", "--"]);
   if (result.code !== 0) return null;
   const text = result.stdout.replace(/\r\n/g, "\n").replace(/\n+$/, "");
+  if (raw) return text;
   const lines = text.split("\n");
   const subject = (lines[0] ?? "").trim();
   const body = lines.slice(1).join("\n").replace(/^\n+|\n+$/g, "");
@@ -1294,11 +1317,14 @@ const RESET_MODES = new Set(["soft", "mixed", "hard"]);
 /**
  * One commit action from the History row menu, serialized with stage, unstage
  * and commit on the same queue. `plan` is the state the menu captured:
- *   { sha, head, branch?, name?, ref?, mode?, mainline? }
+ *   { sha, head, branch?, name?, ref?, mode?, mainline?, shas? }
  * `head` is the HEAD the row was right-clicked under (required for the
  * actions; a mismatch refuses as stale), `ref` the full name of the
  * merge source, `mode` the reset mode, `mainline` the
- * chosen parent of a merge cherry-pick/revert.
+ * chosen parent of a merge cherry-pick/revert. `shas` is an ordered list of
+ * full ids for a cherry-pick or a revert of several commits in one git
+ * command: the caller passes cherry-picks oldest first and reverts newest
+ * first, and a list holding a merge is refused as invalid.
  * @param {{root: string, gitDir: string}} repo
  * @param {"branch"|"tag"|"merge"|"reset"|"cherry-pick"|"checkout"|"revert"|"rebase"} action
  * @param {object} plan
@@ -1315,6 +1341,10 @@ export async function writeCommitAction(repo, action, plan = {}, isCurrent, open
   const act = String(action ?? "");
   const current = currentCheck(isCurrent);
   const sha = typeof plan?.sha === "string" && plan.sha ? plan.sha : null;
+  // Several commits at once: an ordered list of full ids, cherry-pick or
+  // revert only. `sha` stays the single-commit form.
+  const shas = Array.isArray(plan?.shas) ? plan.shas.map((id) => String(id ?? "")).filter(Boolean) : null;
+  const multi = Boolean(shas && shas.length >= 2);
 
   return enqueue(queueKey(repo), async () => {
     if (!current()) {
@@ -1323,7 +1353,22 @@ export async function writeCommitAction(repo, action, plan = {}, isCurrent, open
     if (!["branch", "tag", "merge", "reset", "cherry-pick", "checkout", "revert", "rebase"].includes(act)) {
       return writeResult(act, "invalid", "Unknown commit action.", null);
     }
-    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha ?? "")) return writeResult(act, "invalid", "A full commit ID is required.", null);
+    if (multi) {
+      if (act !== "cherry-pick" && act !== "revert") {
+        return writeResult(act, "invalid", "Only cherry-pick and revert take several commits.", null);
+      }
+      if (shas.length > 64) {
+        return writeResult(act, "invalid", "Pick fewer commits at once (64 at most).", null);
+      }
+      if (!shas.every((id) => /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(id))) {
+        return writeResult(act, "invalid", "Full commit IDs are required.", null);
+      }
+      if (new Set(shas).size !== shas.length) {
+        return writeResult(act, "invalid", "The selection repeats a commit.", null);
+      }
+    } else if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha ?? "")) {
+      return writeResult(act, "invalid", "A full commit ID is required.", null);
+    }
     const identity = await git(root, [...READ, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir"]);
     const [actualRoot, actualDir] = identity.stdout.trimEnd().split(/\r?\n/);
     if (identity.code !== 0 || !samePath(actualRoot, root) || !samePath(actualDir, repo.gitDir)) {
@@ -1347,9 +1392,33 @@ export async function writeCommitAction(repo, action, plan = {}, isCurrent, open
     // The commit the person clicked must still exist exactly where the menu
     // saw it. A bare --verify accepts any well-formed hex id, so ^{commit}
     // is what makes it check the object is really there.
-    const target = await git(root, ["rev-parse", "--verify", "--quiet", `${sha}^{commit}`]);
-    if (target.code !== 0 || target.stdout.trim() !== sha) {
-      return writeResult(act, "stale", `Commit ${sha.slice(0, 8)} is no longer available. Review the row and try again.`, before);
+    if (multi) {
+      // One --no-walk log answers for every picked commit: it still exists,
+      // and it is not a merge (a list cherry-pick or revert cannot name a
+      // mainline for one).
+      const walk = await git(root, [...READ, "log", "--no-walk", "--format=%H%x00%P", ...shas]);
+      if (walk.code !== 0) {
+        return writeResult(act, "stale", "A picked commit is no longer available. Review the rows and try again.", before);
+      }
+      const found = new Map();
+      for (const record of walk.stdout.split(/\r?\n/).filter(Boolean)) {
+        const [id, parents] = record.split("\0");
+        found.set(id, parents ? parents.split(" ").filter(Boolean) : []);
+      }
+      for (const id of shas) {
+        const parents = found.get(id);
+        if (!parents) {
+          return writeResult(act, "stale", `Commit ${id.slice(0, 8)} is no longer available. Review the rows and try again.`, before);
+        }
+        if (parents.length > 1) {
+          return writeResult(act, "invalid", `Commit ${id.slice(0, 8)} is a merge; pick it on its own to choose its mainline.`, before);
+        }
+      }
+    } else {
+      const target = await git(root, [...READ, "rev-parse", "--verify", "--quiet", `${sha}^{commit}`]);
+      if (target.code !== 0 || target.stdout.trim() !== sha) {
+        return writeResult(act, "stale", `Commit ${sha.slice(0, 8)} is no longer available. Review the row and try again.`, before);
+      }
     }
 
     if ((plan.head ?? null) !== (before.head ?? null)) {
@@ -1402,7 +1471,12 @@ export async function writeCommitAction(repo, action, plan = {}, isCurrent, open
     }
 
     let args;
-    if (act === "branch") args = ["branch", plan.name.trim(), sha];
+    if (multi) {
+      // The order is the caller's: cherry-picks oldest first, reverts newest
+      // first. One git command runs the whole sequence and leaves its own
+      // operation state behind when it stops on a conflict.
+      args = act === "cherry-pick" ? ["cherry-pick", ...shas] : ["revert", "--no-edit", ...shas];
+    } else if (act === "branch") args = ["branch", plan.name.trim(), sha];
     else if (act === "tag") args = ["tag", "--no-sign", plan.name.trim(), sha];
     else if (act === "merge") args = ["merge", "--no-edit", sha];
     else if (act === "reset") args = ["reset", `--${RESET_MODES.has(String(plan.mode)) ? plan.mode : "mixed"}`, sha];
@@ -1439,7 +1513,7 @@ export async function writeCommitAction(repo, action, plan = {}, isCurrent, open
       // to clean them up. State without a moved HEAD (a stop on conflicts,
       // half of a checkout or reset) proves nothing, and a branch or tag
       // cannot be told from HEAD at all: both stay "unknown".
-      const done = Boolean(changes && changes.conflictCount === 0 && (
+      const done = Boolean(!multi && changes && changes.conflictCount === 0 && (
         (act === "merge" || act === "cherry-pick" || act === "revert") ? moved
         : (act === "checkout" || act === "reset") ? head === sha && moved : false));
       if (done) return writeResult(act, "ok", "", changes);
@@ -1456,6 +1530,96 @@ export async function writeCommitAction(repo, action, plan = {}, isCurrent, open
       return writeResult(act, "conflict", message, changes, result.stderr);
     }
     return writeResult(act, "git-error", message, changes, result.stderr);
+  });
+}
+
+// ---- restore one file --------------------------------------------------------
+
+// Capture the content as well as HEAD/index: another edit can leave the
+// status letters unchanged. Ignored files are absent from readChanges but
+// Git can still overwrite them when restoring a path tracked in an old tree.
+export async function restoreFileState(repo, path, before = null) {
+  const changes = before ?? await readChanges(repo);
+  const fingerprint = (await worktreeState(repo, [path]))[path];
+  let dirty = changes.entries.some((entry) => entry.path === path);
+  if (!dirty && fingerprint !== null) {
+    const ignored = await git(repo.root, [...READ, LITERAL, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", path]);
+    if (ignored.code !== 0) throw new Error(gitMessage(ignored));
+    dirty = ignored.stdout.split("\0").includes(path);
+  }
+  return { review: changes.review, fingerprint, dirty };
+}
+
+/**
+ * Restores one file's working copy from a commit, serialized on the same
+ * queue as the other writes and guarded by the same review token. The
+ * commit and its copy of the path are rechecked inside the queue; a path
+ * with local changes (staged or unstaged) is refused as "dirty" unless the
+ * caller passes opts.force after asking.
+ * @param {{root: string, gitDir: string}} repo
+ * @param {object|null} reviewed the review token from readChanges
+ * @param {string} sha the commit to take the file from
+ * @param {string} path a repository-relative path
+ * @param {boolean|(() => boolean)} [isCurrent] false once the worktree is no longer shown
+ * @param {{force?: boolean, fingerprint?: string|null}} [opts]
+ * @returns {Promise<object>} WriteResult, as documented above.
+ */
+export async function writeRestoreFile(repo, reviewed, sha, path, isCurrent, opts = {}) {
+  const root = rootOf(repo);
+  gitDirOf(repo);
+  const current = currentCheck(isCurrent);
+  const act = "restore";
+
+  return enqueue(queueKey(repo), async () => {
+    if (!current()) {
+      return writeResult(act, "cancelled", "The worktree is no longer the selected one.", null);
+    }
+    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(String(sha ?? ""))) {
+      return writeResult(act, "invalid", "A full commit ID is required.", null);
+    }
+    if (!validPath(path)) {
+      return writeResult(act, "invalid", "A repository-relative path is required.", null);
+    }
+
+    let before;
+    try {
+      before = await readChanges(repo);
+    } catch (error) {
+      return writeResult(act, "git-error", error?.message ?? "Could not read the repository.", null);
+    }
+    // The review token covers the whole tree; the restored path itself may
+    // be clean, so only HEAD and the index are compared.
+    const stale = staleReason(repo, reviewed, before, []);
+    if (stale) return writeResult(act, "stale", stale, before);
+
+    // The commit must still exist exactly where the dialog saw it.
+    const target = await git(root, [...READ, "rev-parse", "--verify", "--quiet", `${sha}^{commit}`]);
+    if (target.code !== 0 || target.stdout.trim() !== sha) {
+      return writeResult(act, "stale", `Commit ${sha.slice(0, 8)} is no longer available. Open the row again.`, before);
+    }
+    // And it must still hold the path the person looked at.
+    const blob = await git(root, [...READ, "cat-file", "-t", `${sha}:${path}`]);
+    if (blob.code !== 0 || blob.stdout.trim() !== "blob") {
+      return writeResult(act, "stale", `${path} is not in ${sha.slice(0, 8)} anymore. Open the row again.`, before);
+    }
+    let state;
+    try { state = await restoreFileState(repo, path, before); }
+    catch (error) { return writeResult(act, "git-error", error?.message ?? "Could not review the file.", before); }
+    if ("fingerprint" in opts && opts.fingerprint !== state.fingerprint) {
+      return writeResult(act, "stale", `${path} changed since the dialog opened. Review it again.`, before);
+    }
+    if (state.dirty && !opts.force) {
+      return writeResult(act, "dirty", `${path} has local changes. Review it and restore with them overwritten.`, before);
+    }
+    if (!current()) {
+      return writeResult(act, "cancelled", "The worktree is no longer the selected one.", before);
+    }
+    const result = await git(root, [...READ, LITERAL, "restore", "--worktree", `--source=${sha}`, "--", path]);
+    const changes = await refresh(repo);
+    if (result.code === 0) {
+      return writeResult(act, "ok", `Restored ${path} from ${sha.slice(0, 8)}.`, changes);
+    }
+    return writeResult(act, "git-error", gitMessage(result), changes, result.stderr);
   });
 }
 
@@ -1580,7 +1744,7 @@ async function writeIgnores(repo, act, before, keys, current) {
  * @param {boolean|(() => boolean)} [isCurrent] false once the worktree is no longer shown
  * @returns {Promise<object>} WriteResult, as documented above.
  */
-export async function writeDiffLines(repo, reviewed, entry, action, patch, picked, isCurrent) {
+export async function writeDiffLines(repo, reviewed, entry, action, patch, picked, isCurrent, context) {
   const root = rootOf(repo);
   gitDirOf(repo);
   const act = String(action ?? "");
@@ -1618,7 +1782,7 @@ export async function writeDiffLines(repo, reviewed, entry, action, patch, picke
     // unless it is still exactly the one the person looked at.
     let fresh;
     try {
-      fresh = await changeDiff(repo, entry);
+      fresh = await changeDiff(repo, entry, { context });
     } catch (error) {
       return writeResult(act, "git-error", error?.message ?? "Could not read the diff.", before);
     }

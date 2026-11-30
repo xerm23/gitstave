@@ -2,7 +2,7 @@
 // worktree, the cached history and changes snapshots, the folder watches, and
 // the keyboard focus. Views under ui/ only draw what this object exposes.
 import { View, div, svg } from "gpui-kit";
-import { h_flex, v_flex, VirtualListScrollHandle, InputState, TextareaState, Input } from "gpui-base";
+import { h_flex, v_flex, ScrollHandle, VirtualListScrollHandle, InputState, TextareaState, Input } from "gpui-base";
 import {
   checking, closeOverlay, focused, nextCommand, notify, openOverlay, shared, setShared, panes, pickFolder, props, settings, spaces, run, commands,
   window as hostWindow,
@@ -11,10 +11,12 @@ import {
   resolveRepo, listWorktrees, historySnapshot, historyPage, commitDetails, commitDiff,
   compareDetails, compareDiff, commitAncestor, commitAvailable, rebaseRange, fileHistory,
 } from "../history.js";
-import { readChanges, changeDiff, writeChanges, writeDiffLines, writeCommitAction, worktreeState, headCommitMessage } from "../changes.js";
+import { readChanges, changeDiff, writeChanges, writeDiffLines, writeCommitAction, writeRestoreFile, worktreeState, headCommitMessage, restoreFileState } from "../changes.js";
 import { listStashes, createStash, applyStash, dropStash, stashRestriction, stashFiles, stashFileDiff } from "../stashes.js";
 import { runRemote } from "../git.js";
-import { openWithDefault, revealPaths, externalDiff } from "./outside.js";
+import { searchCommits } from "../search.js";
+import { remoteCommitUrl, saveCommitPatch, createWorktreeAt } from "../commit-extras.js";
+import { openWithDefault, openWebUrl, revealPaths, externalDiff } from "./outside.js";
 import { icon } from "./icons.js";
 import { WatchManager } from "../watch.js";
 import { renderMenu } from "./menu.js";
@@ -30,7 +32,7 @@ import { ROW, DETAIL_DIVIDER_H, DETAIL_MIN_H, GRAPH_MIN_ROWS, HISTORY_CHROME_H }
 import { renderChanges, DIFF_ROW, DIFF_BUTTON_RIGHT, DIFF_BUTTON_GAP, DIFF_BUTTON_H, DIFF_BUTTON_TOP_PAD } from "./changes-view.js";
 import { renderStashes } from "./stashes-view.js";
 import { renderFileHistory } from "./file-history-view.js";
-import { parseDiffRows, diffWidth, decorateDiffRows, decoPending } from "./diff-rows.js";
+import { parseDiffRows, diffWidth, decorateDiffRows, decoPending, sidePairIndex } from "./diff-rows.js";
 import { loadTheme, resolveTheme, appAppearance, refreshTheme } from "./theme.js";
 import { followFileIcons } from "./file-icons.js";
 
@@ -61,6 +63,13 @@ const MAX_PROCS_PER_S = 3;
 const CHANGES_PROCS = 1, DIFF_PROCS = 2, HISTORY_PROCS = 2;
 // Details load once the selection has rested this long.
 const DETAILS_REST_MS = 120;
+// A message, author, sha or path search runs once the query has rested this
+// long; a content search waits for Enter, since it walks every blob.
+const SEARCH_REST_MS = 350;
+// Search pages hold this many commits; paging re-reads with --skip.
+const SEARCH_PAGE = 50;
+// The diff context cycle the header's U button steps through.
+const DIFF_CONTEXTS = [3, 10, 25];
 const freshPace = () => ({ lastEvent: -Infinity, delay: CHANGE_DELAY_MS, lastStart: -Infinity, duration: 0, diff: false });
 
 const REF_ORDER = { detached: 0, branch: 0, tag: 1, remote: 2 };
@@ -108,6 +117,25 @@ function freshHistory() {
     // first selected commit, to the second. `compare` is the loaded range
     // between them; `compareKey` orders concurrent reads.
     pair: null, compare: null, compareKey: null, compareLoading: false, compareError: null,
+    // The files[] entry whose diff is open (the reread path for the options).
+    diffFile: null,
+    // The extended ctrl-click selection, by full commit id and in click
+    // order. Two marks are the pair; more are a batch for the row menu's
+    // cherry-pick and revert, with no comparison.
+    marks: new Set(),
+  };
+}
+
+// The History search: view-only state, never part of a cached snapshot and
+// cleared on worktree and repository switches. `branches` names the picked
+// scope (empty means HEAD); `results` is the flat, paged result list.
+function freshSearch() {
+  return {
+    text: "", mode: "message", pick: "s", branches: [],
+    modeOpen: false, branchesOpen: false,
+    active: false, results: null, selected: null,
+    loading: false,
+    error: null, timedOut: false, hasMore: false, nextOffset: 0,
   };
 }
 
@@ -339,6 +367,9 @@ export default class Gitstave extends View {
     this.lastPoll = Date.now(); this.wasVisible = true;
     this.missed = { changes: false, history: false, meta: false, stash: false };
     this.detailsSeq = 0; this.commitDiffSeq = 0; this.changeDiffSeq = 0; this.compareSeq = 0;
+    this.searchWait = 0;
+    this.searchRead = null;
+    this.searchPending = null;
     // The measured History content area (logical pixels, from the body's
     // on_size_change) with the split's own state: the user's preferred drawer
     // height and the press that owns a divider drag.
@@ -358,7 +389,7 @@ export default class Gitstave extends View {
       commitFiles: `gc-commit-files-${uid}`, commitDiff: `gc-commit-diff-${uid}`,
       compareFiles: `gc-compare-files-${uid}`,
       stashes: `gc-stashes-${uid}`, stashFiles: `gc-stash-files-${uid}`, stashDiff: `gc-stash-diff-${uid}`,
-      fileHistory: `gc-file-history-${uid}`,
+      fileHistory: `gc-file-history-${uid}`, search: `gc-search-${uid}`,
     };
     this.handle = cx.focus_handle();
     this.historyScroll = VirtualListScrollHandle.new();
@@ -371,6 +402,15 @@ export default class Gitstave extends View {
     this.stashFilesScroll = VirtualListScrollHandle.new();
     this.stashDiffScroll = VirtualListScrollHandle.new();
     this.fileHistoryScroll = VirtualListScrollHandle.new();
+    this.searchScroll = VirtualListScrollHandle.new();
+    // The right-click row menu's keyboard cursor and the two dialogs the new
+    // commit actions open: restoring one file from the commit, and creating a
+    // worktree at it. Both recheck the worktree, generation and rows they
+    // captured before writing.
+    this.rowMenuItem = null;
+    this.rowMenuScroll = ScrollHandle.new();
+    this.restoreAsk = null;
+    this.worktreeAsk = null;
     // The Stashes tab: read on entry and on stash events, never persisted —
     // an external command can renumber the stack underneath any cached list.
     this.stashes = freshStashes();
@@ -392,6 +432,17 @@ export default class Gitstave extends View {
     this.commitBody = TextareaState.new({ placeholder: "Description", rows: 2 });
     this.searchField = InputState.new({ placeholder: "Search files…" });
     this.stashMessage = InputState.new({ placeholder: "Optional stash message" });
+    // The History search field (`/` focuses it) and the diff-find strip's
+    // field. Both are view-only: never cached, cleared on switches.
+    this.commitSearch = InputState.new({ placeholder: "Search commits…" });
+    this.diffFindField = InputState.new({ placeholder: "Find in diff…" });
+    this.search = freshSearch();
+    this.commitSearchFocused = false;
+    this.diffFindFocused = false;
+    // The open diff's shared reading options: -w, -U<n> and the side-by-side
+    // layout. Whitespace and context re-read the open diff; side re-lays it.
+    this.diffOptions = { whitespace: false, context: 3, side: false };
+    this.diffFind = null;
     for (const field of [this.commitSubject, this.commitBody]) {
       field.on("focus", () => { this.inputFocused = true; });
       field.on("blur", () => { this.inputFocused = false; });
@@ -405,6 +456,20 @@ export default class Gitstave extends View {
       this.filesQuery = String(this.searchField.value() ?? "");
       cx.notify();
     });
+    // The History search: a message, author, sha or path search runs once the
+    // query rests; content walks every blob, so it waits for Enter. Enter
+    // runs any mode at once.
+    this.commitSearch.on("focus", () => { this.commitSearchFocused = true; this.inputFocused = true; });
+    this.commitSearch.on("blur", () => { this.commitSearchFocused = false; this.inputFocused = false; });
+    this.commitSearch.on("change", (_e, cx) => this.searchTextChanged(cx));
+    this.commitSearch.on("submit", (_e, cx) => this.runSearchNow(cx));
+    this.diffFindField.on("focus", () => { this.diffFindFocused = true; this.inputFocused = true; });
+    this.diffFindField.on("blur", () => { this.diffFindFocused = false; this.inputFocused = false; });
+    this.diffFindField.on("change", (_e, cx) => {
+      if (this.diffFind) { this.diffFind.query = String(this.diffFindField.value() ?? ""); this.diffFind.at = 0; }
+      cx.notify();
+    });
+    this.diffFindField.on("submit", (e, cx) => this.diffFindJump(e?.modifiers?.shift ? -1 : 1, cx));
     this.stashMessage.on("focus", () => { this.inputFocused = true; });
     this.stashMessage.on("blur", () => { this.inputFocused = false; });
     this.inputFocused = false;
@@ -472,6 +537,15 @@ export default class Gitstave extends View {
     this.amend = false;
     this.amendMessage = null;
     this.stashMessage.set_value("");
+    this.commitSearch.set_value("");
+    this.commitSearchFocused = false;
+    this.search = freshSearch();
+    this.diffFind = null;
+    this.diffFindField.set_value("");
+    this.diffFindFocused = false;
+    this.diffOptions = { whitespace: false, context: 3, side: false };
+    this.restoreAsk = null;
+    this.dismissWorktreeAsk();
     this.fileHistory = null;
     this.discardRowsAsk = null;
     this.stashAsk = null;
@@ -487,6 +561,7 @@ export default class Gitstave extends View {
 
   resetLoads() {
     this.rowMenu = null;
+    this.rowMenuItem = null;
     this.dismissCommitDialog();
     this.historyDrag = false;
     this.stashBusy = false; this.stashActionBusy = null; this.stashSeq++;
@@ -497,6 +572,10 @@ export default class Gitstave extends View {
     this.loading = { history: false, changes: false };
     this.detailsSeq++; this.detailsWait++; this.commitDiffSeq++; this.changeDiffSeq++; this.compareSeq++;
     this.changeDiffBusy = null; this.changeDiffAgain = false;
+    // A search read that was in flight when the repository moved is dropped
+    // by its generation check; its busy flag comes back here.
+    this.searchWait++;
+    this.searchPending = null;
   }
 
   // The folder Gitstave follows. Only a terminal says where the work is: a file
@@ -783,6 +862,7 @@ export default class Gitstave extends View {
       this.stashBusy = false; this.stashSeq++; this.stashesStale = true;
       if (this.stashes.loading) this.stashes = { ...this.stashes, loading: false };
     }
+
   }
 
   readable() {
@@ -794,6 +874,18 @@ export default class Gitstave extends View {
   // going.
   housekeeping(cx) {
     if (!this.closed) this.recoverStuckReads();
+    // Search has a 30 s budget. Give the host time to deliver its rejection,
+    // then release a read whose callback was interrupted by the runtime.
+    if (!this.closed && this.searchRead && Date.now() - this.searchRead.started > 35_000) {
+      const read = this.searchRead;
+      this.searchRead = null;
+      if (read.token === this.searchWait) {
+        Object.assign(this.search, { loading: false, timedOut: true, hasMore: false });
+        cx.notify();
+      }
+      if (this.searchPending === this.searchWait) this.scheduleSearch(cx, true);
+      this.searchPending = null;
+    }
     if (!this.readable()) return;
     if (this.moreWanted) this.askMore(cx);
     if (this.watch.started && !this.watch.healthy) {
@@ -928,13 +1020,16 @@ export default class Gitstave extends View {
         if (this.history.pair === pair && available.includes(false)) {
           const keep = ends[available.indexOf(true)];
           this.closeDetails();
-          if (keep) this.selectCommit(keep, cx);
+          if (keep) {
+      if (this.search.active) this.search.selected = keep;
+      this.selectCommit(keep, cx);
+    }
         }
       }
       this.metrics.firstRows = this.metrics.firstRows ?? (Date.now() - this.openAt);
       this.metrics.firstUsable = this.metrics.firstUsable ?? this.metrics.firstRows;
       putHistory(repo.commonDir || repo.gitDir, root, scope, this.historyCacheState());
-      patchHistorySelection(root, scope, { selected: this.history.selected, parent: this.history.parent });
+      if (!this.search.active) patchHistorySelection(root, scope, { selected: this.history.selected, parent: this.history.parent });
       this.readDrawer(cx);
       changed = true;
     } catch (e) {
@@ -994,11 +1089,15 @@ export default class Gitstave extends View {
   // A second switch before that keeps holding the same frame.
 
   holdHistory() {
-    const history = this.history;
+    const history = this.search.active
+      ? { ...freshHistory(), snapshot: this.history.snapshot, commits: this.history.commits,
+        rows: this.history.rows, width: this.history.width, loaded: this.history.loaded,
+        nextLanes: this.history.nextLanes, nextOffset: this.history.nextOffset, hasMore: this.history.hasMore }
+      : this.history;
     if (!history.commits.length) return;
     const common = history.snapshot?.commonDir ?? this.repo?.commonDir, top = this.historyTop();
     if (common) this.historyTops.set(this.topKey(common), top?.hash ?? null);
-    this.heldHistory = { history, scope: this.scope, pane: this.pane, common, root: this.repo?.root, top };
+    this.heldHistory = { history, scope: this.scope, pane: this.search.active ? "list" : this.pane, common, root: this.repo?.root, top };
   }
 
   topKey(common) { return `${norm(common).toLowerCase()}|${this.scope}`; }
@@ -1048,6 +1147,7 @@ export default class Gitstave extends View {
     const held = this.heldHistory, h = this.history;
     if (!held) return;
     this.heldHistory = null;
+    if (this.search.active) { this.keepHistoryTop(held.top); return; }
     const old = held.history, has = (sha) => this.historyIndex(sha) >= 0;
     if (this.heldFrom(h.snapshot, held)) {
       const ends = old.pair ? [old.pair.from, old.pair.to].filter(Boolean) : [old.selected];
@@ -1094,6 +1194,7 @@ export default class Gitstave extends View {
 
   setScope(scope, cx) {
     if (scope === this.scope) { cx.notify(); return; }
+    if (this.search.active || this.search.text) this.clearSearch(cx);
     this.saveHistorySelection();
     this.holdHistory();
     this.scope = scope;
@@ -1138,7 +1239,7 @@ export default class Gitstave extends View {
     return {
       snapshot: h.snapshot, commits: h.commits, rows: h.rows, width: h.width,
       nextLanes: h.nextLanes, nextOffset: h.nextOffset, hasMore: h.hasMore,
-      selected: h.selected, parent: h.parent,
+      selected: this.search.active ? null : h.selected, parent: this.search.active ? null : h.parent,
     };
   }
 
@@ -1148,7 +1249,13 @@ export default class Gitstave extends View {
   // there once wedged the whole pagination path. `pumpMore`, the poll task and
   // the keyboard paths below are the legal places that act on the flag.
   requestMore() {
-    if (this.closed || !this.history.hasMore) return;
+    if (this.closed) return;
+    // The search results page through the same intent flag.
+    if (this.search.active && this.view === "history") {
+      if (this.search.results && this.search.hasMore) this.moreWanted = true;
+      return;
+    }
+    if (!this.history.hasMore) return;
     this.moreWanted = true;
   }
 
@@ -1212,6 +1319,15 @@ export default class Gitstave extends View {
 
   askMore(cx) {
     if (this.closed) return;
+    // Search results page through the same latch: one fetch at a time,
+    // deduplicated by the offset it would read.
+    if (this.search.active && this.view === "history") {
+      if (!this.search.hasMore) { this.moreWanted = false; return; }
+      this.moreWanted = false;
+      if (this.searchRead || this.search.loading) return;
+      cx.spawn(async (cx) => this.loadSearch(cx, true));
+      return;
+    }
     if (!this.history.hasMore) { this.moreWanted = false; return; }
     // In-flight work is deduplicated by `moreBusy` alone; `moreAsked` is only a
     // duplicate-request latch for the offset that is currently being loaded and
@@ -1288,6 +1404,198 @@ export default class Gitstave extends View {
     }
   }
 
+  // ---- history search ---------------------------------------------------
+
+  // A new query invalidates its pages and drawer immediately. The running
+  // read owns a separate latch, so clearing the field or switching worktrees
+  // cannot start another Git search before it settles.
+  invalidateSearch(cx, immediate = false) {
+    this.searchWait++;
+    this.searchPending = null;
+    if (this.search.selected) this.closeDetails();
+    this.rowMenu = null;
+    Object.assign(this.search, {
+      active: false, results: null, selected: null, loading: false,
+      error: null, timedOut: false, hasMore: false, nextOffset: 0,
+    });
+    if (this.search.mode !== "content") this.scheduleSearch(cx, immediate);
+    cx.notify();
+  }
+
+  searchTextChanged(cx) {
+    const text = String(this.commitSearch.value() ?? "");
+    if (text === this.search.text) return;
+    this.search.text = text;
+    this.invalidateSearch(cx);
+  }
+
+  runSearchNow(cx) {
+    this.searchTextChanged(cx);
+    this.scheduleSearch(cx, true);
+  }
+
+  scheduleSearch(cx, immediate = false) {
+    const s = this.search;
+    if (!this.readable() || !(s.mode === "content" || s.mode === "path" ? s.text : s.text.trim())) return;
+    if (this.searchRead?.token === this.searchWait && !this.searchRead.more) return;
+    const token = ++this.searchWait;
+    const start = (cx) => {
+      if (this.closed || token !== this.searchWait) return;
+      cx.spawn(async (cx) => {
+        if (token === this.searchWait) await this.loadSearch(cx);
+      });
+    };
+    if (immediate) start(cx);
+    else cx.timer.after(SEARCH_REST_MS, start);
+  }
+
+  clearSearch(cx) {
+    this.searchWait++;
+    this.searchPending = null;
+    if (this.search.selected) this.closeDetails();
+    this.commitSearch.set_value("");
+    this.search = freshSearch();
+    this.rowMenu = null;
+    this.handle.focus();
+    cx.notify();
+  }
+
+  async loadSearch(cx, more = false) {
+    if (!this.readable()) return;
+    if (this.searchRead) {
+      if (!more) this.searchPending = this.searchWait;
+      return;
+    }
+    if (more && !this.search.hasMore) return;
+    const repo = this.repo, gen = this.gen, root = repo.root;
+    const token = this.searchWait;
+    const read = { token, more, started: Date.now() };
+    const current = () => this.searchRead === read && this.current(gen, root) && token === this.searchWait;
+    const s = this.search;
+    const query = { mode: s.mode, text: s.text, pick: s.pick, refs: s.branches };
+    const offset = more ? s.nextOffset : 0;
+    this.searchRead = read;
+    if (!more) {
+      this.closeDetails();
+      Object.assign(s, { active: true, loading: true, results: null, selected: null,
+        error: null, timedOut: false, hasMore: false, nextOffset: 0 });
+      try { this.searchScroll.scroll_to_item(0, "top"); } catch {}
+    }
+    cx.notify();
+    try {
+      const page = await searchCommits(repo, query, { offset, pageSize: SEARCH_PAGE });
+      if (!current()) return;
+      const previous = more ? s.results : [];
+      const seen = new Set(previous.map((c) => c.hash));
+      s.results = [...previous, ...page.commits.filter((c) => !seen.has(c.hash))];
+      s.hasMore = Boolean(page.hasMore && page.nextOffset > offset);
+      s.nextOffset = page.nextOffset;
+    } catch (e) {
+      if (!current()) return;
+      const message = String(e?.message ?? e);
+      s.timedOut = /timeout|timed out|ETIMEDOUT/i.test(message);
+      s.error = s.timedOut ? null : message;
+      s.hasMore = false;
+    } finally {
+      if (this.searchRead !== read) return;
+      const same = current();
+      this.searchRead = null;
+      if (same) {
+        s.loading = false;
+        cx.notify();
+      }
+      if (this.searchPending === this.searchWait) {
+        this.searchPending = null;
+        if (!same) this.scheduleSearch(cx, true);
+      }
+    }
+  }
+
+  searchRowClicked(key, cx) {
+    if (key === "__more") { this.askMore(cx); return; }
+    if (!(this.search.results ?? []).some((c) => c.hash === key)) return;
+    const mods = this.lastMods;
+    this.lastMods = null;
+    if (mods?.control || mods?.platform) {
+      this.controlCommitClicked(key, cx);
+      return;
+    }
+    this.search.selected = key;
+    // The drawer follows the picked result as a plain single selection.
+    this.clearPairState();
+    this.history.selected = key;
+    this.history.parent = null;
+    this.history.details = null; this.history.detailsKey = null;
+    this.history.diff = null; this.history.diffKey = null; this.history.diffFile = null;
+    if (this.historyOnePane()) this.pane = "detail";
+    this.handle.focus();
+    this.scheduleDetails(cx, true);
+    cx.notify();
+  }
+
+  searchIndex(hash = this.search.selected) {
+    if (!hash) return -1;
+    return (this.search.results ?? []).findIndex((c) => c.hash === hash);
+  }
+
+  moveSearch(delta, cx) {
+    const results = this.search.results ?? [];
+    if (!results.length) return;
+    let index = this.searchIndex();
+    if (index < 0) index = delta > 0 ? -1 : 0;
+    index = Math.max(0, Math.min(results.length - 1, index + delta));
+    this.lastMods = null;
+    this.searchRowClicked(results[index].hash, cx);
+    try { this.searchScroll.scroll_to_item(index, "center"); } catch {}
+    if (this.search.hasMore && index >= results.length - 2) this.askMore(cx);
+  }
+
+  // The branches the scope picker offers: the snapshot's local branches, with
+  // the current one first. A detached HEAD offers no names, and the search
+  // runs over HEAD itself.
+  searchBranchOptions() {
+    const refs = (this.history.snapshot?.refs ?? []).filter((ref) => ref.kind === "branch");
+    const current = this.repo?.branch;
+    const names = [...new Set([...(current ? [current] : []), ...refs.map((ref) => ref.name)])];
+    return names;
+  }
+
+  toggleSearchModePanel(cx) {
+    this.search.modeOpen = !this.search.modeOpen;
+    this.search.branchesOpen = false;
+    cx.notify();
+  }
+
+  toggleSearchBranchPanel(cx) {
+    this.search.branchesOpen = !this.search.branchesOpen;
+    this.search.modeOpen = false;
+    cx.notify();
+  }
+
+  setSearchMode(mode, cx) {
+    if (!["message", "author", "sha", "path", "content"].includes(mode)) return;
+    this.search.modeOpen = false;
+    if (this.search.mode === mode) { cx.notify(); return; }
+    this.search.mode = mode;
+    this.invalidateSearch(cx, true);
+  }
+
+  setSearchPick(pick, cx) {
+    if (this.search.pick === pick) return;
+    this.search.pick = pick === "g" ? "g" : "s";
+    this.invalidateSearch(cx);
+  }
+
+  toggleSearchBranch(name, cx) {
+    if (typeof name !== "string" || !name) return;
+    const branches = [...(this.search.branches ?? [])];
+    const at = branches.indexOf(name);
+    if (at >= 0) branches.splice(at, 1);
+    else branches.push(name);
+    this.search.branches = branches;
+    this.invalidateSearch(cx, true);
+  }
+
   commitHashAt(index) { return this.history.commits[index]?.hash ?? null; }
 
   historyIndex(hash = this.history.selected) {
@@ -1316,62 +1624,51 @@ export default class Gitstave extends View {
     this.selectCommit(key, cx);
   }
 
-  // Ctrl+click builds the ordered comparison pair. With no pair yet the first
-  // pick becomes From (and in a one-pane layout the graph stays visible);
-  // the second completes the pair and opens the comparison. Ctrl+clicking
-  // either end of a pair removes it; a third row replaces the second pick.
+  // Ctrl+click builds the comparison pair, and extends it: the marked rows
+  // are an ordered selection. With no marks yet the click bootstraps the same
+  // way it always did — the already selected row becomes From — and the first
+  // two marks are the pair; a third mark extends the batch for the row menu's
+  // cherry-pick and revert instead of replacing the second pick. Ctrl+click a
+  // marked row unmarks it.
   controlCommitClicked(hash, cx) {
     const h = this.history;
-    if (this.historyIndex(hash) < 0) return;
-    const pair = h.pair;
-    if (pair?.to) {
-      if (hash === pair.from) {
-        h.pair = { from: pair.to, to: null };
-        this.resetCompareState();
-        this.selectCommit(pair.to, cx, { immediate: false, keepPair: true });
-        return;
-      }
-      if (hash === pair.to) {
-        h.pair = { from: pair.from, to: null };
-        this.resetCompareState();
-        this.selectCommit(pair.from, cx, { immediate: false, keepPair: true });
-        return;
-      }
-      h.pair = { from: pair.from, to: hash };
-      h.selected = hash;
-      this.openComparison(cx);
-      return;
-    }
-    if (pair?.from) {
-      if (hash === pair.from) {
-        // Ctrl+click the only pick: the comparison is cancelled entirely.
-        this.clearPairState();
-        this.closeDetails();
-        cx.notify();
-        return;
-      }
-      h.pair = { from: pair.from, to: hash };
-      h.selected = hash;
-      this.openComparison(cx);
-      return;
-    }
-    if (hash === h.selected) {
+    if ((this.search.active ? this.searchIndex(hash) : this.historyIndex(hash)) < 0) return;
+    if (!(h.marks instanceof Set)) h.marks = new Set();
+    const marks = h.marks;
+    // The plain selection counts as the first mark when a mark is added to
+    // it, so a selected row plus one ctrl-click is still a comparison.
+    if (!marks.size && h.selected && h.selected !== hash) marks.add(h.selected);
+    if (marks.has(hash)) marks.delete(hash);
+    else marks.add(hash);
+    const picked = [...marks];
+    if (this.search.active) this.search.selected = picked.includes(hash) ? hash : picked.at(-1) ?? null;
+    if (!picked.length) {
+      // The only mark was removed: back to a plain selection of nothing.
       this.closeDetails();
       cx.notify();
       return;
     }
-    if (h.selected) {
-      h.pair = { from: h.selected, to: hash };
-      h.selected = hash;
+    if (picked.length === 1) {
+      // The pair's From, kept visible in one-pane layouts.
+      h.pair = { from: picked[0], to: null };
+      this.resetCompareState();
+      h.selected = picked[0];
+      this.saveHistorySelection();
+      this.scheduleDetails(cx, true);
+      cx.notify();
+      return;
+    }
+    if (picked.length === 2) {
+      // The ordered pair: click order is From then To.
+      h.pair = { from: picked[0], to: picked[1] };
+      h.selected = picked[1];
       this.openComparison(cx);
       return;
     }
-    // No selection: the first pick, kept visible in one-pane layouts.
-    h.pair = { from: hash, to: null };
-    h.selected = hash;
-    this.saveHistorySelection();
-    this.scheduleDetails(cx, true);
-    cx.notify();
+    // Three or more: a batch for the row menu, with no comparison.
+    h.pair = null;
+    this.resetCompareState();
+    this.selectCommit(this.search.selected ?? (marks.has(hash) ? hash : picked.at(-1)), cx, { keepPair: true });
   }
 
   resetCompareState() {
@@ -1382,6 +1679,7 @@ export default class Gitstave extends View {
   clearPairState() {
     this.compareSeq++;
     this.history.pair = null;
+    if (this.history.marks instanceof Set) this.history.marks.clear();
     this.resetCompareState();
   }
 
@@ -1437,13 +1735,14 @@ export default class Gitstave extends View {
     if (file) this.openCompareDiff(cx, file);
   }
 
-  openCompareDiff(cx, file) {
+  openCompareDiff(cx, file, opts = {}) {
     const repo = this.repo, pair = this.history.pair;
     if (!repo || !pair?.from || !pair.to || !file) return;
     const key = `${pair.from}|${pair.to}|${file.path}`;
-    if (this.history.diffKey === key && this.history.diff) return;
+    if (this.history.diffKey === key && this.history.diff && !opts.force) return;
     const old = this.history.diff;
     this.history.diffKey = key;
+    this.history.diffFile = file;
     this.history.diff = old?.path === file.path ? { ...old, loading: true } : { path: file.path, rows: [], loading: true, add: 0, del: 0 };
     this.history.diffLoading = true;
     const gen = this.gen, root = repo.root, seq = ++this.commitDiffSeq;
@@ -1452,7 +1751,8 @@ export default class Gitstave extends View {
     cx.spawn(async (cx) => {
       const started = Date.now();
       try {
-        const diff = await compareDiff(repo, pair.from, pair.to, file);
+        const diff = await compareDiff(repo, pair.from, pair.to, file,
+          { ignoreWhitespace: this.diffOptions.whitespace, context: this.diffOptions.context });
         if (!this.current(gen, root) || this.commitDiffSeq !== seq || this.history.diffKey !== key) return;
         this.history.diff = { ...diff, width: diffWidth(diff.rows ?? []) };
         this.history.diffLoading = false;
@@ -1483,8 +1783,10 @@ export default class Gitstave extends View {
     if (!hash) return;
     if (!opts.keepPair) this.clearPairState();
     const index = this.historyIndex(hash);
+    if (this.search.active) this.search.selected = hash;
     if (this.history.selected !== hash) {
       this.history.selected = hash;
+      this.history.restoreFrom = null;
       this.history.parent = null;
       this.history.details = null;
       this.history.detailsKey = null;
@@ -1562,17 +1864,75 @@ export default class Gitstave extends View {
 
   commitFileClicked(key, cx) {
     const file = this.history.details?.files?.find((f) => f.path === key);
-    if (file) this.openCommitDiff(cx, file);
+    if (!file) return;
+    if (this.history.restoreFrom === this.history.selected) this.restoreFileClicked(key, cx);
+    else this.openCommitDiff(cx, file);
   }
 
-  openCommitDiff(cx, file) {
+  toggleRestoreFiles(cx) {
+    const h = this.history;
+    h.restoreFrom = h.restoreFrom === h.selected ? null : h.selected;
+    cx.notify();
+  }
+
+  // A right-click on a drawer file opens the restore dialog; the write is
+  // the queued, stale-checked restore behind it.
+  restoreFileClicked(key, cx) {
+    if (this.checkingMode || this.menuMode || !this.repo || this.rowAsk || this.worktreeAsk) return;
+    const file = this.history.details?.files?.find((f) => f.path === key);
+    if (file) this.openRestoreFileAsk(file, cx);
+  }
+
+  // The drawer's host button: the remote URL is read on demand, the way the
+  // row menu reads it while it opens.
+  openDetailHost(cx) {
+    const repo = this.repo, hash = this.history.selected, gen = this.gen;
+    if (!repo || !hash) return;
+    this.lastMessage = "Reading the remote…";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      let info = null;
+      try { info = await remoteCommitUrl(repo, hash); } catch { info = null; }
+      if (!this.current(gen, repo.root)) return;
+      if (info === null) this.lastMessage = "No Git remote is configured.";
+      else if (!info.url) this.lastMessage = `The remote ${info.remote} is not on GitHub or GitLab.`;
+      else {
+        this.lastMessage = `Opening ${info.url}…`;
+        cx.notify();
+        const error = await openWebUrl(info.url);
+        if (!this.current(gen, repo.root)) return;
+        this.lastMessage = error ?? `Opened ${info.url}.`;
+      }
+      cx.notify();
+    });
+  }
+
+  // The drawer's patch and worktree buttons reuse the menu actions' paths,
+  // with the drawer's commit and the state on screen.
+  detailPatch(cx) {
+    const hash = this.history.selected;
+    if (!this.repo || !hash) return;
+    this.saveCommitPatchAction({ gen: this.gen, root: this.repo.root, hash, short: shortSha(hash) }, cx);
+  }
+
+  detailWorktree(cx) {
+    const hash = this.history.selected;
+    if (!this.repo || !hash) return;
+    this.openWorktreeAsk({
+      gen: this.gen, root: this.repo.root, hash, short: shortSha(hash),
+      subject: this.history.details?.subject ?? "",
+    }, cx);
+  }
+
+  openCommitDiff(cx, file, opts = {}) {
     const repo = this.repo, sha = this.history.selected;
     if (!repo || !sha || !file) return;
     const parent = this.history.details?.parent ?? this.history.parent ?? null;
     const key = `${sha}|${parent ?? ""}|${file.path}`;
-    if (this.history.diffKey === key && this.history.diff) return;
+    if (this.history.diffKey === key && this.history.diff && !opts.force) return;
     const old = this.history.diff;
     this.history.diffKey = key;
+    this.history.diffFile = file;
     this.history.diff = old?.path === file.path ? { ...old, loading: true } : { path: file.path, rows: [], loading: true, add: 0, del: 0 };
     this.history.diffLoading = true;
     const gen = this.gen, root = repo.root, seq = ++this.commitDiffSeq;
@@ -1583,7 +1943,10 @@ export default class Gitstave extends View {
       try {
         // The parents commitDetails read for this very commit spare a git round.
         const known = this.history.details?.sha === sha ? this.history.details.parents : null;
-        const diff = await commitDiff(repo, sha, parent, file, known ? { parents: known.map((p) => p.sha) } : {});
+        const diff = await commitDiff(repo, sha, parent, file, {
+          ...(known ? { parents: known.map((p) => p.sha) } : {}),
+          ignoreWhitespace: this.diffOptions.whitespace, context: this.diffOptions.context,
+        });
         if (!this.current(gen, root) || this.commitDiffSeq !== seq || this.history.diffKey !== key) return;
         this.history.diff = { ...diff, width: diffWidth(diff.rows ?? []) };
         this.history.diffLoading = false;
@@ -1601,11 +1964,14 @@ export default class Gitstave extends View {
   }
 
   closeCommitDiff() {
-    this.history.diff = null; this.history.diffKey = null; this.history.diffLoading = false;
+    this.diffSelect = null; this.diffDrag = null;
+    this.history.diff = null; this.history.diffKey = null; this.history.diffLoading = false; this.history.diffFile = null;
     if (this.historyOnePane()) this.pane = "detail";
   }
 
   closeDetails() {
+    this.search.selected = null;
+    this.history.restoreFrom = null;
     this.history.parent = null; this.history.selected = null; this.history.details = null; this.history.detailsKey = null;
     this.history.diff = null; this.history.diffKey = null;
     this.clearPairState();
@@ -1678,22 +2044,31 @@ export default class Gitstave extends View {
 
   // The row event supplies its full ID, then the bubbling press on the
   // History body positions the popup in the same coordinates it is drawn in.
+  // A row of the search results opens the same menu: its commit is looked up
+  // wherever the list on screen holds it.
   openHistoryRowMenu(key, _event, cx) {
     if (this.checkingMode || !this.repo || this.rowAsk) return;
     this.rowMenu = null;
-    const index = this.historyIndex(key);
-    const commit = this.history.commits[index];
+    const commit = this.commitOf(key);
     if (!commit) { cx.notify(); return; }
     this.handle.focus();
     const repo = this.repo;
     const sources = (commit.refs ?? []).filter((ref) => ref.kind === "remote"
       || (ref.kind === "branch" && ref.name !== repo.branch));
+    // An extended selection that includes this row acts as the batch for
+    // cherry-pick and revert; its order is the graph's, not the click order.
+    const marks = this.history.marks instanceof Set && this.history.marks.has(key) && this.history.marks.size > 1
+      ? this.orderedMarks() : null;
+    this.rowMenuItem = null;
+    this.rowMenuScroll.scroll_to_item(0);
     this.rowMenu = {
       sources, hash: commit.hash, short: commit.short ?? commit.hash.slice(0, 8), subject: commit.subject,
       parents: commit.parents ?? [], merge: commit.parents.length > 1,
       gen: this.gen, root: this.repo.root,
       head: this.repo.head ?? null, branch: this.repo.branch ?? null,
       rebaseCheck: Boolean(this.repo.head), canRebase: false,
+      hostInfo: undefined,
+      marks, markCommits: marks ? marks.map((sha) => this.commitOf(sha)).filter(Boolean) : null,
       anchor: { left: 4, top: 4 },
     };
     cx.notify();
@@ -1711,6 +2086,59 @@ export default class Gitstave extends View {
         }
       });
     }
+    // The host item needs the remote's web URL: one read, and the item says
+    // which remote it would open.
+    if (!marks) {
+      cx.spawn(async (cx) => {
+        let info = null;
+        try { info = await remoteCommitUrl(repo, commit.hash); } catch { info = null; }
+        if (this.rowMenu === menu) {
+          menu.hostInfo = info;
+          cx.notify();
+        }
+      });
+    }
+  }
+
+  // A commit by hash from whichever list is on screen: the graph's loaded
+  // pages, or the search results.
+  commitOf(hash) {
+    const searchIndex = this.search.active ? this.searchIndex(hash) : -1;
+    if (searchIndex >= 0) return this.search.results[searchIndex];
+    const index = this.historyIndex(hash);
+    return index >= 0 ? this.history.commits[index] : null;
+  }
+
+  // The extended selection in graph order (newest first, the way the list
+  // shows it): cherry-pick wants the reverse of this, revert exactly this.
+  orderedMarks() {
+    if (!(this.history.marks instanceof Set)) return [];
+    return [...this.history.marks]
+      .map((hash) => ({ hash, index: this.search.active ? this.searchIndex(hash) : this.historyIndex(hash) }))
+      .filter((x) => x.index >= 0)
+      .sort((a, b) => a.index - b.index)
+      .map((x) => x.hash);
+  }
+
+  // The keyboard path to the row menu: the host's context-menu key (or
+  // Shift+F10) opens it on the selected row — the graph's or a search
+  // result's — anchored at that row's place in the list.
+  openHistoryRowMenuForKeyboard(cx) {
+    const hash = this.view === "history" && this.search.active
+      ? this.search.selected : this.history.selected;
+    if (!hash || (this.heldHistory && !this.search.active) || this.history.diff) return;
+    this.pane = "list";
+    this.openHistoryRowMenu(hash, null, cx);
+    if (!this.rowMenu) return;
+    const index = this.search.active ? this.searchIndex(hash) : this.historyIndex(hash);
+    const scroll = this.search.active ? this.searchScroll : this.historyScroll;
+    let top = (this.search.active ? 30 : HISTORY_CHROME_H) + Math.max(0, index) * ROW;
+    try { top -= scroll.offset().y; } catch {}
+    const height = Number(this.historyViewport?.height);
+    if (Number.isFinite(height) && height > 0) top = Math.max(4, Math.min(top, height - 250));
+    else top = Math.max(4, top);
+    this.rowMenu.anchor = { left: 8, top: Math.max(4, top) };
+    cx.notify();
   }
 
   positionRowMenu(event, cx) {
@@ -1728,9 +2156,15 @@ export default class Gitstave extends View {
   // only when a different local or remote-tracking ref names this commit;
   // rebase is inert until the ancestry read says the commit is a proper
   // ancestor of the tip (or the host cannot launch the editor's terminal).
+  // An extended selection changes cherry-pick and revert into their batch
+  // forms, ordered the way git needs them; the copy, host, patch and
+  // worktree items stay about the row that was clicked.
   rowMenuItems() {
     const m = this.rowMenu;
     if (!m) return [];
+    const marks = m.marks ?? null;
+    const marked = marks?.length ?? 0;
+    const hasMerge = Boolean(m.markCommits?.some((c) => (c.parents ?? []).length > 1));
     const groups = [[
       { id: "branch", label: "New branch…", glyph: "branch" },
       { id: "tag", label: "New tag…", glyph: "tag" },
@@ -1744,11 +2178,64 @@ export default class Gitstave extends View {
       { id: "reset", label: "Reset to here…", glyph: "back", danger: true },
     ]);
     groups.push([
-      { id: "cherry", label: "Cherry pick commit…", glyph: "commit" },
-      { id: "checkout", label: "Checkout commit…", glyph: "check" },
-      { id: "revert", label: "Revert commit…", glyph: "trash", danger: true },
+      {
+        id: "cherry",
+        label: marked > 1 ? `Cherry pick ${marked} commits…` : "Cherry pick commit…",
+        glyph: "commit",
+        disabled: marked > 1 && hasMerge,
+      },
+      { id: "checkout", label: "Checkout commit…", glyph: "check", disabled: marked > 1 },
+      {
+        id: "revert",
+        label: marked > 1 ? `Revert ${marked} commits…` : "Revert commit…",
+        glyph: "trash", danger: true,
+        disabled: marked > 1 && hasMerge,
+      },
+    ]);
+    if (marked > 1 && hasMerge) {
+      groups[groups.length - 1].push({
+        id: "merge-note", label: "The selection holds a merge; pick it on its own.",
+        disabled: true, note: true,
+      });
+    }
+    // Copy, host and the two filesystem actions are about the clicked row.
+    const host = m.hostInfo;
+    groups.push([
+      { id: "copysha", label: "Copy SHA", glyph: "commit" },
+      { id: "copysubject", label: "Copy subject", glyph: "tag" },
+      { id: "copymessage", label: "Copy message", glyph: "file" },
+    ]);
+    groups.push([
+      {
+        id: "host",
+        label: host?.url ? `Open on ${host.host ?? "the host"}` : "Open on host",
+        glyph: "cloud",
+        disabled: !host?.url,
+        hint: host?.url ? null : host ? "not GitHub or GitLab" : host === null ? "no remote" : "reading…",
+      },
+      { id: "restore", label: "Restore a file…", glyph: "file" },
+      { id: "patch", label: "Save as patch", glyph: "file" },
+      { id: "worktree", label: "Create worktree here…", glyph: "folder" },
     ]);
     return groups;
+  }
+
+  // The menu's keyboard cursor walks the enabled items, the way the Changes
+  // popup does; the view highlights whichever item this names.
+  rowMenuActiveItem() {
+    const items = this.rowMenuItems().flat().filter((item) => !item.disabled && !item.note);
+    return items.find((item) => item.id === this.rowMenuItem) ?? items[0] ?? null;
+  }
+
+  moveRowMenu(delta, cx) {
+    const rows = this.rowMenuItems().flatMap((group, i) => i ? [null, ...group] : group);
+    const items = rows.filter((item) => item && !item.disabled && !item.note);
+    if (!items.length) return;
+    const index = Math.max(0, items.findIndex((item) => item.id === this.rowMenuItem));
+    const next = items[(index + delta + items.length) % items.length];
+    this.rowMenuItem = next.id;
+    this.rowMenuScroll.scroll_to_item(rows.indexOf(next));
+    cx.notify();
   }
 
   // Only a host that can start a terminal may take the interactive rebase.
@@ -1773,6 +2260,31 @@ export default class Gitstave extends View {
       merge: m.merge,
       error: null, busy: false, conflicted: false,
     };
+    if (id === "copysha" || id === "copysubject" || id === "copymessage") {
+      this.copyCommitField(cx, id.slice(4), m.hash);
+      return;
+    }
+    if (id === "restore") {
+      this.selectCommit(m.hash, cx);
+      this.history.restoreFrom = m.hash;
+      cx.notify();
+      return;
+    }
+    if (id === "host") { this.openCommitOnHost(m, cx); return; }
+    if (id === "patch") { this.saveCommitPatchAction(m, cx); return; }
+    if (id === "worktree") { this.openWorktreeAsk(m, cx); return; }
+    // A batch of commits: the ordered list the write takes, cherry-picks
+    // oldest first and reverts newest first.
+    if ((id === "cherry" || id === "revert") && m.marks?.length > 1) {
+      const shas = id === "cherry" ? [...m.marks].reverse() : [...m.marks];
+      this.rowAsk = {
+        ...base, shas,
+        commits: (m.markCommits ?? []).slice()
+          .sort((a, b) => shas.indexOf(a.hash) - shas.indexOf(b.hash)),
+      };
+      cx.notify();
+      return;
+    }
     if (id === "branch" || id === "tag") {
       this.rowInput = InputState.new({ placeholder: id === "branch" ? "Branch name" : "Tag name" });
       this.rowInput.on("submit", (_e, eventCx) => this.commitAskExec(eventCx));
@@ -1825,7 +2337,7 @@ export default class Gitstave extends View {
     const ask = this.rowAsk;
     if (!ask || ask.busy || ask.conflicted) return;
     if (ask.kind === "reset" && ask.mode === "hard" && !ask.hardAsk) return;
-    if ((ask.kind === "cherry" || ask.kind === "revert") && ask.merge && !ask.mainline) return;
+    if ((ask.kind === "cherry" || ask.kind === "revert") && !ask.shas && ask.merge && !ask.mainline) return;
     const repo = this.repo;
     if (!repo) return;
     if (!this.current(ask.gen, ask.root)) {
@@ -1839,6 +2351,7 @@ export default class Gitstave extends View {
       return;
     }
     const plan = { sha: ask.hash, head: ask.head, branch: ask.branch };
+    if (ask.shas) plan.shas = ask.shas;
     if (ask.kind === "branch" || ask.kind === "tag") {
       const name = String(this.rowInput?.value() ?? "").trim();
       if (!name) { ask.error = "Enter a name."; cx.notify(); return; }
@@ -1885,9 +2398,9 @@ export default class Gitstave extends View {
           tag: `Tagged ${plan.name} at ${ask.short}.`,
           merge: `Merged ${plan.ref ?? ask.short} into ${ask.branch ?? "HEAD"}.`,
           reset: `Reset ${ask.branch ?? "HEAD"} to ${ask.short} (--${plan.mode}).`,
-          "cherry-pick": `Cherry-picked ${ask.short}.`,
+          "cherry-pick": ask.shas ? `Cherry-picked ${ask.shas.length} commits, oldest first.` : `Cherry-picked ${ask.short}.`,
           checkout: `Checked out ${ask.short} (detached HEAD).`,
-          revert: `Reverted ${ask.short}.`,
+          revert: ask.shas ? `Reverted ${ask.shas.length} commits, newest first.` : `Reverted ${ask.short}.`,
         })[action] ?? "Done.");
       } else if (result?.code === "conflict") {
         // Git stopped on conflicts and left its operation state behind: say
@@ -1911,10 +2424,242 @@ export default class Gitstave extends View {
     });
   }
 
+  // ---- the commit actions' dialogs and one-shot runs -------------------
+
+  // The drawer's copy buttons and the menu's copy items share this. `field`
+  // picks what lands on the clipboard; the message read runs async.
+  copyCommitField(cx, field, hash = this.history.selected) {
+    if (!hash) return;
+    if (field === "sha" || field === "subject") {
+      const text = field === "sha" ? hash : this.commitOf(hash)?.subject ?? this.history.details?.subject ?? "";
+      cx.write_to_clipboard(text);
+      this.lastMessage = field === "sha" ? `Copied ${hash}.` : "Copied the subject.";
+      cx.notify();
+      return;
+    }
+    const repo = this.repo, gen = this.gen, root = repo?.root;
+    this.lastMessage = "Reading the commit message…";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const message = repo ? await headCommitMessage({ ...repo, head: hash }, { raw: true }).catch(() => null) : null;
+      if (!root || !this.current(gen, root)) return;
+      if (message === null) this.lastMessage = "Could not read the commit message.";
+      else {
+        cx.write_to_clipboard(message);
+        this.lastMessage = "Copied the commit message.";
+      }
+      cx.notify();
+    });
+  }
+
+  // Open on the host: the menu captured the remote's web URL when it opened,
+  // so this only rechecks the worktree and hands the URL to the platform
+  // opener (a URL is a path the default application opens in the browser).
+  openCommitOnHost(m, cx) {
+    if (!m.hostInfo?.url) {
+      this.lastMessage = m.hostInfo === null
+        ? "No Git remote is configured." : "The remote is not on GitHub or GitLab.";
+      cx.notify();
+      return;
+    }
+    if (!this.current(m.gen, m.root)) {
+      this.lastMessage = "The worktree changed under the menu. Open the row again.";
+      cx.notify();
+      return;
+    }
+    const url = m.hostInfo.url;
+    this.lastMessage = `Opening ${url}…`;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const error = await openWebUrl(url);
+      if (this.closed) return;
+      this.lastMessage = error ?? `Opened ${url}.`;
+      cx.notify();
+    });
+  }
+
+  // Git writes the patch into the folder the user picks.
+  saveCommitPatchAction(m, cx) {
+    const repo = this.repo;
+    if (!repo) return;
+    if (!this.current(m.gen, m.root)) {
+      this.lastMessage = "The worktree changed under the menu. Open the row again.";
+      cx.notify();
+      return;
+    }
+    const hash = m.hash;
+    cx.spawn(async (cx) => {
+      try {
+        const folder = await pickFolder({ prompt: `Save a patch for ${m.short}` });
+        if (!folder || !this.current(m.gen, m.root)) return;
+        const result = await saveCommitPatch(repo, hash, folder);
+        if (!this.current(m.gen, m.root)) return;
+        this.lastMessage = result.message;
+      } catch (e) {
+        if (!this.current(m.gen, m.root)) return;
+        this.lastMessage = String(e?.message ?? e);
+      }
+      cx.notify();
+    });
+  }
+
+  // The worktree dialog: a folder path prefilled beside the checkout, its
+  // input owned by the dialog and released with it.
+  openWorktreeAsk(m, cx) {
+    if (!this.repo?.root) return;
+    if (!this.current(m.gen, m.root)) {
+      this.lastMessage = "The worktree changed under the menu. Open the row again.";
+      cx.notify();
+      return;
+    }
+    const root = this.repo.root;
+    const suggestion = `${root.replace(/[\\/]+$/, "")}-${m.short}`;
+    this.dismissWorktreeAsk();
+    this.worktreeInput = InputState.new({ placeholder: "Folder for the new worktree" });
+    this.worktreeInput.set_value(suggestion);
+    this.worktreeInput.on("submit", (_e, eventCx) => this.confirmWorktreeAsk(eventCx));
+    this.worktreeAsk = {
+      gen: m.gen, root, hash: m.hash, short: m.short, subject: m.subject,
+      error: null, busy: false,
+    };
+    try { this.worktreeInput.focus(); } catch {}
+    cx.notify();
+  }
+
+  dismissWorktreeAsk() {
+    this.worktreeInput?.release();
+    this.worktreeInput = null;
+    this.worktreeAsk = null;
+  }
+
+  cancelWorktreeAsk(cx) {
+    this.dismissWorktreeAsk();
+    this.handle.focus();
+    cx.notify();
+  }
+
+  confirmWorktreeAsk(cx) {
+    const ask = this.worktreeAsk;
+    if (!ask || ask.busy) return;
+    const repo = this.repo;
+    if (!repo || !this.validated) return;
+    if (!this.current(ask.gen, ask.root)) {
+      ask.error = "The worktree changed under the dialog. Open the row again.";
+      cx.notify();
+      return;
+    }
+    const folder = String(this.worktreeInput?.value() ?? "").trim();
+    if (!folder) { ask.error = "Enter a folder path."; cx.notify(); return; }
+    const gen = this.gen, root = repo.root;
+    ask.busy = true;
+    ask.error = null;
+    this.pendingWrites++;
+    this.writing = true;
+    cx.notify();
+    const task = createWorktreeAt(repo, ask.hash, folder, () => this.current(gen, root) && this.worktreeAsk === ask);
+    this.writeQueues.set(root, (this.writeQueues.get(root) ?? Promise.resolve()).catch(() => {}).then(() => task).catch(() => {}));
+    cx.spawn(async (cx) => {
+      let result;
+      try { result = await task; }
+      catch (e) { result = { ok: false, code: "git-error", message: String(e?.message ?? e) }; }
+      this.pendingWrites = Math.max(0, this.pendingWrites - 1);
+      this.writing = this.pendingWrites > 0;
+      if (this.closed || !this.current(gen, root)) return;
+      if (result?.ok || result?.code === "unknown") {
+        this.dismissWorktreeAsk();
+        this.lastMessage = result.message;
+        this.loadWorktrees(cx, true);
+      } else {
+        ask.busy = false;
+        ask.error = result?.message ?? "The worktree was not created.";
+        this.lastMessage = ask.error;
+      }
+      cx.notify();
+    });
+  }
+
+  // Restore one file from the commit on screen: the drawer's file list opens
+  // this through a right-click. A path with local changes is named as such,
+  // and the write refuses as "dirty" unless the person confirmed here.
+  openRestoreFileAsk(file, cx) {
+    const repo = this.repo;
+    const h = this.history;
+    if (!repo || !file || h.pair?.to || !h.selected) return;
+    const ask = {
+      gen: this.gen, root: repo.root,
+      sha: h.selected, short: h.details?.short ?? shortSha(h.selected),
+      path: file.path, status: file.status ?? null, dirty: false,
+      error: null, busy: true, state: null,
+    };
+    this.restoreAsk = ask;
+    this.handle.focus();
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const state = await restoreFileState(repo, ask.path);
+        if (this.restoreAsk === ask && this.current(ask.gen, ask.root)) {
+          ask.state = state;
+          ask.dirty = state.dirty;
+        }
+      } catch (error) {
+        ask.error = String(error?.message ?? error);
+      } finally {
+        if (this.restoreAsk === ask) { ask.busy = false; cx.notify(); }
+      }
+    });
+  }
+
+  cancelRestoreAsk(cx) {
+    this.restoreAsk = null;
+    this.handle.focus();
+    cx.notify();
+  }
+
+  confirmRestoreAsk(cx) {
+    const ask = this.restoreAsk;
+    if (!ask?.state || ask.busy || ask.status === "D") return;
+    this.restoreAsk = null;
+    this.history.restoreFrom = null;
+    const repo = this.repo;
+    if (!repo || !this.validated) { cx.notify(); return; }
+    if (!this.current(ask.gen, ask.root)) {
+      this.lastMessage = "The worktree changed since the file was chosen.";
+      cx.notify();
+      return;
+    }
+    const root = repo.root, gen = this.gen;
+    const { review, fingerprint } = ask.state;
+    this.pendingWrites++;
+    this.writing = true;
+    cx.notify();
+    const prior = this.writeQueues.get(root) ?? Promise.resolve();
+    const task = prior.catch(() => {})
+      .then(() => writeRestoreFile(repo, review, ask.sha, ask.path, () => this.current(gen, root), { force: ask.dirty, fingerprint }));
+    this.writeQueues.set(root, task.catch(() => {}));
+    cx.spawn(async (cx) => {
+      let result;
+      try { result = await task; }
+      catch (e) { result = { ok: false, code: "git-error", message: String(e?.message ?? e) }; }
+      this.pendingWrites = Math.max(0, this.pendingWrites - 1);
+      this.writing = this.pendingWrites > 0;
+      if (this.closed || !this.current(gen, root)) return;
+      this.changeDiffEpoch++;
+      const ok = Boolean(result?.ok);
+      this.lastMessage = result?.message ?? (ok ? `Restored ${ask.path}.` : "The restore failed.");
+      if (result?.changes) this.applyChanges(normalizeChanges(result.changes), { initial: false });
+      else this.refreshChanges(cx, { refresh: true, quiet: true, dirty: true });
+      // The restored file re-appears in Changes: open its new diff there.
+      const entry = this.findChangeEntry(`unstaged:${ask.path}`) ?? this.findChangeEntry(`staged:${ask.path}`);
+      if (entry) this.openChangeDiff(cx, entry, { force: true });
+      putChanges(root, this.changesCacheState());
+      cx.notify();
+    });
+  }
+
   saveHistorySelection() {
     const root = this.repo?.root;
     // An emptied history waiting for its read has no selection to remember.
-    if (!root || !this.history.loaded) return;
+    if (!root || !this.history.loaded || this.search.active) return;
     patchHistorySelection(root, this.scope, { selected: this.history.selected, parent: this.history.parent });
   }
 
@@ -2416,7 +3161,8 @@ export default class Gitstave extends View {
     cx.spawn(async (cx) => {
       const started = Date.now();
       try {
-        const raw = await changeDiff(repo, entry);
+        const raw = await changeDiff(repo, entry,
+          { ignoreWhitespace: this.diffOptions.whitespace, context: this.diffOptions.context });
         if (!this.current(gen, root) || this.changeDiffSeq !== seq || this.changes.diffKey !== key) return;
         const diff = normalizeChangeDiff(raw, entry);
         this.changes.diffLoading = false;
@@ -2608,7 +3354,7 @@ export default class Gitstave extends View {
   // The hunk spans of the open diff's rows — from each "@" row to the row
   // before the next — cached by the rows array's identity.
   diffHunks() {
-    const rows = this.changes.diff?.rows;
+    const rows = this.activeDiff()?.rows;
     if (!Array.isArray(rows) || !rows.length) return [];
     let spans = diffHunksCache.get(rows);
     if (!spans) {
@@ -2644,11 +3390,12 @@ export default class Gitstave extends View {
   // offset slides them up off their rows — so every reader clamps the same
   // way, against the extents the handle reports.
   diffScrollY() {
+    const scroll = this.activeDiffScroll();
     let y = 0;
-    try { y = this.changeDiffScroll.offset().y; } catch { return 0; }
+    try { y = scroll.offset().y; } catch { return 0; }
     try {
-      const content = this.changeDiffScroll.content_size().height;
-      const view = this.changeDiffScroll.viewport_size().height;
+      const content = scroll.content_size().height;
+      const view = scroll.viewport_size().height;
       if (Number.isFinite(content) && Number.isFinite(view) && content > view) {
         y = Math.min(y, Math.max(0, content - view));
       }
@@ -2660,7 +3407,7 @@ export default class Gitstave extends View {
   // positions are window pixels; rows are logical, so the zoom comes off
   // before the list's scroll is added.
   diffRowAt(e) {
-    const rows = this.changes.diff?.rows;
+    const rows = this.activeDiff()?.rows;
     if (!Array.isArray(rows) || !rows.length) return -1;
     const y = Number(e?.local_position?.y) / (Number(settings().zoom) || 1);
     if (!Number.isFinite(y)) return -1;
@@ -2670,9 +3417,10 @@ export default class Gitstave extends View {
   }
 
   // A move over the diff highlights the hunk under the pointer. A finished
-  // selection owns the buttons instead, so hover waits for it to clear.
+  // selection owns the buttons instead, so hover waits for it to clear. The
+  // side-by-side layout is for reading: no hover, hunk or line actions.
   diffMouseMoved(e, cx) {
-    if (this.diffDrag || this.discardAsk || this.diffSelect) return;
+    if (this.diffDrag || this.discardAsk || this.diffSelect || this.diffOptions.side) return;
     const row = this.diffRowAt(e);
     const span = row < 0 ? null : this.diffHunks().find((s) => row >= s.start && row <= s.end) ?? null;
     if ((this.diffHover?.start ?? -1) === (span?.start ?? -1)) return;
@@ -2686,14 +3434,126 @@ export default class Gitstave extends View {
     if (this.diffHover) { this.diffHover = null; cx.notify(); }
   }
 
+  // ---- diff reading options, find and copy -----------------------------
+
+  // The diff the toggles and the find strip act on: whichever pane is showing.
+  activeDiff() {
+    return this.view === "changes" ? this.changes.diff : this.history.diff;
+  }
+
+  activeDiffScroll() {
+    return this.view === "changes" ? this.changeDiffScroll : this.commitDiffScroll;
+  }
+
+  // The header's toggles. Whitespace and context re-read the open diff with
+  // the new options; side re-lays it; find opens the strip and takes focus.
+  diffToggle(kind, cx) {
+    if (kind === "find") {
+      if (this.diffFind) {
+        this.diffFind = null;
+        this.diffFindField.blur?.();
+      } else {
+        this.diffFind = { query: String(this.diffFindField.value() ?? ""), at: 0 };
+        try { this.diffFindField.focus(); } catch {}
+      }
+      cx.notify();
+      return;
+    }
+    if (kind === "side") {
+      this.diffOptions.side = !this.diffOptions.side;
+      // The side layout is for reading: a selection and a hover point into
+      // the unified rows, so they drop with the layout.
+      this.diffSelect = null; this.diffHover = null; this.diffDrag = null;
+      cx.notify();
+      return;
+    }
+    if (kind === "context") {
+      const at = DIFF_CONTEXTS.indexOf(this.diffOptions.context);
+      this.diffOptions.context = DIFF_CONTEXTS[(at + 1) % DIFF_CONTEXTS.length] ?? 3;
+    } else if (kind === "whitespace") {
+      this.diffOptions.whitespace = !this.diffOptions.whitespace;
+      this.diffSelect = null; this.diffHover = null; this.diffDrag = null;
+    } else return;
+    this.rereadOpenDiff(cx);
+    cx.notify();
+  }
+
+  // Re-reads the open diff with the current options. The reads key by path
+  // and side, so the same key is forced through.
+  rereadOpenDiff(cx) {
+    this.diffSelect = null; this.diffDrag = null; this.diffHover = null;
+    if (this.view === "changes") {
+      const entry = this.findChangeEntry(this.changes.diffKey);
+      if (entry) this.openChangeDiff(cx, entry, { force: true });
+      return;
+    }
+    const file = this.history.diffFile;
+    if (!file) return;
+    if (this.history.pair?.to) this.openCompareDiff(cx, file, { force: true });
+    else this.openCommitDiff(cx, file, { force: true });
+  }
+
+  // The find strip's matches: row indexes of the showing diff whose text
+  // holds the query, case-insensitively.
+  diffFindMatches() {
+    const query = String(this.diffFind?.query ?? "").trim().toLowerCase();
+    if (!query) return [];
+    const rows = this.activeDiff()?.rows ?? [];
+    if (this.diffMatchCache?.rows === rows && this.diffMatchCache.query === query) return this.diffMatchCache.matches;
+    const matches = [];
+    for (let i = 0; i < rows.length; i++) {
+      if (String(rows[i]?.text ?? "").toLowerCase().includes(query)) matches.push(i);
+    }
+    this.diffMatchCache = { rows, query, matches };
+    return matches;
+  }
+
+  // Enter and the strip's arrows step through the matches; the view scrolls
+  // the active one to the middle, its row (or its side-by-side position).
+  diffFindJump(delta, cx) {
+    if (!this.diffFind) return;
+    const matches = this.diffFindMatches();
+    if (!matches.length) { cx.notify(); return; }
+    const at = Math.max(0, Math.min(this.diffFind.at + delta, matches.length - 1));
+    this.diffFind = { ...this.diffFind, at };
+    const row = matches[at];
+    const diff = this.activeDiff();
+    let item = row;
+    if (diff && this.diffOptions.side) item = sidePairIndex(diff.rows)[row] ?? row;
+    try { this.activeDiffScroll().scroll_to_item(item, "center"); } catch {}
+    cx.notify();
+  }
+
+  // Copies the finished line selection's text, one row per line, without the
+  // diff's +/- prefixes: the code itself, ready to paste.
+  copyDiffSelection(cx) {
+    const d = this.activeDiff();
+    const sel = this.diffSelect;
+    if (!d || !sel) return;
+    const rows = d.rows ?? [];
+    const out = [];
+    for (let i = Math.max(0, sel.start); i <= sel.end && i < rows.length; i++) {
+      if ([" ", "+", "-"].includes(rows[i]?.kind)) out.push(String(rows[i].text ?? ""));
+    }
+    if (!out.length) return;
+    cx.write_to_clipboard(out.join("\n"));
+    this.lastMessage = `Copied ${out.length} line${out.length === 1 ? "" : "s"} of ${d.path}.`;
+    cx.notify();
+  }
+
   // The floating action pills a file's diff offers, with the exact widths
   // they are drawn at: the view lays the pills out by these numbers and the
-  // press hit-test below reads the same ones back.
+  // press hit-test below reads the same ones back. A dragged line selection
+  // gains Copy first. While whitespace is ignored the line actions are off —
+  // their patch must match the file — so only Copy remains.
   diffButtons(entry) {
-    if (!entry) return [];
-    if (entry.untracked) return [{ kind: "stage", label: "Stage", width: 56 }];
-    if (entry.group === "staged") return [{ kind: "unstage", label: "Unstage", width: 68 }];
+    const copy = this.diffSelect ? [{ kind: "copy", label: "Copy", width: 56 }] : [];
+    if (!entry) return copy;
+    if (this.diffOptions.whitespace || this.changes.diff?.whitespace) return copy;
+    if (entry.untracked) return [...copy, { kind: "stage", label: "Stage", width: 56 }];
+    if (entry.group === "staged") return [...copy, { kind: "unstage", label: "Unstage", width: 68 }];
     return [
+      ...copy,
       { kind: "stage", label: "Stage", width: 56 },
       { kind: "discard", label: "Discard…", width: 80 },
     ];
@@ -2745,6 +3605,7 @@ export default class Gitstave extends View {
 
   diffPressed(e, cx) {
     if (this.discardAsk) return;
+    if (this.diffOptions.side) return;
     // A press on a floating pill acts at once: the pills are drawn chrome and
     // the pane hit-tests them itself. A kind remembered from an earlier
     // gesture is dropped first: a discard press unmounts the pills when its
@@ -2754,7 +3615,7 @@ export default class Gitstave extends View {
     // the click the host may synthesize on the pill afterwards is recognized
     // as the same gesture rather than a second one.
     this.diffButtonPress = null;
-    const button = this.diffButtonAt(e);
+    const button = this.view === "changes" ? this.diffButtonAt(e) : null;
     if (button) {
       this.diffDrag = null;
       this.diffAction(cx, button);
@@ -2776,13 +3637,14 @@ export default class Gitstave extends View {
     // A scrollbar drag scrolls the rows without any event of its own; the
     // observer's moves are its only signal, and an offset that moved means
     // the border and the pills are due their rows' new position.
-    if (!this.diffDrag) this.diffScrollCheck(cx);
+    if (!this.diffDrag && this.view === "changes") this.diffScrollCheck(cx);
     if (!this.diffDrag || this.discardAsk) return;
     if (e?.pressed_button !== "left") { this.finishDiffDrag(cx); return; }
     const row = this.diffRowAt(e);
     if (row < 0) return;
     const anchor = this.diffDrag.anchor;
     const next = { start: Math.min(anchor, row), end: Math.max(anchor, row) };
+    this.diffDrag.moved = true;
     if (this.diffSelect?.start === next.start && this.diffSelect?.end === next.end) return;
     this.diffSelect = next;
     this.diffHover = null;
@@ -2815,9 +3677,10 @@ export default class Gitstave extends View {
     if (!drag) return;
     // A press that never moved is a click: on a changed line it picks that
     // line alone, anywhere else it clears the selection.
-    if (!this.diffSelect || (this.diffSelect.start === drag.anchor && this.diffSelect.end === drag.anchor)) {
-      const kind = (this.changes.diff?.rows ?? [])[drag.anchor]?.kind;
-      this.diffSelect = kind === "+" || kind === "-" ? { start: drag.anchor, end: drag.anchor } : null;
+    if (!drag.moved) {
+      const kind = this.activeDiff()?.rows?.[drag.anchor]?.kind;
+      const pick = kind === "+" || kind === "-" || (this.view === "history" && kind === " ");
+      this.diffSelect = pick ? { start: drag.anchor, end: drag.anchor } : null;
     }
     this.diffHover = null;
     cx.notify();
@@ -2840,10 +3703,11 @@ export default class Gitstave extends View {
     return out;
   }
 
-  // A floating button: stage, unstage or discard the hovered hunk's or the
-  // dragged selection's lines. Staging an untracked file has no line form —
-  // the button stages the whole file, exactly like its row's double-click —
-  // and a discard asks first, with the number of lines it would revert.
+  // A floating button: stage, unstage, discard or copy. Copy needs no entry —
+  // it only reads the finished selection's rows. Staging an untracked file
+  // has no line form — the button stages the whole file, exactly like its
+  // row's double-click — and a discard asks first, with the number of lines
+  // it would revert.
   diffAction(cx, kind) {
     // While the confirmation is up, the dialog owns the pointer: a stray
     // pill click synthesized behind its back must not touch state.
@@ -2855,11 +3719,17 @@ export default class Gitstave extends View {
       this.diffButtonPress = null;
       return;
     }
+    if (kind === "copy") { this.copyDiffSelection(cx); return; }
     if (kind !== "stage" && kind !== "unstage" && kind !== "discard") return;
     const d = this.changes.diff;
     if (!d || d.kind !== "text" || d.truncated) return;
     const entry = this.findChangeEntry(d.key);
     if (!entry || entry.unmerged) return;
+    if (this.diffOptions.whitespace || d.whitespace) {
+      this.lastMessage = "Turn whitespace ignoring off to stage or discard lines.";
+      cx.notify();
+      return;
+    }
     if (!this.validated) { this.lastMessage = "Validating the worktree before writing…"; cx.notify(); return; }
     if (this.writing) return;
     // A press on a floating button can still be delivered to the pane's own
@@ -2907,7 +3777,8 @@ export default class Gitstave extends View {
     if (!repo) return;
     const d = this.changes.diff;
     const entry = d && this.findChangeEntry(d.key);
-    if (!d || !entry || typeof patch !== "string" || !patch) return;
+    if (!d || !entry || typeof patch !== "string" || !patch
+      || this.diffOptions.whitespace || d.whitespace || this.diffOptions.side) return;
     if (this.syncSpace(cx)) return;
     const root = repo.root, gen = this.gen;
     const review = this.changes.review ?? null;
@@ -2915,7 +3786,7 @@ export default class Gitstave extends View {
     this.writing = true;
     cx.notify();
     const prior = this.writeQueues.get(root) ?? Promise.resolve();
-    const task = prior.catch(() => {}).then(() => writeDiffLines(repo, review, entry, action, patch, lines, () => this.current(gen, root)));
+    const task = prior.catch(() => {}).then(() => writeDiffLines(repo, review, entry, action, patch, lines, () => this.current(gen, root), d.context));
     this.writeQueues.set(root, task.catch(() => {}));
     cx.spawn(async (cx) => {
       let result;
@@ -3092,6 +3963,24 @@ export default class Gitstave extends View {
 
     if (ask.kind === "cherry" || ask.kind === "revert") {
       const verb = ask.kind === "cherry" ? "Cherry pick" : "Revert";
+      // Several commits: the dialog lists them in the order git will apply
+      // them — cherry-picks oldest first, reverts newest first.
+      if (ask.shas?.length) {
+        const commits = ask.commits ?? [];
+        return v_flex().id("gch-ask").absolute().inset_0().items_center().justify_center()
+          .bg(`${t.background}e6`)
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .child(card(440, `${verb} ${ask.shas.length} commits`, [
+            div().text_size(11).text_color(t.muted).child(ask.kind === "cherry"
+              ? `Applies every commit oldest first onto ${ask.branch ?? "detached HEAD"}, each as its own new commit.`
+              : `Creates one reversing commit per picked commit, newest first, onto ${ask.branch ?? "detached HEAD"}.`),
+            ...commits.map((c, i) => h_flex().id(`gch-ask-c${i}`).h(22).px(6).gap(7).items_center()
+              .child(div().w(60).flex_none().font_family(mono).text_size(10).text_color(t.accent).child(c.short ?? shortSha(c.hash)))
+              .child(div().min_w(0).flex_1().truncate().text_size(10.5).child(c.subject ?? ""))),
+            div().text_size(9.5).text_color(t.dim)
+              .child("One git command runs the whole sequence; a conflict stops it and leaves the operation in progress for the Changes tab."),
+          ], [cancel(), run(`${verb} ${ask.shas.length} commits`, (cx) => this.commitAskExec(cx))]));
+      }
       if (!ask.merge) {
         return v_flex().id("gch-ask").absolute().inset_0().items_center().justify_center()
           .bg(`${t.background}e6`)
@@ -3947,6 +4836,7 @@ export default class Gitstave extends View {
     if (view !== "history" && view !== "changes" && view !== "stashes") return;
     if (this.view === view && !this.fileHistory) { cx.notify(); return; }
     this.lastChangeClick = null;
+    this.diffSelect = null; this.diffDrag = null; this.diffHover = null;
     this.historyDrag = false; this.rowMenu = null;
     this.view = view; this.pane = "list"; this.worktreesOpen = false; this.remoteOpen = false;
     this.fileHistory = null;
@@ -4020,7 +4910,9 @@ export default class Gitstave extends View {
       .when(Boolean(this.rowAsk), (e) => e.child(this.rowAskDialog(t)))
       .when(Boolean(this.discardRowsAsk), (e) => e.child(this.discardRowsDialog(t)))
       .when(Boolean(this.stashAsk), (e) => e.child(this.stashAskDialog(t)))
-      .when(Boolean(this.dropAsk), (e) => e.child(this.dropAskDialog(t)));
+      .when(Boolean(this.dropAsk), (e) => e.child(this.dropAskDialog(t)))
+      .when(Boolean(this.restoreAsk), (e) => e.child(this.restoreAskDialog(t)))
+      .when(Boolean(this.worktreeAsk), (e) => e.child(this.worktreeAskDialog(t)));
   }
 
   // The confirmation a row-level Discard opens: the affected paths and
@@ -4107,6 +4999,60 @@ export default class Gitstave extends View {
           .child(div().flex_1())
           .child(actionButton("gc-drop-cancel", "Cancel", (cx) => this.cancelDropStash(cx), t, { compact: true }))
           .child(actionButton("gc-drop-ok", "Drop", (cx) => this.confirmDropStash(cx), t, { primary: true, compact: true }))));
+  }
+
+  // The restore dialog: one file, from the commit on screen, into the
+  // working tree. A path with local changes says so — the restore overwrites
+  // them, which is exactly what the confirm button then owns.
+  restoreAskDialog(t) {
+    const ask = this.restoreAsk;
+    if (!ask) return null;
+    return v_flex().id("gc-restore-ask").absolute().inset_0().items_center().justify_center()
+      .bg(`${t.background}e6`)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .child(v_flex().w(400).max_h(360).overflow_y_scrollbar().p(16).gap(10).rounded(8).bg(t.surface).border_1().border_color(t.border)
+        .child(div().id("gc-restore-title").text_size(13).font_semibold()
+          .text_color(ask.dirty ? t.ansi1 : t.foreground)
+          .child(`Restore ${ask.path} from ${ask.short}?`))
+        .child(div().text_size(11).text_color(t.muted)
+          .child(ask.dirty
+            ? `${ask.path} has local changes. Restoring overwrites the file's working copy with the commit's version; the index and every other file stay as they are.`
+            : `The file's working copy goes back to the commit's version. The index and every other file stay as they are.`))
+        .child(div().text_size(9.5).text_color(t.dim)
+          .child(ask.status === "D" ? "The file was deleted in this commit, so there is nothing to restore from it."
+            : "Runs git restore --worktree --source=<commit> on this one path."))
+        .when(Boolean(ask.error), (e) => e.child(div().id("gc-restore-error").text_size(10.5).text_color(t.ansi1).child(ask.error)))
+        .child(h_flex().gap(7).items_center()
+          .when(ask.busy, (e) => e.child(div().text_size(10).text_color(t.dim).child("running…")))
+          .child(div().flex_1())
+          .child(actionButton("gc-restore-cancel", "Cancel", (cx) => this.cancelRestoreAsk(cx), t, { compact: true }))
+          .child(actionButton("gc-restore-ok", ask.dirty ? "Restore anyway" : "Restore",
+            (cx) => this.confirmRestoreAsk(cx), t, { primary: true, compact: true, disabled: ask.status === "D" || ask.busy || !ask.state }))));
+  }
+
+  // The worktree dialog: a folder path, prefilled beside the checkout, for a
+  // detached worktree at the commit.
+  worktreeAskDialog(t) {
+    const ask = this.worktreeAsk;
+    if (!ask) return null;
+    return v_flex().id("gc-worktree-ask").absolute().inset_0().items_center().justify_center()
+      .bg(`${t.background}e6`)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .child(v_flex().w(460).p(16).gap(10).rounded(8).bg(t.surface).border_1().border_color(t.border)
+        .child(div().id("gc-worktree-title").text_size(13).font_semibold().text_color(t.foreground)
+          .child(`Create a worktree at ${ask.short}`))
+        .child(div().text_size(11).text_color(t.muted).child(`${ask.subject} — checks the commit out detached in its own folder.`))
+        .child(h_flex().h(28).w_full().items_center()
+          .child(Input.new(this.worktreeInput).id("gc-worktree-input").flex_1().h(28).text_size(11.5)
+            .text_color(t.foreground).bg(t.input).border_1().border_color(t.border).rounded(5).px(7)))
+        .child(div().text_size(9.5).text_color(t.dim)
+          .child("Runs git worktree add --detach <folder> <commit>. Git reports a folder that already holds one."))
+        .when(Boolean(ask.error), (e) => e.child(div().id("gc-worktree-error").text_size(10.5).text_color(t.ansi1).child(ask.error)))
+        .child(h_flex().gap(7).items_center()
+          .when(ask.busy, (e) => e.child(div().text_size(10).text_color(t.dim).child("running…")))
+          .child(div().flex_1())
+          .child(actionButton("gc-worktree-cancel", "Cancel", (cx) => this.cancelWorktreeAsk(cx), t, { compact: true }))
+          .child(actionButton("gc-worktree-ok", "Create worktree", (cx) => this.confirmWorktreeAsk(cx), t, { primary: true, compact: true }))));
   }
 
   worktreeSelector(t, cx, label) {
@@ -4223,7 +5169,7 @@ export default class Gitstave extends View {
   }
 
   body(t, mono, cx) {
-    if (this.view === "history" && this.heldHistory) return renderHistory(heldView(this), t, mono, cx);
+    if (this.view === "history" && this.heldHistory && !this.search.active) return renderHistory(heldView(this), t, mono, cx);
     if (this.switchingTo || (this.resolving && !this.repo)) {
       return emptyState(this.switchingTo ? `Opening ${baseName(this.switchingTo)}…` : "Finding repository…", "The cached view appears as soon as the worktree is resolved.", t, { glyph: "folder" });
     }
@@ -4306,13 +5252,66 @@ export default class Gitstave extends View {
           return;
         }
       }
+      // The History search field: Escape drops the results first, then hands
+      // the keyboard back; the arrows walk the results.
+      if (this.commitSearchFocused) {
+        if (key === "escape") {
+          if (this.search.text || this.search.active) {
+            this.clearSearch(cx);
+          } else {
+            this.commitSearch.blur();
+            this.handle.focus();
+          }
+          cx.stop_propagation();
+          return;
+        }
+        if (key === "down" || key === "up") {
+          if (this.search.active) this.moveSearch(key === "down" ? 1 : -1, cx);
+          cx.stop_propagation();
+          return;
+        }
+      }
+      // The diff find strip: Enter steps through the matches, Shift+Enter
+      // backwards, Escape closes the strip.
+      if (this.diffFindFocused) {
+        if (key === "escape") {
+          this.diffFind = null;
+          this.diffFindField.blur();
+          this.handle.focus();
+          cx.stop_propagation();
+          cx.notify();
+          return;
+        }
+        if (key === "enter") {
+          this.diffFindJump(e.modifiers?.shift ? -1 : 1, cx);
+          cx.stop_propagation();
+          return;
+        }
+      }
       if (key === "escape") {
         this.commitSubject.blur(); this.commitBody.blur(); this.stashMessage.blur();
         if (this.searchFocused) this.searchField.blur();
+        if (this.commitSearchFocused) this.commitSearch.blur();
+        if (this.diffFindFocused) this.diffFindField.blur();
         this.inputFocused = false; this.handle.focus();
         cx.stop_propagation(); cx.notify();
       }
       return;
+    }
+    // The row menu takes the arrows and Enter while it is open, the way the
+    // Changes popup does; the view highlights the cursor's item.
+    if (this.view === "history" && this.rowMenu) {
+      if (key === "down" || key === "up") {
+        this.moveRowMenu(key === "down" ? 1 : -1, cx);
+        cx.stop_propagation();
+        return;
+      }
+      if (key === "enter") {
+        const item = this.rowMenuActiveItem();
+        if (item) this.menuAction(item.id, cx);
+        cx.stop_propagation();
+        return;
+      }
     }
     if (ks === "ctrl-r") { this.refreshAll(cx); cx.stop_propagation(); return; }
     if (ks === "ctrl-1" || ks === "ctrl-shift-h") { this.setView("history", cx); cx.stop_propagation(); return; }
@@ -4326,15 +5325,26 @@ export default class Gitstave extends View {
       cx.stop_propagation();
       return;
     }
-    if (this.view === "changes" && !this.fileHistory
+    // In History, `/` focuses the commit search and the context-menu key (or
+    // Shift+F10) opens the row menu on the selected row, wherever the pointer
+    // is — the graph's or a search result's.
+    if (this.view === "history" && !this.rowMenu && key === "/") {
+      this.commitSearch.focus();
+      cx.stop_propagation();
+      return;
+    }
+    if ((this.view === "changes" && !this.fileHistory || this.view === "history")
       && (key === "contextmenu" || key === "context-menu" || key === "context_menu" || key === "menu" || ks === "shift-f10")) {
-      this.openRowMenuForPrimary(cx);
+      if (this.view === "history") this.openHistoryRowMenuForKeyboard(cx);
+      else this.openRowMenuForPrimary(cx);
       cx.stop_propagation();
       return;
     }
     if (key === "escape") {
       if (this.discardAsk) { this.cancelDiscard(cx); }
       else if (this.rowMenu) { this.rowMenu = null; cx.notify(); }
+      else if (this.restoreAsk) { this.cancelRestoreAsk(cx); }
+      else if (this.worktreeAsk) { this.cancelWorktreeAsk(cx); }
       else if (this.discardRowsAsk) { this.cancelDiscardRows(cx); }
       else if (this.stashAsk) { this.cancelStashAsk(cx); }
       else if (this.dropAsk) { this.cancelDropStash(cx); }
@@ -4346,6 +5356,8 @@ export default class Gitstave extends View {
       else if (this.remoteOpen) { this.remoteOpen = false; cx.notify(); }
       else if (this.worktreesOpen) { this.worktreesOpen = false; cx.notify(); }
       else if (this.view === "history" && this.history.diff) { this.closeCommitDiff(); cx.notify(); }
+      // A search on screen drops before the selection under it.
+      else if (this.view === "history" && this.search.active) { this.clearSearch(cx); }
       // A complete pair steps back to a single selection first; the drawer
       // then shows that commit's parent-based diff again.
       else if (this.view === "history" && this.history.pair?.to) { this.clearPairToSingle(cx); }
@@ -4387,6 +5399,21 @@ export default class Gitstave extends View {
     const key = e.key;
     if (this.historyOnePane() && this.pane === "detail") {
       if (key === "escape" || key === "backspace") { this.pane = "list"; cx.notify(); cx.stop_propagation(); return; }
+    }
+    // Search results replace the graph's keyboard: the arrows walk them,
+    // Enter opens the picked result's drawer, Home/End jump to the ends.
+    if (this.search.active) {
+      const results = this.search.results ?? [];
+      if (key === "down") { this.moveSearch(1, cx); cx.stop_propagation(); return; }
+      if (key === "up") { this.moveSearch(-1, cx); cx.stop_propagation(); return; }
+      if (key === "home" && results.length) { this.moveSearch(-Infinity, cx); cx.stop_propagation(); return; }
+      if (key === "end" && results.length) { this.moveSearch(Infinity, cx); cx.stop_propagation(); return; }
+      if (key === "enter") {
+        if (!this.search.selected && results.length) this.searchRowClicked(results[0].hash, cx);
+        else if (this.historyOnePane()) this.pane = "detail";
+        this.handle.focus(); cx.stop_propagation(); cx.notify(); return;
+      }
+      return;
     }
     // The host spells the arrow keys "down" and "up" — the spelling every other
     // mod compares against. "arrowdown" never matched, so the keys were dead.
@@ -4469,6 +5496,7 @@ export default class Gitstave extends View {
     this.gen++;
     this.watch.cancel();
     try { this.historyScroll.release(); } catch {}
+    try { this.rowMenuScroll.release(); } catch {}
     try { this.filesScroll.release(); } catch {}
     try { this.commitFilesScroll.release(); } catch {}
     try { this.commitDiffScroll.release(); } catch {}
@@ -4482,6 +5510,10 @@ export default class Gitstave extends View {
     try { this.commitBody.release(); } catch {}
     try { this.searchField.release(); } catch {}
     try { this.stashMessage.release(); } catch {}
+    try { this.commitSearch.release(); } catch {}
+    try { this.diffFindField.release(); } catch {}
+    try { this.worktreeInput?.release(); } catch {}
+    try { this.searchScroll.release(); } catch {}
     if (this.menuToken) setShared("gitstave.menu." + this.menuToken, null);
     this.writeQueues.clear();
   }

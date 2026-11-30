@@ -18,10 +18,10 @@ Run from the repository root. The suites need different import hooks, so a bare 
 
 ```sh
 # Git-backed suites, real git in temp repositories (about 60 s)
-node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs
+node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs test/search.test.mjs test/commit-extras.test.js
 
 # UI suites, real controller and views on a stub host (about 20 s)
-node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-refresh.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-cache.test.js test/ui-held.test.js
+node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-refresh.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-cache.test.js test/ui-held.test.js test/ui-search.test.js
 
 # Pure modules, no hooks
 node --test test/diff-rows.test.mjs test/cache.test.mjs
@@ -53,7 +53,9 @@ herdr-app check .
 **Git layer (root files, no UI imports).** All Git work goes through `git.js`, which hands argv arrays to Herdr's `exec`, never a shell line.
 
 - `history.js`: read-only paged log with graph lanes, commit details, comparisons, file history.
-- `changes.js`: status, previews and every index, working-tree and commit write.
+- `changes.js`: status, previews, index and working-tree writes, and queued commit actions.
+- `search.js`: flat paged commit searches over Git history, optionally scoped to selected branches.
+- `commit-extras.js`: commit permalinks, patch export and detached worktree creation.
 - `stashes.js`: the stash stack, built on `changes.js` queues and checks.
 - `watch.js`: turns folder events into changes, refs, meta and stash invalidations, sorting `worktrees/` paths so a sibling checkout's own writes wake nothing. Directory reports — a bare entry name, a bare `refs/heads` — wake nothing either: a real change always reports the file itself, and Windows flushes directory mtimes late.
 
@@ -87,6 +89,6 @@ The header comments of `history.js`, `changes.js` and `stashes.js` are the contr
 
 ## Test harness
 
-- `hooks.mjs` maps `herdr` to a host that runs real programs. `ui-hooks.mjs` stubs `herdr` and the gpui modules, and swaps `history.js` and `changes.js` for fakes, but only when `ui/app.js` imports them. A new export that `ui/app.js` uses also needs a fake in `test/stubs/ui/fake-history.mjs` or `fake-changes.mjs`, and a new builder method or component may need one in `builder.mjs`.
+- `hooks.mjs` maps `herdr` to a host that runs real programs. `ui-hooks.mjs` stubs `herdr` and the gpui modules, and swaps `history.js`, `changes.js` and `search.js` for fakes, but only when `ui/app.js` imports them. A new export that `ui/app.js` uses also needs a fake in `test/stubs/ui/fake-history.mjs` or `fake-changes.mjs`, and a new builder method or component may need one in `builder.mjs`.
 - `stashes.js`, `outside.js` and `git.js` stay real in the UI suites. A UI test that reaches them must set `bench.exec`; the stub rejects otherwise.
 - `changes.test.mjs`, `changes-token.test.mjs`, `actions.test.mjs` and `stashes.test.mjs` copy the module under test beside a small stub `git.js`. A new import in `changes.js` or `stashes.js` has to be added to those harnesses.

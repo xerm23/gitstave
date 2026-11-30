@@ -20,6 +20,13 @@ export async function openWithDefault(path) {
   return result.code === 0 ? null : result.stderr || "Could not open the file.";
 }
 
+export async function openWebUrl(url) {
+  if (!onWindows()) return openWithDefault(url);
+  const result = await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+    "Start-Process -FilePath " + psLiteral(url) + " -ErrorAction Stop"]);
+  return result.code === 0 ? null : result.stderr || "Could not open the commit in the browser.";
+}
+
 export async function revealPaths(root, paths, { deleted = [] } = {}) {
   const single = paths.length === 1;
   const existing = [], folders = new Set();

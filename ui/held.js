@@ -9,8 +9,13 @@
 const INERT = [
   "commitRowClicked", "openHistoryRowMenu", "positionRowMenu", "requestMore", "askMore",
   "commitFileClicked", "compareFileClicked", "closeCommitDiff", "closeDetails", "clearPairToSingle", "backToList",
+  "restoreFileClicked", "toggleRestoreFiles", "copyCommitField", "openDetailHost", "detailPatch", "detailWorktree",
+  "diffToggle", "diffPressed", "diffWindowMoved", "finishDiffDrag", "diffFindJump", "copyDiffSelection",
 ];
-const LIVE = ["setScope", "measureHistoryArea", "dragHistoryDivider"];
+const LIVE = [
+  "setScope", "measureHistoryArea", "dragHistoryDivider", "clearSearch", "invalidateSearch",
+  "toggleSearchModePanel", "toggleSearchBranchPanel", "setSearchMode", "setSearchPick", "toggleSearchBranch",
+];
 
 export function heldView(app) {
   const held = app.heldHistory, view = Object.create(app);

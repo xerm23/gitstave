@@ -217,3 +217,65 @@ test("diffRowAt divides the window pixels by the zoom once, with and without scr
     host.shutdown();
   }
 });
+
+
+function findNode(node, id) {
+  if (node?.attrs?.id === id) return node;
+  for (const child of node?._children ?? []) {
+    const found = findNode(child, id);
+    if (found) return found;
+  }
+  return null;
+}
+
+test("Changes diff controls re-read context and immediately block line writes while ignoring whitespace", async () => {
+  const { client, host, backend, entry } = await openedClient();
+  try {
+    const body = () => client.body(client.colors, "mono", host.cx);
+    findNode(body(), "gcc-diffopt-context").attrs.on_click({}, host.cx);
+    assert.equal(await host.settle(), true);
+    assert.equal(backend.diffOptions.at(-1).context, 10);
+
+    findNode(body(), "gcc-diffopt-whitespace").attrs.on_click({}, host.cx);
+    client.diffSelect = { start: 2, end: 3 };
+    assert.deepEqual(client.diffButtons(entry).map((button) => button.kind), ["copy"]);
+    client.diffAction(host.cx, "stage");
+    assert.equal(await host.settle(), true);
+    assert.deepEqual(backend.diffOptions.at(-1), { ignoreWhitespace: true, context: 10 });
+    assert.deepEqual(backend.lineWrites ?? [], []);
+  } finally {
+    host.shutdown();
+  }
+});
+
+test("Changes diff finds changed lines, copies selected text and draws edits together in side view", async () => {
+  const { client, host, bench } = await openedClient();
+  try {
+    const body = () => client.body(client.colors, "mono", host.cx);
+    findNode(body(), "gcc-diffopt-find").attrs.on_click({}, host.cx);
+    client.diffFindField.set("two");
+    for (const fn of client.diffFindField._events.change) fn({}, host.cx);
+    assert.deepEqual(client.diffFindMatches(), [2, 3]);
+    const scrolled = [];
+    client.changeDiffScroll.scroll_to_item = (i) => scrolled.push(i);
+    client.diffFindJump(1, host.cx);
+    assert.deepEqual(scrolled, [3]);
+
+    client.diffPressed({ local_position: { y: 50 } }, host.cx);
+    client.diffWindowMoved({ pressed_button: "left", local_position: { y: 70 } }, host.cx);
+    client.diffWindowMoved({ local_position: { y: 70 } }, host.cx);
+    client.diffAction(host.cx, "copy");
+    assert.deepEqual(bench.clipboard, ["two\nTWO"]);
+
+    findNode(body(), "gcc-diffopt-side").attrs.on_click({}, host.cx);
+    const list = findNode(body(), client.ids.changeDiff);
+    assert.equal(list._children.length, 4, "the removed and added lines share one row");
+    assert.equal(list._children[2]._children.length, 2);
+    assert.equal(list._children[2]._children[0].attrs.background, client.colors.selected, "removed matches are highlighted");
+    assert.equal(list._children[2]._children[1].attrs.background, client.colors.selected, "added matches are highlighted");
+    client.diffFindJump(-1, host.cx);
+    assert.deepEqual(scrolled, [3, 2], "the find cursor maps to the paired row");
+  } finally {
+    host.shutdown();
+  }
+});

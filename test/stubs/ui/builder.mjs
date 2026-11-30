@@ -168,6 +168,8 @@ export class VirtualListScrollHandle {
   release() {}
 }
 
+export const ScrollHandle = VirtualListScrollHandle;
+
 export const Element = El;
 export const Text = (s) => make("text").set("text", s);
 

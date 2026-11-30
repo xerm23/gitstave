@@ -19,8 +19,20 @@ export async function readChanges() {
 
 // No rows: the controller's normalizeChangeDiff parses the stub's text, so a
 // test shapes the diff pane by setting backend.diffText, plus any other fields
-// of the read in backend.diffExtra (a note, a kind).
-export function changeDiff() { ctl().diffCalls = (ctl().diffCalls ?? 0) + 1; return Promise.resolve({ text: ctl().diffText ?? "", ...(ctl().diffExtra ?? {}) }); }
+// of the read in backend.diffExtra (a note, a kind). The whitespace and
+// context options the drawers pass are recorded and echoed, the way the real
+// reader echoes them.
+export function changeDiff(_repo, entry, opts = {}) {
+  const c = ctl();
+  c.diffCalls = (c.diffCalls ?? 0) + 1;
+  (c.diffOptions ??= []).push({ ignoreWhitespace: Boolean(opts?.ignoreWhitespace), context: opts?.context ?? null });
+  return Promise.resolve({
+    text: ctl().diffText ?? "",
+    whitespace: Boolean(opts?.ignoreWhitespace),
+    context: opts?.context ?? 3,
+    ...(ctl().diffExtra ?? {}),
+  });
+}
 export function writeChanges() { return Promise.resolve({ ok: true }); }
 
 // The row menu's commit actions, recorded for the UI-layer tests with the
@@ -46,11 +58,28 @@ export function worktreeState(_repo, paths) {
   return Promise.resolve(state);
 }
 
-export function headCommitMessage() { return Promise.resolve(null); }
+export async function headCommitMessage(_repo, { raw = false } = {}) {
+  const message = ctl().headMessage ?? null;
+  return raw && message ? [message.subject, message.body].join("\n\n") : message;
+}
+
+// The restore-one-file write, recorded for the UI-layer tests.
+export function writeRestoreFile(_repo, _reviewed, sha, path, _isCurrent, opts = {}) {
+  const c = ctl();
+  (c.restoreWrites ??= []).push({ sha, path, force: Boolean(opts?.force) });
+  return Promise.resolve(c.restoreResult ?? { ok: true, action: "restore", code: "ok", message: `Restored ${path}.`, changes: null });
+}
 
 export function writeDiffLines(_repo, _reviewed, entry, action, patch, picked) {
   const c = ctl();
   c.lineWrites ??= [];
   c.lineWrites.push({ key: entry?.key ?? null, action, patch, picked: [...picked] });
   return Promise.resolve({ ok: true, action, code: "ok", message: "", changes: null });
+}
+
+export async function restoreFileState(repo, path) {
+  const changes = await readChanges(repo);
+  const fingerprints = await worktreeState(repo, [path]);
+  return { review: changes.review, fingerprint: fingerprints[path],
+    dirty: Object.values(changes.groups).flat().some((entry) => entry.path === path) };
 }

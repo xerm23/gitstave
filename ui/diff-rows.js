@@ -2,7 +2,8 @@
 // already. This turns the former into the same row shape the drawers draw,
 // and decorates either kind for drawing: syntax runs coloured by the file's
 // format (the lexer shared with Better Files), and the changed words inside a
-// paired removed/added line marked, the way delta's word diff does.
+// paired removed/added line marked, the way delta's word diff does. The
+// side-by-side layout pairs the same runs into two visual columns.
 import { languageOf, tokenizeLine, WHOLE_FILE_LINES } from "./syntax.js";
 
 export function parseDiffRows(text) {
@@ -192,6 +193,81 @@ function segments(text) {
     out.push({ text: match[0], start: match.index, end: match.index + match[0].length });
   }
   return out;
+}
+
+// Side-by-side pairing of a unified diff's rows: within each hunk, a run of
+// removed rows followed by a run of added ones is one edit, paired by
+// position the way markRows pairs words; leftovers pair with an empty other
+// side, and context rows appear on both sides at their own line numbers.
+// Each side entry carries the original row index (`at`) so the caller can
+// look the row's decoration up, and `sidePairIndex` maps a row index to the
+// visual position it is drawn at. Cached per rows identity.
+const sideCache = new WeakMap();
+
+export function sidePairs(rows) {
+  if (!Array.isArray(rows) || !rows.length) return [];
+  const cached = sideCache.get(rows);
+  if (cached) return cached.items;
+  const items = [];
+  const index = [];
+  let oldNum = 0, newNum = 0;
+  const hunk = (row) => {
+    const match = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)?/.exec(String(row.text ?? ""));
+    if (match) { oldNum = Number(match[1]); newNum = Number(match[2]); }
+  };
+  for (let i = 0; i < rows.length;) {
+    const row = rows[i];
+    if (row.kind === "@") {
+      hunk(row);
+      index[i] = items.length;
+      items.push({ kind: "@", row, at: i });
+      i++;
+      continue;
+    }
+    if (row.kind !== "-" && row.kind !== "+" && row.kind !== " ") {
+      index[i] = items.length;
+      items.push({ kind: "", row, at: i });
+      i++;
+      continue;
+    }
+    if (row.kind === " ") {
+      index[i] = items.length;
+      items.push({ left: { row, number: oldNum, at: i }, right: { row, number: newNum, at: i } });
+      oldNum++; newNum++; i++;
+      continue;
+    }
+    // A run of removed rows followed by a run of added ones is one edit.
+    const minus = [], plus = [];
+    let j = i;
+    while (j < rows.length && rows[j].kind === "-") minus.push(j++);
+    while (j < rows.length && rows[j].kind === "+") plus.push(j++);
+    const pairs = Math.min(minus.length, plus.length);
+    for (let k = 0; k < pairs; k++) {
+      const left = minus[k], right = plus[k];
+      index[left] = items.length; index[right] = items.length;
+      items.push({ left: { row: rows[left], number: rows[left].number, at: left },
+        right: { row: rows[right], number: rows[right].number, at: right } });
+    }
+    for (let k = pairs; k < minus.length; k++) {
+      index[minus[k]] = items.length;
+      items.push({ left: { row: rows[minus[k]], number: rows[minus[k]].number, at: minus[k] }, right: null });
+    }
+    for (let k = pairs; k < plus.length; k++) {
+      index[plus[k]] = items.length;
+      items.push({ left: null, right: { row: rows[plus[k]], number: rows[plus[k]].number, at: plus[k] } });
+    }
+    oldNum += minus.length;
+    newNum += plus.length;
+    i = j;
+  }
+  sideCache.set(rows, { items, index });
+  return items;
+}
+
+/** The visual position a row index is drawn at in the side-by-side layout. */
+export function sidePairIndex(rows) {
+  sidePairs(rows);
+  return sideCache.get(rows)?.index ?? [];
 }
 
 // Splits the row's runs at the char range and tags the covered parts.

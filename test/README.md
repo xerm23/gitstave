@@ -6,8 +6,8 @@ mod's `herdr` import to a small host that runs `git` with `execFile`.
 From the repository root:
 
 ```sh
-node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs
-node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-refresh.test.js test/ui-cache.test.js test/ui-held.test.js
+node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs test/search.test.mjs test/commit-extras.test.js
+node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-refresh.test.js test/ui-cache.test.js test/ui-held.test.js test/ui-search.test.js
 node --test test/diff-rows.test.mjs test/cache.test.mjs
 ```
 
@@ -193,3 +193,15 @@ node --test test/diff-rows.test.mjs test/cache.test.mjs
   keeping the in-memory copy and the selection.
 
 Fixtures live in the system temp folder and are removed when each file ends.
+
+- `search.test.mjs` exercises all five search modes with real Git, including
+  literal paths, option-like queries, branch scope, commit IDs and pagination.
+- `commit-extras.test.js` exercises remote permalinks, user-selected patch
+  export, merge refusal, detached worktrees, and queued file restores with
+  index, HEAD, ignored-file and working-copy guards.
+- `ui-search.test.js` covers the History toolbar, keyboard focus, content
+  submission, branch scope, paging, timeouts and invalidated queries.
+- Phase 9 additions to `commit-actions.test.js` exercise batch cherry-pick and
+  revert with real Git. The History UI tests cover extended selection,
+  keyboard menus and drawer actions. The diff UI tests cover context,
+  whitespace, find, copying selected lines and side-by-side pairing.
