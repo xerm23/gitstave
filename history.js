@@ -93,8 +93,30 @@
 //     any patch text is read. Text diffs stop at 4000 rows or 512 KiB and set
 //     truncated. Binary bytes are never decoded into the UI.
 //
-// All errors are thrown Error objects carrying Git's own message. historyPage
-// uses snapshot.tips, not live refs; create a new snapshot to see new commits.
+//   compareDetails(repo, from, to, options?) -> Promise<comparison>
+//     The changed files between any two commits — a parent, an ancestor, or a
+//     commit on a divergent branch — with the same files[]/stats/paging shape
+//     commitDetails uses, via `git diff from to`. Both ids are full commit
+//     object ids; anything else is refused. options.fileOffset/fileLimit page
+//     the list exactly as commitDetails does.
+//     comparison = { from, to, files, filesOffset, filesLimit, totalFiles,
+//                    filesTruncated, nextFilesOffset, stats }
+//
+//   compareDiff(repo, from, to, file) -> Promise<diff>
+//     One file of the same comparison, with commitDiff's diff shape: rename
+//     sides, literal pathspecs, binary and size limits, row caps. `from` may
+//     be any commit id, not just `to`'s parent.
+//
+//   commitAncestor(repo, base, tip) -> Promise<boolean>
+//     True when base is an ancestor of tip (`git merge-base --is-ancestor`).
+//
+//   rebaseRange(repo, base, tip) -> Promise<commit[]>
+//     The commits Git will replay when rebasing tip onto base, oldest first:
+//     `git log --reverse base..tip`. commit = { hash, short, parents,
+//     subject, merge }, so a range containing merges can be shown as such.
+//
+//   All errors are thrown Error objects carrying Git's own message. historyPage
+//   uses snapshot.tips, not live refs; create a new snapshot to see new commits.
 // ---------------------------------------------------------------------------
 
 import { READ, git, gitError, asPath, resolveRepo, listWorktrees } from "./git.js";
@@ -398,6 +420,37 @@ async function parentSubjects(root, parents) {
   }));
 }
 
+// The changed files between two snapshots, read from a `diff`/`diff-tree` argv
+// base: name-status for the statuses, numstat for the counts. Shared by
+// commitDetails (commit against a parent) and compareDetails (any two
+// commits).
+async function readChangedFiles(root, base) {
+  const [statusResult, numstatResult] = await Promise.all([
+    git(root, [...READ, ...base, "--name-status", "--"]),
+    git(root, [...READ, ...base, "--numstat", "--"]),
+  ]);
+  if (statusResult.code !== 0) throw new Error(gitError(statusResult, "git diff failed"));
+  if (numstatResult.code !== 0) throw new Error(gitError(numstatResult, "git diff --numstat failed"));
+  const all = parseFileList(statusResult.stdout, numstatResult.stdout);
+  const stats = { files: all.length, add: 0, del: 0, binary: 0 };
+  for (const file of all) {
+    stats.add += file.add;
+    stats.del += file.del;
+    if (file.binary) stats.binary++;
+  }
+  return { files: all, stats };
+}
+
+function filePage(all, options) {
+  const offset = Math.max(0, Math.floor(Number(options?.fileOffset) || 0));
+  const requested = Math.floor(Number(options?.fileLimit) || 0);
+  const limit = requested > 0 ? Math.min(MAX_FILE_LIMIT, requested) : Math.max(1, all.length);
+  const slice = all.slice(offset, offset + limit);
+  const nextFilesOffset = offset + slice.length < all.length ? offset + slice.length : null;
+  return { files: slice, filesOffset: offset, filesLimit: limit, totalFiles: all.length,
+    filesTruncated: nextFilesOffset !== null, nextFilesOffset };
+}
+
 /** Metadata and changed files for the drawer, compared against `parent`
  *  (default: the first parent). Root commits compare against the empty tree.
  *  options.fileOffset/fileLimit page the file list. See the contract at the
@@ -422,38 +475,53 @@ export async function commitDetails(repo, sha, parent, options = {}) {
   const base = chosen
     ? ["diff", "--no-ext-diff", "--no-textconv", "-M", "-z", chosen, sha]
     : ["diff-tree", "--root", "--no-commit-id", "-r", "--no-ext-diff", "--no-textconv", "-M", "-z", sha];
-  const [statusResult, numstatResult, parentInfo] = await Promise.all([
-    git(root, [...READ, ...base, "--name-status", "--"]),
-    git(root, [...READ, ...base, "--numstat", "--"]),
+  const [{ files: all, stats }, parentInfo] = await Promise.all([
+    readChangedFiles(root, base),
     parentSubjects(root, parents),
   ]);
-  if (statusResult.code !== 0) throw new Error(gitError(statusResult, "git diff failed"));
-  if (numstatResult.code !== 0) throw new Error(gitError(numstatResult, "git diff --numstat failed"));
 
-  const all = parseFileList(statusResult.stdout, numstatResult.stdout);
   const refs = sortRefs(parseRefs(decorations));
-  const stats = { files: all.length, add: 0, del: 0, binary: 0 };
-  for (const file of all) {
-    stats.add += file.add;
-    stats.del += file.del;
-    if (file.binary) stats.binary++;
-  }
   for (const info of parentInfo) info.compared = info.sha === chosen;
-  const offset = Math.max(0, Math.floor(Number(options?.fileOffset) || 0));
-  const requested = Math.floor(Number(options?.fileLimit) || 0);
-  const limit = requested > 0 ? Math.min(MAX_FILE_LIMIT, requested) : Math.max(1, all.length);
-  const slice = all.slice(offset, offset + limit);
-  const nextFilesOffset = offset + slice.length < all.length ? offset + slice.length : null;
+  const page = filePage(all, options);
   return {
     sha: hash, short, parents: parentInfo, parent: chosen,
     author, email, time: Number(time),
     committer, committerEmail, commitTime: Number(commitTime),
     subject, message, refs, head: refs.some((ref) => ref.head || ref.kind === "detached"),
     merge: parents.length > 1, root: parents.length === 0,
-    files: slice, filesOffset: offset, filesLimit: limit, totalFiles: all.length,
-    filesTruncated: nextFilesOffset !== null, nextFilesOffset,
+    ...page,
     stats,
   };
+}
+
+/** The changed files between any two commits, via `git diff from to`: a
+ *  parent, an ancestor, or a commit on a divergent branch. Same files[]/
+ *  stats/paging shape as commitDetails. See the contract at the top of this
+ *  file. */
+export async function compareDetails(repo, from, to, options = {}) {
+  const root = repo?.root;
+  if (!root) throw new Error("compareDetails needs a resolved repository");
+  if (!objectId(from) || !objectId(to)) throw new Error("Invalid commit identity");
+  await verifyCommits(root, [from, to]);
+  const { files: all, stats } = await readChangedFiles(root,
+    ["diff", "--no-ext-diff", "--no-textconv", "-M", "-z", from, to]);
+  return { from, to, ...filePage(all, options), stats };
+}
+
+// Both compare endpoints must still name commits; Git's own words say which
+// one no longer does. A bare --verify accepts any well-formed hex id, so
+// ^{commit} is what makes it check the object is really there.
+async function verifyCommits(root, shas) {
+  for (const sha of shas) {
+    if (!await commitAvailable(root, sha)) throw new Error(`Commit ${sha.slice(0, 8)} is not available in this repository.`);
+  }
+}
+
+export async function commitAvailable(root, sha) {
+  if (!objectId(sha)) return false;
+  const result = await git(root, [...READ, "rev-parse", "--verify", "-q", `${sha}^{commit}`]);
+  if (result.code !== 0 && result.code !== 1) throw new Error(gitError(result, "Could not check commit"));
+  return result.code === 0 && result.stdout.trim() === sha;
 }
 
 function sizeText(bytes) {
@@ -511,34 +579,51 @@ export async function commitDiff(repo, sha, parent, file) {
   const root = repo?.root;
   if (!root) throw new Error("commitDiff needs a resolved repository");
   if (!objectId(sha)) throw new Error("Invalid commit identity");
-  const path = typeof file === "string" ? file : file?.path;
-  if (typeof path !== "string" || !path) throw new Error("commitDiff needs a file path");
-  const oldPath = typeof file === "object" && file && typeof file.oldPath === "string" ? file.oldPath : null;
-  const status = typeof file === "object" && file ? file.status ?? null : null;
-
   const pResult = await git(root, [...READ, "show", "-s", "--format=%P", sha, "--"]);
   if (pResult.code !== 0) throw new Error(gitError(pResult, "git show failed"));
   const parents = pResult.stdout.trim() ? pResult.stdout.trim().split(" ").filter(Boolean) : [];
   const chosen = parent == null || parent === "" ? (parents[0] ?? null) : String(parent);
   if (chosen && !objectId(chosen)) throw new Error("Invalid parent identity");
   if (chosen && !parents.includes(chosen)) throw new Error(`Commit ${sha.slice(0, 8)} has no parent ${chosen}.`);
+  return snapshotFileDiff(root, chosen, sha, file);
+}
+
+/** One file of a two-commit comparison: the same diff shape as commitDiff,
+ *  with `from` allowed to be any commit id, not just `to`'s parent. */
+export async function compareDiff(repo, from, to, file) {
+  const root = repo?.root;
+  if (!root) throw new Error("compareDiff needs a resolved repository");
+  if (!objectId(from) || !objectId(to)) throw new Error("Invalid commit identity");
+  await verifyCommits(root, [from, to]);
+  return snapshotFileDiff(root, from, to, file);
+}
+
+// The diff of one file between a base snapshot (a commit id, or null for the
+// empty tree) and a commit. Renames send both sides to git; binary, oversized
+// and truncated changes stay bounded exactly the way the drawer's own diff
+// does.
+async function snapshotFileDiff(root, base, sha, file) {
+  const path = typeof file === "string" ? file : file?.path;
+  if (typeof path !== "string" || !path) throw new Error("A file path is required");
+  const oldPath = typeof file === "object" && file && typeof file.oldPath === "string" ? file.oldPath : null;
+  const status = typeof file === "object" && file ? file.status ?? null : null;
 
   // Both rename sides go to git, or -M sees only an add and no old blob.
   const paths = oldPath && oldPath !== path ? [literal(oldPath), literal(path)] : [literal(path)];
-  const base = chosen
-    ? ["diff", "--no-ext-diff", "--no-textconv", "-M", "-z", chosen, sha]
+  const diffBase = base
+    ? ["diff", "--no-ext-diff", "--no-textconv", "-M", "-z", base, sha]
     : ["diff-tree", "--root", "--no-commit-id", "-r", "--no-ext-diff", "--no-textconv", "-M", "-z", sha];
   const [numstatResult, newSize, oldSize] = await Promise.all([
-    git(root, [...READ, ...base, "--numstat", "--", ...paths]),
+    git(root, [...READ, ...diffBase, "--numstat", "--", ...paths]),
     blobSize(root, sha, path),
-    chosen ? blobSize(root, chosen, oldPath ?? path) : null,
+    base ? blobSize(root, base, oldPath ?? path) : null,
   ]);
   if (numstatResult.code !== 0) throw new Error(gitError(numstatResult, "git diff --numstat failed"));
   const counts = parseNumstatRecords(numstatResult.stdout)
     .find((record) => record.path === path || (oldPath && record.oldPath === oldPath)) ?? null;
   if (!counts) {
     return {
-      path, oldPath, parent: chosen, status, add: 0, del: 0,
+      path, oldPath, parent: base, status, add: 0, del: 0,
       binary: false, oversized: false, truncated: false, reason: "empty",
       size: newSize ?? oldSize ?? null, note: "This file did not change in this comparison.",
       rows: [], lines: 0, preview: null,
@@ -547,7 +632,7 @@ export async function commitDiff(repo, sha, parent, file) {
   const size = newSize ?? oldSize ?? null;
   if (counts.binary) {
     return {
-      path, oldPath, parent: chosen, status, add: 0, del: 0,
+      path, oldPath, parent: base, status, add: 0, del: 0,
       binary: true, oversized: false, truncated: false, reason: "binary",
       size, note: `Binary file${size == null ? "" : ` (${sizeText(size)})`}; preview not shown.`,
       rows: [], lines: 0, preview: { kind: "binary", size },
@@ -560,15 +645,15 @@ export async function commitDiff(repo, sha, parent, file) {
       ? `Large change (${changed} lines)`
       : `Large file (${sizeText(largest)}${oldPath ? ", rename" : ""})`;
     return {
-      path, oldPath, parent: chosen, status, add: counts.add, del: counts.del,
+      path, oldPath, parent: base, status, add: counts.add, del: counts.del,
       binary: false, oversized: true, truncated: true, reason: "oversized",
       size, note: `${why}; preview limited to ${MAX_ROWS} rows and 512 KiB.`,
       rows: [], lines: 0, preview: { kind: "oversized", lines: changed, size, largest },
     };
   }
 
-  const patch = chosen
-    ? ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", "--unified=3", chosen, sha, "--", ...paths]
+  const patch = base
+    ? ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", "--unified=3", base, sha, "--", ...paths]
     : ["diff-tree", "--root", "--no-commit-id", "-r", "-p", "--no-color", "--no-ext-diff", "--no-textconv", "-M", "--unified=3", sha, "--", ...paths];
   const result = await git(root, [...READ, ...patch]);
   if (result.code !== 0) throw new Error(gitError(result, "git diff failed"));
@@ -577,8 +662,43 @@ export async function commitDiff(repo, sha, parent, file) {
   if (parsed.rows.length === 0) { note = "No text changes."; reason = "empty"; }
   else if (parsed.truncated) { note = `Diff truncated after ${MAX_ROWS} rows or 512 KiB.`; reason = "truncated"; }
   return {
-    path, oldPath, parent: chosen, status, add: counts.add, del: counts.del,
+    path, oldPath, parent: base, status, add: counts.add, del: counts.del,
     binary: false, oversized: false, truncated: parsed.truncated, reason,
     size, note, rows: parsed.rows, lines: parsed.rows.length, preview: null,
   };
+}
+
+/** True when `base` is an ancestor of `tip` — whether the interactive rebase
+ *  action applies, and which commits it would replay. */
+export async function commitAncestor(repo, base, tip) {
+  const root = repo?.root;
+  if (!root) throw new Error("commitAncestor needs a resolved repository");
+  if (!objectId(base) || !objectId(tip)) return false;
+  const result = await git(root, [...READ, "merge-base", "--is-ancestor", base, tip]);
+  if (result.code !== 0 && result.code !== 1) throw new Error(gitError(result, "git merge-base failed"));
+  return result.code === 0;
+}
+
+/** The commits Git will replay when rebasing `tip` onto `base`, oldest first.
+ *  Merge commits carry their parents so the range can show its topology. */
+export async function rebaseRange(repo, base, tip) {
+  const root = repo?.root;
+  if (!root) throw new Error("rebaseRange needs a resolved repository");
+  if (!objectId(base) || !objectId(tip)) throw new Error("Invalid commit identity");
+  const result = await git(root, [...READ, "log", "-z", "--reverse", "--date-order",
+    "--format=%H%x00%h%x00%P%x00%s", `${base}..${tip}`, "--"]);
+  if (result.code !== 0) throw new Error(gitError(result, "git log failed"));
+  // Like parseLog: the format's own NULs separate the fields, -z NUL-terminates
+  // the record, so the stream is one flat NUL-separated field list chunked by
+  // the format's width.
+  const fields = result.stdout.split("\0");
+  if (fields.at(-1) === "") fields.pop();
+  if (fields.length % 4 !== 0) throw new Error("Invalid history framing");
+  const commits = [];
+  for (let i = 0; i < fields.length; i += 4) {
+    const [hash, short, parents, subject] = fields.slice(i, i + 4);
+    const list = parents ? parents.split(" ").filter(Boolean) : [];
+    commits.push({ hash, short, parents: list, subject, merge: list.length > 1 });
+  }
+  return commits;
 }

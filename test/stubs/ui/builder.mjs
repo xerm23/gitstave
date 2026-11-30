@@ -34,6 +34,8 @@ export class El {
   on_double_click(_fn) { return this.self(); }
   on_mouse_down(btn, fn) { return this.set(`on_mouse_down:${btn}`, fn); }
   on_mouse_up(_btn, _fn) { return this.self(); }
+  on_mouse_down_out(fn) { return this.set("on_mouse_down_out", fn); }
+  on_window_mouse_up(btn, fn) { return this.set("on_window_mouse_up:" + btn, fn); }
   on_mouse_move(_fn) { return this.self(); }
   on_window_mouse_move(fn) { return this.set("on_window_mouse_move", fn); }
   on_scroll_wheel(fn) { return this.set("on_scroll_wheel", fn); }
@@ -42,7 +44,7 @@ export class El {
   on_resize(fn) { return this.set("on_resize", fn); }
   on_size_change(fn) { return this.set("on_size_change", fn); }
   on_item_click(fn) { this.attrs.on_item_click = fn; return this.self(); }
-  on_item_secondary_click(_fn) { return this.self(); }
+  on_item_secondary_click(fn) { this.attrs.on_item_secondary_click = fn; return this.self(); }
   track_focus(_h) { return this.self(); }
   track_scroll(_h) { return this.self(); }
   viewport_from_layout() { return this.self(); }

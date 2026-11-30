@@ -21,6 +21,18 @@ export async function readChanges() {
 export function changeDiff() { return Promise.resolve({ text: ctl().diffText ?? "" }); }
 export function writeChanges() { return Promise.resolve({ ok: true }); }
 
+// The row menu's commit actions, recorded for the UI-layer tests with the
+// plan the controller captured at menu time.
+export function writeCommitAction(repo, action, plan, isCurrent, openRebase) {
+  const c = ctl();
+  (c.actionWrites ??= []).push({ action, plan: { ...plan } });
+  if (action === "rebase" && !c.actionResult && isCurrent()) {
+    openRebase();
+    return Promise.resolve({ ok: true, message: "Interactive rebase requested in a new terminal tab." });
+  }
+  return Promise.resolve(c.actionResult ?? { ok: true, action, code: "ok", message: "", changes: null });
+}
+
 export function writeDiffLines(_repo, _reviewed, entry, action, patch, picked) {
   const c = ctl();
   c.lineWrites ??= [];

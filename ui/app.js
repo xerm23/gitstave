@@ -2,13 +2,16 @@
 // worktree, the cached history and changes snapshots, the folder watches, and
 // the keyboard focus. Views under ui/ only draw what this object exposes.
 import { View, div, svg } from "gpui-kit";
-import { h_flex, v_flex, VirtualListScrollHandle, InputState, TextareaState } from "gpui-base";
+import { h_flex, v_flex, VirtualListScrollHandle, InputState, TextareaState, Input } from "gpui-base";
 import {
-  checking, closeOverlay, focused, nextCommand, notify, panes, pickFolder, props, settings, spaces,
+  checking, closeOverlay, focused, nextCommand, notify, panes, pickFolder, props, settings, spaces, run, commands,
   window as hostWindow,
 } from "herdr";
-import { resolveRepo, listWorktrees, historySnapshot, historyPage, commitDetails, commitDiff } from "../history.js";
-import { readChanges, changeDiff, writeChanges, writeDiffLines } from "../changes.js";
+import {
+  resolveRepo, listWorktrees, historySnapshot, historyPage, commitDetails, commitDiff,
+  compareDetails, compareDiff, commitAncestor, commitAvailable, rebaseRange,
+} from "../history.js";
+import { readChanges, changeDiff, writeChanges, writeDiffLines, writeCommitAction } from "../changes.js";
 import { runRemote } from "../git.js";
 import { icon } from "./icons.js";
 import { WatchManager } from "../watch.js";
@@ -16,9 +19,10 @@ import {
   cachedChanges, cachedWorktrees, forgetRepo, hydrate, historySelection, patchChanges, patchHistorySelection,
   putChanges, putHistory, putWorktrees, rememberRepo, rememberedRepo, sharedHistory, sharedHistoryFor,
 } from "./cache.js";
-import { actionButton, branchBadge, emptyState, metricText, tab } from "./chrome.js";
+import { actionButton, branchBadge, chip, emptyState, metricText, tab } from "./chrome.js";
 import { laneColor } from "./lanes.js";
 import { renderHistory } from "./history-view.js";
+import { ROW, DETAIL_DIVIDER_H, DETAIL_MIN_H, GRAPH_MIN_ROWS, HISTORY_CHROME_H } from "./history-view.js";
 import { renderChanges, DIFF_ROW, DIFF_BUTTON_RIGHT, DIFF_BUTTON_GAP, DIFF_BUTTON_H, DIFF_BUTTON_TOP_PAD } from "./changes-view.js";
 import { parseDiffRows, diffWidth, decorateDiffRows, decoPending } from "./diff-rows.js";
 import { loadTheme, resolveTheme, appAppearance, refreshTheme } from "./theme.js";
@@ -71,6 +75,10 @@ function freshHistory() {
     snapshot: null, commits: [], rows: [], width: 1, nextLanes: null, nextOffset: 0, hasMore: false,
     selected: null, parent: null, details: null, detailsKey: null, detailsLoading: false, detailsError: null,
     diff: null, diffKey: null, diffLoading: false, error: null, loaded: false,
+    // The ordered comparison pair, tracked by full commit id: from is the
+    // first selected commit, to the second. `compare` is the loaded range
+    // between them; `compareKey` orders concurrent reads.
+    pair: null, compare: null, compareKey: null, compareLoading: false, compareError: null,
   };
 }
 
@@ -233,7 +241,17 @@ export default class Gitstave extends View {
     this.historyTimer = false; this.changesTimer = false; this.worktreesTimer = false;
     this.pendingChangesDirty = false;
     this.detailsTimer = false;
-    this.detailsSeq = 0; this.commitDiffSeq = 0; this.changeDiffSeq = 0;
+    this.detailsSeq = 0; this.commitDiffSeq = 0; this.changeDiffSeq = 0; this.compareSeq = 0;
+    // The measured History content area (logical pixels, from the body's
+    // on_size_change) with the split's own state: the user's preferred drawer
+    // height and the press that owns a divider drag.
+    this.historyViewport = null;
+    this.historyDetailPref = null;
+    this.historyDrag = false;
+    // The right-click row menu and the dialog one of its actions opened.
+    this.rowMenu = null;
+    this.rowAsk = null;
+    this.rowInput = null;
     this.metrics = { openAt: this.openAt, firstRows: null, firstCached: null, firstUsable: null,
       historyRead: null, changesRead: null, detailsRead: null, diffRead: null, refreshes: 0 };
 
@@ -241,6 +259,7 @@ export default class Gitstave extends View {
     this.ids = {
       history: `gc-history-${uid}`, files: `gc-files-${uid}`, changeDiff: `gc-change-diff-${uid}`,
       commitFiles: `gc-commit-files-${uid}`, commitDiff: `gc-commit-diff-${uid}`,
+      compareFiles: `gc-compare-files-${uid}`,
     };
     this.handle = cx.focus_handle();
     this.historyScroll = VirtualListScrollHandle.new();
@@ -248,6 +267,7 @@ export default class Gitstave extends View {
     this.commitFilesScroll = VirtualListScrollHandle.new();
     this.commitDiffScroll = VirtualListScrollHandle.new();
     this.changeDiffScroll = VirtualListScrollHandle.new();
+    this.compareFilesScroll = VirtualListScrollHandle.new();
     this.commitSubject = InputState.new({ placeholder: "Commit subject" });
     this.commitBody = TextareaState.new({ placeholder: "Description", rows: 2 });
     for (const field of [this.commitSubject, this.commitBody]) {
@@ -309,12 +329,15 @@ export default class Gitstave extends View {
   }
 
   resetLoads() {
+    this.rowMenu = null;
+    this.dismissCommitDialog();
+    this.historyDrag = false;
     this.historyBusy = false; this.historyAgain = false; this.historySeq++;
     this.changesBusy = false; this.changesAgain = false; this.changesAgainDirty = false; this.changesSeq++;
     this.moreBusy = false; this.loadingMore = false; this.moreAsked = null; this.moreWanted = false; this.moreFailedAt = 0;
     this.worktreesBusy = false; this.worktreesAgain = false;
     this.loading = { history: false, changes: false };
-    this.detailsSeq++; this.commitDiffSeq++; this.changeDiffSeq++;
+    this.detailsSeq++; this.commitDiffSeq++; this.changeDiffSeq++; this.compareSeq++;
     this.changeDiffBusy = null; this.changeDiffAgain = false;
   }
 
@@ -587,6 +610,18 @@ export default class Gitstave extends View {
       // when the signature matches.
       if (same) return;
       this.applyHistorySnapshot(snapshot);
+      const pair = this.history.pair;
+      if (pair) {
+        const ends = [pair.from, pair.to].filter(Boolean);
+        const available = await Promise.all(ends.map((sha) =>
+          this.historyIndex(sha) >= 0 || commitAvailable(root, sha)));
+        if (!this.current(gen, root) || this.scope !== scope) return;
+        if (this.history.pair === pair && available.includes(false)) {
+          const keep = ends[available.indexOf(true)];
+          this.closeDetails();
+          if (keep) this.selectCommit(keep, cx);
+        }
+      }
       this.metrics.firstRows = this.metrics.firstRows ?? (Date.now() - this.openAt);
       this.metrics.firstUsable = this.metrics.firstUsable ?? this.metrics.firstRows;
       putHistory(repo.commonDir || repo.gitDir, root, scope, this.historyCacheState());
@@ -627,7 +662,7 @@ export default class Gitstave extends View {
     };
     if (selected && old.details?.sha !== selected) this.history.details = null;
     if (!selected) this.history.details = null;
-    if (this.history.diffKey && this.history.diff && this.history.details?.sha !== selected) {
+    if (!this.history.pair?.to && this.history.diffKey && this.history.diff && this.history.details?.sha !== selected) {
       this.history.diff = null; this.history.diffKey = null;
     }
   }
@@ -636,6 +671,9 @@ export default class Gitstave extends View {
     if (scope === this.scope) { cx.notify(); return; }
     this.saveHistorySelection();
     this.scope = scope;
+    this.detailsSeq++; this.commitDiffSeq++; this.compareSeq++;
+    this.rowMenu = null;
+    this.dismissCommitDialog();
     this.historyBusy = false; this.historyAgain = false; this.historySeq++;
     // A scope switch starts a different snapshot, so no pagination state from
     // the old one may survive: a stale latch would block every later fetch at
@@ -811,11 +849,180 @@ export default class Gitstave extends View {
 
   commitRowClicked(key, cx) {
     if (key === "__more") { this.askMore(cx); return; }
+    const mods = this.lastMods;
+    this.lastMods = null;
+    if (mods?.control || mods?.platform) { this.controlCommitClicked(key, cx); return; }
+    // A normal click goes back to one selected commit: the pair, if any, is
+    // dropped and the parent-based drawer returns.
     this.selectCommit(key, cx);
+  }
+
+  // Ctrl+click builds the ordered comparison pair. With no pair yet the first
+  // pick becomes From (and in a one-pane layout the graph stays visible);
+  // the second completes the pair and opens the comparison. Ctrl+clicking
+  // either end of a pair removes it; a third row replaces the second pick.
+  controlCommitClicked(hash, cx) {
+    const h = this.history;
+    if (this.historyIndex(hash) < 0) return;
+    const pair = h.pair;
+    if (pair?.to) {
+      if (hash === pair.from) {
+        h.pair = { from: pair.to, to: null };
+        this.resetCompareState();
+        this.selectCommit(pair.to, cx, { immediate: false, keepPair: true });
+        return;
+      }
+      if (hash === pair.to) {
+        h.pair = { from: pair.from, to: null };
+        this.resetCompareState();
+        this.selectCommit(pair.from, cx, { immediate: false, keepPair: true });
+        return;
+      }
+      h.pair = { from: pair.from, to: hash };
+      h.selected = hash;
+      this.openComparison(cx);
+      return;
+    }
+    if (pair?.from) {
+      if (hash === pair.from) {
+        // Ctrl+click the only pick: the comparison is cancelled entirely.
+        this.clearPairState();
+        this.closeDetails();
+        cx.notify();
+        return;
+      }
+      h.pair = { from: pair.from, to: hash };
+      h.selected = hash;
+      this.openComparison(cx);
+      return;
+    }
+    if (hash === h.selected) {
+      this.closeDetails();
+      cx.notify();
+      return;
+    }
+    if (h.selected) {
+      h.pair = { from: h.selected, to: hash };
+      h.selected = hash;
+      this.openComparison(cx);
+      return;
+    }
+    // No selection: the first pick, kept visible in one-pane layouts.
+    h.pair = { from: hash, to: null };
+    h.selected = hash;
+    this.saveHistorySelection();
+    this.scheduleDetails(cx, true);
+    cx.notify();
+  }
+
+  resetCompareState() {
+    const h = this.history;
+    h.compare = null; h.compareKey = null; h.compareLoading = false; h.compareError = null;
+  }
+
+  clearPairState() {
+    this.compareSeq++;
+    this.history.pair = null;
+    this.resetCompareState();
+  }
+
+  // The pair is complete: show the comparison (one pane switches to it) and
+  // read the changed-file list, keyed by the ordered pair so a stale read can
+  // never replace a newer one.
+  openComparison(cx) {
+    this.detailsSeq++;
+    this.history.parent = null;
+    this.history.details = null;
+    this.history.detailsKey = null;
+    this.history.detailsLoading = false;
+    this.closeCommitDiff();
+    this.saveHistorySelection();
+    if (this.historyOnePane()) this.pane = "detail";
+    this.loadComparison(cx);
+    cx.notify();
+  }
+
+  loadComparison(cx) {
+    const repo = this.repo, pair = this.history.pair;
+    if (!repo || !pair?.from || !pair.to) return;
+    const key = `${pair.from}|${pair.to}`;
+    if (this.history.compareKey === key && this.history.compare) return;
+    const gen = this.gen, root = repo.root;
+    const seq = ++this.compareSeq;
+    this.history.compareKey = key;
+    this.history.compare = null;
+    this.history.compareLoading = true;
+    this.history.compareError = null;
+    if (this.view === "history") cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const compare = await compareDetails(repo, pair.from, pair.to);
+        if (!this.current(gen, root) || this.compareSeq !== seq
+          || this.history.pair?.from !== pair.from || this.history.pair?.to !== pair.to) return;
+        this.history.compare = compare;
+        this.history.compareLoading = false;
+        cx.notify();
+      } catch (e) {
+        if (!this.current(gen, root) || this.compareSeq !== seq
+          || this.history.pair?.from !== pair.from || this.history.pair?.to !== pair.to) return;
+        this.history.compareLoading = false;
+        this.history.compareError = String(e?.message ?? e);
+        this.lastMessage = this.history.compareError;
+        cx.notify();
+      }
+    });
+  }
+
+  compareFileClicked(key, cx) {
+    const file = this.history.compare?.files?.find((f) => f.path === key);
+    if (file) this.openCompareDiff(cx, file);
+  }
+
+  openCompareDiff(cx, file) {
+    const repo = this.repo, pair = this.history.pair;
+    if (!repo || !pair?.from || !pair.to || !file) return;
+    const key = `${pair.from}|${pair.to}|${file.path}`;
+    if (this.history.diffKey === key && this.history.diff) return;
+    const old = this.history.diff;
+    this.history.diffKey = key;
+    this.history.diff = old?.path === file.path ? { ...old, loading: true } : { path: file.path, rows: [], loading: true, add: 0, del: 0 };
+    this.history.diffLoading = true;
+    const gen = this.gen, root = repo.root, seq = ++this.commitDiffSeq;
+    if (this.historyOnePane()) this.pane = "detail";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const started = Date.now();
+      try {
+        const diff = await compareDiff(repo, pair.from, pair.to, file);
+        if (!this.current(gen, root) || this.commitDiffSeq !== seq || this.history.diffKey !== key) return;
+        this.history.diff = { ...diff, width: diffWidth(diff.rows ?? []) };
+        this.history.diffLoading = false;
+        this.metrics.diffRead = Date.now() - started;
+        try { this.commitDiffScroll.scroll_to_item(0); } catch {}
+        cx.notify();
+      } catch (e) {
+        if (!this.current(gen, root) || this.commitDiffSeq !== seq || this.history.diffKey !== key) return;
+        this.history.diff = { path: file.path, rows: [], note: String(e?.message ?? e), loading: false };
+        this.history.diffLoading = false;
+        this.lastMessage = String(e?.message ?? e);
+        cx.notify();
+      }
+    });
+  }
+
+  // Back to a single selection: the To commit becomes the selected one and
+  // its parent-based drawer (with the merge-parent picker) returns.
+  clearPairToSingle(cx) {
+    const pair = this.history.pair;
+    this.clearPairState();
+    const keep = pair?.to ?? pair?.from ?? null;
+    if (keep) this.selectCommit(keep, cx);
+    cx.notify();
   }
 
   selectCommit(hash, cx, opts = {}) {
     if (!hash) return;
+    if (!opts.keepPair) this.clearPairState();
     const index = this.historyIndex(hash);
     if (this.history.selected !== hash) {
       this.history.selected = hash;
@@ -825,7 +1032,7 @@ export default class Gitstave extends View {
       this.history.diff = null;
       this.history.diffKey = null;
     }
-    if (this.narrow) this.pane = "detail";
+    if (this.historyOnePane()) this.pane = "detail";
     this.handle.focus();
     this.saveHistorySelection();
     this.scheduleDetails(cx, opts.immediate !== false);
@@ -861,7 +1068,7 @@ export default class Gitstave extends View {
 
   async loadDetails(cx) {
     const repo = this.repo, sha = this.history.selected;
-    if (!repo || !sha) return;
+    if (!repo || !sha || this.history.pair?.to) return;
     const key = `${sha}|${this.history.parent ?? ""}`;
     if (this.history.detailsKey === key && this.history.details) return;
     const gen = this.gen, root = repo.root;
@@ -917,7 +1124,7 @@ export default class Gitstave extends View {
     this.history.diff = old?.path === file.path ? { ...old, loading: true } : { path: file.path, rows: [], loading: true, add: 0, del: 0 };
     this.history.diffLoading = true;
     const gen = this.gen, root = repo.root, seq = ++this.commitDiffSeq;
-    if (this.narrow) this.pane = "detail";
+    if (this.historyOnePane()) this.pane = "detail";
     cx.notify();
     cx.spawn(async (cx) => {
       const started = Date.now();
@@ -941,16 +1148,314 @@ export default class Gitstave extends View {
 
   closeCommitDiff() {
     this.history.diff = null; this.history.diffKey = null; this.history.diffLoading = false;
-    if (this.narrow) this.pane = "detail";
+    if (this.historyOnePane()) this.pane = "detail";
   }
 
   closeDetails() {
-    this.history.selected = null; this.history.details = null; this.history.detailsKey = null;
-    this.history.diff = null; this.history.diffKey = null; this.pane = "list";
+    this.history.parent = null; this.history.selected = null; this.history.details = null; this.history.detailsKey = null;
+    this.history.diff = null; this.history.diffKey = null;
+    this.clearPairState();
+    this.pane = "list";
     this.saveHistorySelection();
   }
 
   backToList() { this.pane = "list"; }
+
+  // ---- the resizable split --------------------------------------------
+  //
+  // The History body is one measured box: its height (minus the fixed scope
+  // toolbar and column header) is what the divider drag splits, and what
+  // decides whether both panes fit at all. The preference is the user's
+  // dragged height; every render re-clamps it against the room there
+  // actually is, so a shrunken pane stays usable and a regrown one restores
+  // the chosen split.
+
+  measureHistoryArea(size, cx) {
+    const zoom = Number(settings().zoom) || 1;
+    const width = size.width / zoom, height = size.height / zoom;
+    const had = this.historyViewport;
+    if (had && Math.abs(had.width - width) < 1 && Math.abs(had.height - height) < 1) return;
+    this.historyViewport = { width, height };
+    if (this.historyOnePane()) this.historyDrag = false;
+    cx.notify();
+  }
+
+  historySplitHeight() {
+    const height = Number(this.historyViewport?.height);
+    return Number.isFinite(height) && height > 0 ? height - HISTORY_CHROME_H : null;
+  }
+
+  // The one-pane fallback: narrow layouts, or too little height for the graph
+  // minimum (three commit rows) beside the drawer minimum.
+  historyOnePane() {
+    if (this.narrow) return true;
+    const split = this.historySplitHeight();
+    if (split == null) return false;
+    return split < DETAIL_DIVIDER_H + GRAPH_MIN_ROWS * ROW + DETAIL_MIN_H;
+  }
+
+  historyDetailPx() {
+    const pref = this.historyDetailPref ?? this.detailHeight();
+    const split = this.historySplitHeight();
+    if (split == null) return Math.max(DETAIL_MIN_H, Math.min(360, pref));
+    const max = split - DETAIL_DIVIDER_H - GRAPH_MIN_ROWS * ROW;
+    if (max < DETAIL_MIN_H) return DETAIL_MIN_H;
+    return Math.max(DETAIL_MIN_H, Math.min(pref, max));
+  }
+
+  // One press of the divider owns the whole gesture: window moves follow the
+  // drag even after the pointer has left the divider or the pane, clamping at
+  // both ends, and the first move without the left button ends it.
+  dragHistoryDivider(e, cx) {
+    if (!this.historyDrag) return;
+    if (e?.pressed_button !== "left") { this.historyDrag = false; cx.notify(); return; }
+    const y = Number(e?.local_position?.y) / (Number(settings().zoom) || 1);
+    const height = Number(this.historyViewport?.height);
+    if (!Number.isFinite(y) || !Number.isFinite(height) || height <= 0) return;
+    const max = height - HISTORY_CHROME_H - DETAIL_DIVIDER_H - GRAPH_MIN_ROWS * ROW;
+    if (max < DETAIL_MIN_H) return;
+    // The pointer names the divider's place inside the measured body; the
+    // drawer takes everything below it.
+    this.historyDetailPref = Math.max(DETAIL_MIN_H, Math.min(max, height - y - DETAIL_DIVIDER_H));
+    cx.notify();
+  }
+
+  // ---- the row menu ----------------------------------------------------
+
+  // The row event supplies its full ID, then the bubbling press on the
+  // History body positions the popup in the same coordinates it is drawn in.
+  openRowMenu(key, _event, cx) {
+    if (this.checkingMode || !this.repo || this.rowAsk) return;
+    this.rowMenu = null;
+    const index = this.historyIndex(key);
+    const commit = this.history.commits[index];
+    if (!commit) { cx.notify(); return; }
+    this.handle.focus();
+    const repo = this.repo;
+    const sources = (commit.refs ?? []).filter((ref) => ref.kind === "remote"
+      || (ref.kind === "branch" && ref.name !== repo.branch));
+    this.rowMenu = {
+      sources, hash: commit.hash, short: commit.short ?? commit.hash.slice(0, 8), subject: commit.subject,
+      parents: commit.parents ?? [], merge: commit.parents.length > 1,
+      gen: this.gen, root: this.repo.root,
+      head: this.repo.head ?? null, branch: this.repo.branch ?? null,
+      rebaseCheck: Boolean(this.repo.head), canRebase: false,
+      anchor: { left: 4, top: 4 },
+    };
+    cx.notify();
+    // The rebase item needs a proper ancestor of the current tip: one cheap
+    // read, started here, lights the item up (or keeps it inert).
+    const menu = this.rowMenu;
+    if (repo.branch && repo.head && commit.hash !== repo.head) {
+      const hash = commit.hash, head = repo.head;
+      cx.spawn(async (cx) => {
+        const ok = await commitAncestor(repo, hash, head).catch(() => false);
+        if (this.rowMenu === menu) {
+          this.rowMenu.rebaseCheck = false;
+          this.rowMenu.canRebase = ok;
+          cx.notify();
+        }
+      });
+    }
+  }
+
+  positionRowMenu(event, cx) {
+    if (!this.rowMenu || !event.local_position) return;
+    const zoom = Number(settings().zoom) || 1;
+    const { width, height } = this.historyViewport ?? { width: this.width, height: this.height };
+    const x = event.local_position.x / zoom, y = event.local_position.y / zoom;
+    const left = Math.max(4, Math.min(x, width - 246 - 4));
+    const top = Math.max(4, y + 240 <= height - 4 ? y : Math.min(y, height - 4) - 240);
+    this.rowMenu.anchor = { left, top };
+    cx.notify();
+  }
+
+  // The menu's commands in their groups. Merge is shown only on a branch and
+  // only when a different local or remote-tracking ref names this commit;
+  // rebase is inert until the ancestry read says the commit is a proper
+  // ancestor of the tip (or the host cannot launch the editor's terminal).
+  rowMenuItems() {
+    const m = this.rowMenu;
+    if (!m) return [];
+    const groups = [[
+      { id: "branch", label: "New branch…", glyph: "branch" },
+      { id: "tag", label: "New tag…", glyph: "tag" },
+    ]];
+    if (m.branch && m.sources.length && m.hash !== m.head) {
+      groups.push([{ id: "merge", label: `Merge into ${m.branch}…`, glyph: "merge" }]);
+    }
+    groups.push([
+      { id: "rebase", label: "Interactive rebase to here…", glyph: "rotate-cw",
+        disabled: m.rebaseCheck || !m.canRebase || !this.canLaunchTerminal() },
+      { id: "reset", label: "Reset to here…", glyph: "back", danger: true },
+    ]);
+    groups.push([
+      { id: "cherry", label: "Cherry pick commit…", glyph: "commit" },
+      { id: "checkout", label: "Checkout commit…", glyph: "check" },
+      { id: "revert", label: "Revert commit…", glyph: "trash", danger: true },
+    ]);
+    return groups;
+  }
+
+  // Only a host that can start a terminal may take the interactive rebase.
+  canLaunchTerminal() {
+    return commands().some((command) => command.name === "terminal.open"
+      && ["folder", "argv", "place"].every((key) => command.args.some((arg) => arg.name === key)));
+  }
+
+  dismissCommitDialog() {
+    this.rowInput?.release();
+    this.rowInput = null;
+    this.rowAsk = null;
+  }
+
+  menuAction(id, cx) {
+    const m = this.rowMenu;
+    if (!m) return;
+    this.rowMenu = null;
+    const base = {
+      kind: id, hash: m.hash, short: m.short, subject: m.subject,
+      gen: m.gen, root: m.root, head: m.head, branch: m.branch,
+      merge: m.merge,
+      error: null, busy: false, conflicted: false,
+    };
+    if (id === "branch" || id === "tag") {
+      this.rowInput = InputState.new({ placeholder: id === "branch" ? "Branch name" : "Tag name" });
+      this.rowInput.on("submit", (_e, eventCx) => this.commitAskExec(eventCx));
+      this.rowAsk = { ...base, name: "" };
+      try { this.rowInput.focus(); } catch {}
+    } else if (id === "merge") {
+      this.rowAsk = { ...base, sources: m.sources, source: m.sources[0] ?? null };
+    } else if (id === "rebase") {
+      if (!m.canRebase || !this.canLaunchTerminal()) { cx.notify(); return; }
+      this.rowAsk = { ...base, replay: null, replayLoading: true, replayError: null, canRebase: m.canRebase };
+      const ask = this.rowAsk, repo = this.repo;
+      cx.spawn(async (cx) => {
+        let replay = null, error = null;
+        try { replay = await rebaseRange(repo, m.hash, m.head); }
+        catch (e) { error = String(e?.message ?? e); }
+        if (this.rowAsk === ask) {
+          this.rowAsk.replay = replay;
+          this.rowAsk.replayLoading = false;
+          this.rowAsk.replayError = error;
+          cx.notify();
+        }
+      });
+    } else if (id === "reset") {
+      this.rowAsk = { ...base, mode: "mixed", hardAsk: false };
+    } else {
+      // cherry / checkout / revert; a merge commit asks for its mainline.
+      this.rowAsk = { ...base, mainline: null, parentsInfo: m.parents.map((sha) => ({ sha, short: shortSha(sha) })) };
+      if (m.merge && (id === "cherry" || id === "revert")) {
+        const ask = this.rowAsk, repo = this.repo;
+        cx.spawn(async (cx) => {
+          try {
+            const details = await commitDetails(repo, m.hash);
+            if (this.rowAsk === ask) {
+              this.rowAsk.parentsInfo = details.parents ?? [];
+              cx.notify();
+            }
+          } catch {}
+        });
+      }
+    }
+    cx.notify();
+  }
+
+  // One menu action, after the dialog's confirmation. The worktree, HEAD and
+  // source ref are rechecked against what the menu captured — here against
+  // the on-screen state, and again inside writeCommitAction against Git —
+  // before anything runs; the write rides the same per-worktree queue as
+  // stage/unstage/commit, so Changes edits and row actions cannot interleave.
+  commitAskExec(cx) {
+    const ask = this.rowAsk;
+    if (!ask || ask.busy || ask.conflicted) return;
+    if (ask.kind === "reset" && ask.mode === "hard" && !ask.hardAsk) return;
+    if ((ask.kind === "cherry" || ask.kind === "revert") && ask.merge && !ask.mainline) return;
+    const repo = this.repo;
+    if (!repo) return;
+    if (!this.current(ask.gen, ask.root)) {
+      ask.error = "The worktree changed under the menu. Open the row again.";
+      cx.notify();
+      return;
+    }
+    if (this.repo.branch !== ask.branch || (this.repo.head ?? null) !== (ask.head ?? null)) {
+      ask.error = `HEAD moved since the menu opened (${shortSha(ask.head)} → ${shortSha(this.repo.head)}). Review the row and try again.`;
+      cx.notify();
+      return;
+    }
+    const plan = { sha: ask.hash, head: ask.head, branch: ask.branch };
+    if (ask.kind === "branch" || ask.kind === "tag") {
+      const name = String(this.rowInput?.value() ?? "").trim();
+      if (!name) { ask.error = "Enter a name."; cx.notify(); return; }
+      plan.name = name;
+    }
+    if (ask.kind === "merge") {
+      const source = ask.source;
+      if (!source) return;
+      plan.ref = (source.kind === "remote" ? "refs/remotes/" : "refs/heads/") + source.name;
+    }
+    if (ask.kind === "reset") plan.mode = ask.mode ?? "mixed";
+    if ((ask.kind === "cherry" || ask.kind === "revert") && ask.mainline != null) plan.mainline = ask.mainline;
+
+    if (ask.kind === "rebase" && (!ask.canRebase || !ask.replay?.length || !this.canLaunchTerminal())) return;
+    const action = ask.kind === "cherry" ? "cherry-pick" : ask.kind;
+    const root = repo.root, gen = this.gen;
+    ask.busy = true;
+    ask.error = null;
+    this.pendingWrites++;
+    this.writing = true;
+    cx.notify();
+    const prior = this.writeQueues.get(root) ?? Promise.resolve();
+    const current = () => this.current(gen, root) && this.rowAsk === ask;
+    const openRebase = () => run("terminal.open", {
+      place: "tab", folder: root, argv: ["git", "rebase", "-i", "--rebase-merges", ask.hash],
+    });
+    const task = prior.catch(() => {}).then(() => writeCommitAction(repo, action, plan, current, openRebase));
+    this.writeQueues.set(root, task.catch(() => {}));
+    cx.spawn(async (cx) => {
+      let result;
+      try { result = await task; }
+      catch (e) { result = { ok: false, code: "git-error", message: String(e?.message ?? e) }; }
+      this.pendingWrites = Math.max(0, this.pendingWrites - 1);
+      this.writing = this.pendingWrites > 0;
+      if (this.closed) return;
+      if (!this.current(gen, root)) return;
+      // Any diff read that started before this write may hold pre-write data.
+      this.changeDiffEpoch++;
+      const ok = Boolean(result?.ok);
+      if (ok) {
+        if (this.rowAsk === ask) this.dismissCommitDialog();
+        this.lastMessage = result?.message || (({
+          branch: `Branched ${plan.name} at ${ask.short}.`,
+          tag: `Tagged ${plan.name} at ${ask.short}.`,
+          merge: `Merged ${plan.ref ?? ask.short} into ${ask.branch ?? "HEAD"}.`,
+          reset: `Reset ${ask.branch ?? "HEAD"} to ${ask.short} (--${plan.mode}).`,
+          "cherry-pick": `Cherry-picked ${ask.short}.`,
+          checkout: `Checked out ${ask.short} (detached HEAD).`,
+          revert: `Reverted ${ask.short}.`,
+        })[action] ?? "Done.");
+      } else if (result?.code === "conflict") {
+        // Git stopped on conflicts and left its operation state behind: say
+        // so, and leave the dialog open pointing at the worktree.
+        ask.busy = false;
+        ask.conflicted = true;
+        ask.error = `${result.message} (${result.changes?.operation?.label ?? "Git operation"} in progress). Resolve, continue or abort it in the worktree — the Changes tab shows its state.`;
+        this.lastMessage = result.message;
+      } else {
+        ask.busy = false;
+        ask.error = result?.message ?? "The action failed.";
+        this.lastMessage = ask.error;
+      }
+      if (result?.changes) this.applyChanges(normalizeChanges(result.changes), { initial: false });
+      else this.refreshChanges(cx, { refresh: true, quiet: true, dirty: true });
+      // HEAD, refs and the worktree list all moved: re-read them too.
+      this.refreshHistory(cx, { refresh: true, quiet: true });
+      this.loadWorktrees(cx, true);
+      putChanges(root, this.changesCacheState());
+      cx.notify();
+    });
+  }
 
   saveHistorySelection() {
     const root = this.repo?.root;
@@ -1548,7 +2053,7 @@ export default class Gitstave extends View {
   diffRowAt(e) {
     const rows = this.changes.diff?.rows;
     if (!Array.isArray(rows) || !rows.length) return -1;
-    const y = Number(e?.local_position?.y);
+    const y = Number(e?.local_position?.y) / (Number(settings().zoom) || 1);
     if (!Number.isFinite(y)) return -1;
     const offset = this.diffScrollY();
     const zoom = Number(settings().zoom) || 1;
@@ -1856,6 +2361,168 @@ export default class Gitstave extends View {
           .child(actionButton("gcc-discard-ok", "Discard", (cx) => this.confirmDiscard(cx), t, { primary: true, compact: true }))));
   }
 
+  // The dialog one of the row menu's actions opened: a name prompt, the
+  // merge's source and destination, the rebase's replay list, the reset
+  // modes with Hard's explicit second confirmation, a merge commit's
+  // mainline picker, or the checkout's detached-HEAD explanation. A failure
+  // or a conflict says so in place; a conflict also points at the operation
+  // state the Changes tab now shows.
+  rowAskDialog(t) {
+    const ask = this.rowAsk;
+    if (!ask) return null;
+    const mono = settings().font_family ?? "JetBrains Mono";
+    const cancel = () => actionButton("gch-ask-cancel", ask.conflicted ? "Close" : "Cancel",
+      (cx) => { this.dismissCommitDialog(); cx.notify(); }, t, { compact: true });
+    // Once Git stopped on conflicts the dialog only points at the operation
+    // state; the action itself is closed until it is resolved in the worktree.
+    const run = (label, fn, opts = {}) => ask.conflicted
+      ? null
+      : actionButton("gch-ask-ok", label, (cx) => fn(cx), t, { primary: true, compact: true, ...opts, disabled: ask.busy || opts.disabled });
+    const card = (w, title, body, actions) => v_flex().w(Math.max(1, Math.min(w, this.width - 12))).flex_none().max_h(Math.max(1, Math.min(480, this.height - 12))).overflow_y_scrollbar().p(16).gap(10).rounded(8)
+      .bg(t.surface).border_1().border_color(t.border)
+      .child(div().id("gch-ask-title").text_size(13).font_semibold().text_color(t.foreground).child(title))
+      .children(body.filter(Boolean))
+      .when(Boolean(ask.error), (e) => e.child(div().id("gch-ask-error").text_size(10.5).text_color(t.ansi1)
+        .cursor_pointer().hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => { cx.write_to_clipboard(String(ask.error)); this.lastMessage = "Copied."; cx.notify(); })
+        .child(ask.error)))
+      .child(h_flex().gap(7).items_center()
+        .when(ask.busy, (e) => e.child(div().text_size(10).text_color(t.dim).child("running…")))
+        .child(div().flex_1())
+        .children(actions.filter(Boolean)));
+
+    if (ask.kind === "branch" || ask.kind === "tag") {
+      return v_flex().id("gch-ask").absolute().inset_0().items_center().justify_center()
+        .bg(`${t.background}e6`)
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .child(card(380, ask.kind === "branch" ? `New branch at ${ask.short}` : `New tag at ${ask.short}`, [
+          div().text_size(11).text_color(t.muted).child(`${ask.subject} — ${ask.hash.slice(0, 12)}…`),
+          h_flex().h(28).w_full().items_center()
+            .child(Input.new(this.rowInput).id("gch-ask-input").flex_1().h(28).text_size(11.5)
+              .text_color(t.foreground).bg(t.input).border_1().border_color(t.border).rounded(5).px(7)),
+          div().text_size(9.5).text_color(t.dim)
+            .child(ask.kind === "branch"
+              ? "Creates the branch at this commit and keeps the current checkout. Git reports a duplicate name."
+              : "Creates a lightweight tag at this commit. Git reports a duplicate name."),
+        ], [cancel(), run(ask.kind === "branch" ? "Create branch" : "Create tag", (cx) => this.commitAskExec(cx))]));
+    }
+
+    if (ask.kind === "merge") {
+      const sources = ask.sources ?? [];
+      const picked = ask.source;
+      return v_flex().id("gch-ask").absolute().inset_0().items_center().justify_center()
+        .bg(`${t.background}e6`)
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .child(card(400, "Merge", [
+          h_flex().gap(8).items_center().text_size(11)
+            .child(div().w(76).flex_none().text_color(t.dim).child("Source"))
+            .child(picked ? chip(picked.name, picked.kind === "remote" ? t.ansi4 : t.ansi2, t, { colored: true,
+              glyph: picked.kind === "remote" ? "cloud" : "branch" }) : div().text_color(t.blocked).child("none")),
+          ...(sources.length > 1 ? [div().text_size(10).text_color(t.dim).child("Several refs point at this commit — pick the source:")] : []),
+          ...(sources.length > 1 ? sources.map((s, i) => h_flex().id(`gch-ask-source-${i}`)
+            .h(24).px(8).items_center().rounded(5).cursor_pointer()
+            .bg(ask.source === s ? t.selected : t.raised)
+            .hover((st) => st.bg(t.hover))
+            .on_click((_e, cx) => { ask.source = s; cx.notify(); })
+            .child(div().text_size(10.5).child(`${s.kind === "remote" ? "remote " : ""}${s.name}`))) : []),
+          h_flex().gap(8).items_center().text_size(11)
+            .child(div().w(76).flex_none().text_color(t.dim).child("Destination"))
+            .child(chip(ask.branch ?? "detached HEAD", t.accent, t, { colored: true, glyph: "branch" })),
+          div().text_size(9.5).text_color(t.dim)
+            .child(`Merges the source into ${ask.branch ?? "HEAD"}. Conflicts leave the merge in progress for you to resolve in the worktree.`),
+        ], [cancel(), run("Merge", (cx) => this.commitAskExec(cx), { disabled: !picked })]));
+    }
+
+    if (ask.kind === "rebase") {
+      const replay = ask.replay ?? [];
+      return v_flex().id("gch-ask").absolute().inset_0().items_center().justify_center()
+        .bg(`${t.background}e6`)
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .child(card(440, `Rebase onto ${ask.short}`, [
+          div().text_size(11).text_color(t.muted).child(`Commits Git will replay on ${ask.branch ?? "detached HEAD"}:`),
+          ask.replayLoading ? div().text_size(11).text_color(t.dim).child("reading…") : null,
+          ask.replayError ? div().text_size(10.5).text_color(t.ansi1).child(ask.replayError) : null,
+          ...replay.map((c) => h_flex().h(22).px(6).gap(7).items_center()
+            .child(div().w(60).flex_none().font_family(mono).text_size(10).text_color(t.accent).child(c.short))
+            .child(div().min_w(0).flex_1().truncate().text_size(10.5).child(c.subject))
+            .when(c.merge, (e) => e.child(div().flex_none().text_size(9).text_color(t.dim).child("merge")))),
+          div().text_size(9.5).text_color(t.dim)
+            .child("Opens Git's interactive editor in a new terminal tab rooted at this worktree; merge topology is preserved (--rebase-merges)."),
+        ], [cancel(), run("Open in terminal", (cx) => this.commitAskExec(cx),
+          { disabled: ask.replayLoading || Boolean(ask.replayError) })]));
+    }
+
+    if (ask.kind === "reset") {
+      const modes = [
+        ["soft", "Soft — moves HEAD; the index and working files keep their changes."],
+        ["mixed", "Mixed — also resets the index; working files keep their changes."],
+        ["hard", "Hard — resets the index and working tree; uncommitted work is lost, and untracked files in the way can be overwritten."],
+      ];
+      const hard = ask.mode === "hard";
+      return v_flex().id("gch-ask").absolute().inset_0().items_center().justify_center()
+        .bg(`${t.background}e6`)
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .child(card(440, `Reset ${ask.branch ?? "HEAD"} to ${ask.short}`, [
+          ...modes.map(([mode, text]) => h_flex().id(`gch-ask-${mode}`).h(30).px(8).gap(8).items_center().rounded(6).cursor_pointer()
+            .bg(ask.mode === mode ? t.selected : t.raised)
+            .hover((s) => s.bg(t.hover))
+            .on_click((_e, cx) => { ask.mode = mode; ask.hardAsk = false; cx.notify(); })
+            .child(div().w(44).flex_none().text_size(11).font_semibold().text_color(ask.mode === mode ? t.accent : t.muted).child(mode))
+            .child(div().min_w(0).flex_1().text_size(10.5).text_color(t.muted).child(text))),
+          ...((ask.hardAsk && hard) ? [div().id("gch-ask-hard-warning").p(8).rounded(6).border_1().border_color(t.ansi1)
+            .text_size(10.5).text_color(t.ansi1)
+            .child("Hard reset discards every uncommitted change in this worktree. This cannot be undone.")] : []),
+        ], [
+          cancel(),
+          hard
+            ? (ask.hardAsk
+              ? run("Confirm hard reset", (cx) => this.commitAskExec(cx))
+              : run("Reset (hard)…", (cx) => { ask.hardAsk = true; cx.notify(); }))
+            : run(`Reset (${ask.mode})`, (cx) => this.commitAskExec(cx)),
+        ]));
+    }
+
+    if (ask.kind === "cherry" || ask.kind === "revert") {
+      const verb = ask.kind === "cherry" ? "Cherry pick" : "Revert";
+      if (!ask.merge) {
+        return v_flex().id("gch-ask").absolute().inset_0().items_center().justify_center()
+          .bg(`${t.background}e6`)
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .child(card(400, `${verb} ${ask.short}`, [
+            div().text_size(11).text_color(t.muted).child(`${ask.subject} — applied to ${ask.branch ?? "detached HEAD"} as a new commit.`),
+            div().text_size(9.5).text_color(t.dim).child(ask.kind === "cherry"
+              ? "Applies this commit's changes and creates a commit for them. Conflicts leave the cherry-pick in progress."
+              : "Creates a commit that reverses this commit. Conflicts leave the revert in progress."),
+          ], [cancel(), run(verb, (cx) => this.commitAskExec(cx))]));
+      }
+      const parents = ask.parentsInfo ?? [];
+      return v_flex().id("gch-ask").absolute().inset_0().items_center().justify_center()
+        .bg(`${t.background}e6`)
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .child(card(440, `${verb} merge ${ask.short}`, [
+          div().text_size(11).text_color(t.muted).child("This commit is a merge. Which parent is the mainline?"),
+          ...(parents.length ? parents.map((p, i) => h_flex().id(`gch-ask-p${i + 1}`).h(26).px(8).gap(8).items_center().rounded(6).cursor_pointer()
+            .bg(ask.mainline === i + 1 ? t.selected : t.raised)
+            .hover((s) => s.bg(t.hover))
+            .on_click((_e, cx) => { ask.mainline = i + 1; cx.notify(); })
+            .child(div().w(22).flex_none().text_size(10.5).text_color(t.dim).child(`P${i + 1}`))
+            .child(div().min_w(0).flex_1().truncate().text_size(10.5)
+              .child(`${p.short ?? (p.sha ?? "").slice(0, 8)} · ${p.subject ?? ""}`)))
+            : [div().text_size(11).text_color(t.dim).child("reading parents…")]),
+        ], [cancel(), run(verb, (cx) => this.commitAskExec(cx), { disabled: ask.mainline == null })]));
+    }
+
+    // checkout
+    return v_flex().id("gch-ask").absolute().inset_0().items_center().justify_center()
+      .bg(`${t.background}e6`)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .child(card(400, `Checkout ${ask.short}`, [
+        div().text_size(11).text_color(t.muted).child(ask.subject),
+        div().text_size(11).text_color(t.muted).child(`Checks out this exact commit in detached HEAD mode: HEAD moves off ${ask.branch ?? "the current commit"}, which keeps its commits and stays on its ref.`),
+        div().text_size(9.5).text_color(t.dim).child("Git reports any local changes that would block the checkout; nothing is discarded by the attempt."),
+      ], [cancel(), run("Checkout", (cx) => this.commitAskExec(cx))]));
+  }
+
   remoteDisabled(action) {
     const repo = this.repo;
     if (!repo || this.closed || !this.validated || this.remoteBusy || this.writing) return true;
@@ -2003,6 +2670,7 @@ export default class Gitstave extends View {
     if (view !== "history" && view !== "changes") return;
     if (this.view === view) { cx.notify(); return; }
     this.lastChangeClick = null;
+    this.historyDrag = false; this.rowMenu = null;
     this.view = view; this.pane = "list"; this.worktreesOpen = false; this.remoteOpen = false;
     cx.notify();
     if (!this.repo) return;
@@ -2065,10 +2733,11 @@ export default class Gitstave extends View {
       .when(this.worktreesOpen, (e) => e.child(this.worktreeMenu(t, cx)))
       .child(this.body(t, mono, cx))
       .child(this.footer(t))
-      // The confirmation paints last of all: children paint in order, and a
+      // The confirmations paint last of all: children paint in order, and a
       // dialog added before the body is painted over by it — present in the
       // tree, freezing the pane's handlers, and invisible.
-      .when(Boolean(this.discardAsk), (e) => e.child(this.discardDialog(t)));
+      .when(Boolean(this.discardAsk), (e) => e.child(this.discardDialog(t)))
+      .when(Boolean(this.rowAsk), (e) => e.child(this.rowAskDialog(t)));
   }
 
   worktreeSelector(t, cx, label) {
@@ -2236,6 +2905,10 @@ export default class Gitstave extends View {
     this.lastChangeClick = null;
     const key = e.key;
     const ks = e.keystroke;
+    if (this.rowAsk) {
+      if (key === "escape") { this.dismissCommitDialog(); this.handle.focus(); cx.stop_propagation(); cx.notify(); }
+      return;
+    }
     if (this.inputFocused) {
       if (key === "escape") {
         this.commitSubject.blur(); this.commitBody.blur();
@@ -2249,6 +2922,7 @@ export default class Gitstave extends View {
     if (ks === "ctrl-2" || ks === "ctrl-shift-c") { this.setView("changes", cx); cx.stop_propagation(); return; }
     if (key === "escape") {
       if (this.discardAsk) { this.cancelDiscard(cx); }
+      else if (this.rowMenu) { this.rowMenu = null; cx.notify(); }
       else if (this.view === "changes" && this.diffSelect) {
         this.diffSelect = null; this.diffHover = null; this.diffDrag = null;
         cx.notify();
@@ -2256,7 +2930,13 @@ export default class Gitstave extends View {
       else if (this.remoteOpen) { this.remoteOpen = false; cx.notify(); }
       else if (this.worktreesOpen) { this.worktreesOpen = false; cx.notify(); }
       else if (this.view === "history" && this.history.diff) { this.closeCommitDiff(); cx.notify(); }
-      else if (this.view === "history" && this.history.selected) { this.closeDetails(); cx.notify(); }
+      // A complete pair steps back to a single selection first; the drawer
+      // then shows that commit's parent-based diff again.
+      else if (this.view === "history" && this.history.pair?.to) { this.clearPairToSingle(cx); }
+      else if (this.view === "history" && this.history.selected) {
+        if (this.historyOnePane() && this.pane === "detail") this.backToList(); else this.closeDetails();
+        cx.notify();
+      }
       else if (this.view === "changes" && this.changes.diff) {
         if (this.narrow && this.pane === "detail") this.pane = "list";
         else { this.changes.diff = null; this.changes.diffKey = null; this.changes.diffSignature = null; }
@@ -2267,7 +2947,11 @@ export default class Gitstave extends View {
       cx.stop_propagation();
       return;
     }
-    if (this.narrow && (key === "backspace" || (e.modifiers.platform && key === "["))) {
+    if (this.view === "history" && this.history.diff) {
+      if (key === "backspace") { this.closeCommitDiff(); cx.stop_propagation(); cx.notify(); }
+      return;
+    }
+    if ((this.view === "history" ? this.historyOnePane() : this.narrow) && (key === "backspace" || (e.modifiers.platform && key === "["))) {
       if (this.pane === "detail") { this.pane = "list"; cx.notify(); cx.stop_propagation(); }
       return;
     }
@@ -2276,7 +2960,7 @@ export default class Gitstave extends View {
 
   historyKey(e, cx) {
     const key = e.key;
-    if (this.narrow && this.pane === "detail") {
+    if (this.historyOnePane() && this.pane === "detail") {
       if (key === "escape" || key === "backspace") { this.pane = "list"; cx.notify(); cx.stop_propagation(); return; }
     }
     // The host spells the arrow keys "down" and "up" — the spelling every other
@@ -2289,10 +2973,17 @@ export default class Gitstave extends View {
     if (key === "end") { this.lastHistory(cx); cx.stop_propagation(); return; }
     if (key === "enter") {
       if (!this.history.selected) this.firstHistory(cx);
-      else if (this.narrow) this.pane = "detail";
+      else if (this.historyOnePane()) this.pane = "detail";
       else if (!this.history.diff) {
-        const file = this.history.details?.files?.[0];
-        if (file) this.openCommitDiff(cx, file);
+        // With a comparison on screen, Enter previews its first file; with a
+        // single commit, the commit's own.
+        if (this.history.pair?.to) {
+          const file = this.history.compare?.files?.[0];
+          if (file) this.openCompareDiff(cx, file);
+        } else {
+          const file = this.history.details?.files?.[0];
+          if (file) this.openCommitDiff(cx, file);
+        }
       }
       this.handle.focus(); cx.stop_propagation(); cx.notify(); return;
     }
@@ -2327,6 +3018,7 @@ export default class Gitstave extends View {
 
   async close(_cx) {
     this.closed = true;
+    this.dismissCommitDialog();
     this.gen++;
     this.watch.cancel();
     try { this.historyScroll.release(); } catch {}
@@ -2334,6 +3026,7 @@ export default class Gitstave extends View {
     try { this.commitFilesScroll.release(); } catch {}
     try { this.commitDiffScroll.release(); } catch {}
     try { this.changeDiffScroll.release(); } catch {}
+    try { this.compareFilesScroll.release(); } catch {}
     try { this.commitSubject.release(); } catch {}
     try { this.commitBody.release(); } catch {}
     this.writeQueues.clear();

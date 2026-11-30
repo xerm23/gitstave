@@ -1,0 +1,346 @@
+// Fixture checks for writeCommitAction(): the History row menu's writes.
+// Every check drives the real git CLI in its own disposable repository (or a
+// linked worktree), covering the stale HEAD/ref refusals, operation blocking,
+// conflict recovery, the three reset modes and dirty checkouts.
+// Run: node --import ./test/stubs/hooks.mjs --test test/commit-actions.test.js
+import { after, test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { writeCommitAction, detectOperation } from "../changes.js";
+import { resolveRepo } from "../history.js";
+import { cleanup, commit, initRepo, remove, temp, write } from "./helpers.js";
+
+after(cleanup);
+
+const sh = (cwd, args) => execFileSync("git", args, {
+  cwd, encoding: "utf8", maxBuffer: 32 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"],
+});
+const trySh = (cwd, args) => { try { return sh(cwd, args); } catch { return null; } };
+const headOf = (dir) => sh(dir, ["rev-parse", "HEAD"]).trim();
+
+// The standard fixture: main carries tip1 and other; a feature branch carries
+// tip2 (shared.txt edited, feature.txt added). Every test gets a fresh one so
+// a write's side effects cannot leak between checks.
+async function fresh() {
+  const dir = initRepo(temp("gitstave-actions-"));
+  write(dir, "shared.txt", "one\n");
+  write(dir, "main-only.txt", "main\n");
+  const tip1 = commit(dir, "first", { day: 1 });
+  sh(dir, ["checkout", "-q", "-b", "feature"]);
+  write(dir, "shared.txt", "one\nfeature\n");
+  write(dir, "feature.txt", "feature\n");
+  const tip2 = commit(dir, "second on feature", { day: 2 });
+  sh(dir, ["checkout", "-q", "main"]);
+  const other = commit(dir, "third on main", { day: 3, files: { "main-only.txt": "main again\n" } });
+  return { dir, repo: await resolveRepo(dir), tip1, tip2, other };
+}
+
+test("writeCommitAction() creates a branch without moving the checkout", async () => {
+  const { dir, repo, tip1, tip2 } = await fresh();
+  const result = await writeCommitAction(repo, "branch", { sha: tip1, name: "topic", head: headOf(dir) });
+  assert.equal(result.ok, true);
+  assert.equal(result.code, "ok");
+  assert.equal(sh(dir, ["rev-parse", "--verify", "refs/heads/topic"]).trim(), tip1);
+  assert.equal(sh(dir, ["symbolic-ref", "--short", "HEAD"]).trim(), "main", "the checkout stays");
+  // A ref creation also checks the checkout shown when the menu opened.
+  const moved = await writeCommitAction(repo, "branch", { sha: tip2, name: "topic2", head: "0".repeat(40) });
+  assert.equal(moved.code, "stale");
+  assert.equal(trySh(dir, ["rev-parse", "--verify", "refs/heads/topic2"]), null);
+});
+
+test("writeCommitAction() creates a lightweight tag and reports duplicates", async () => {
+  const { dir, repo, tip1 } = await fresh();
+  sh(dir, ["config", "tag.gpgSign", "true"]);
+  const result = await writeCommitAction(repo, "tag", { sha: tip1, name: "v9", head: headOf(dir) });
+  assert.equal(result.ok, true);
+  assert.equal(sh(dir, ["cat-file", "-t", "refs/tags/v9"]).trim(), "commit", "lightweight");
+  assert.equal(sh(dir, ["rev-parse", "refs/tags/v9"]).trim(), tip1);
+
+  const dup = await writeCommitAction(repo, "tag", { sha: tip1, name: "v9", head: headOf(dir) });
+  assert.equal(dup.ok, false);
+  assert.equal(dup.code, "git-error");
+  assert.match(dup.message, /already exists/);
+  assert.ok(dup.changes, "status is refreshed even on failure");
+
+  const bad = await writeCommitAction(repo, "branch", { sha: tip1, name: "-oops", head: headOf(dir) });
+  assert.equal(bad.ok, false);
+  assert.equal(bad.code, "invalid");
+  assert.match(bad.message, /valid Git ref name/);
+
+  const spaces = await writeCommitAction(repo, "branch", { sha: tip1, name: "has space", head: headOf(dir) });
+  assert.equal(spaces.ok, false);
+  assert.equal(spaces.code, "invalid");
+});
+
+test("writeCommitAction() merges a named ref into the current branch", async () => {
+  const { dir, repo, tip2 } = await fresh();
+  const result = await writeCommitAction(repo, "merge", {
+    sha: tip2, ref: "refs/heads/feature", refSha: tip2, head: headOf(dir), branch: "main",
+  });
+  assert.equal(result.ok, true);
+  assert.ok(existsSync(join(dir, "feature.txt")), "the merge brought the file in");
+  assert.equal(sh(dir, ["log", "-1", "--format=%P"]).trim().split(" ").length, 2, "a merge commit was made");
+
+  // A moved source ref is refused as stale before any merge runs.
+  sh(dir, ["update-ref", "refs/heads/feature", sh(dir, ["rev-parse", "main"]).trim()]);
+  const stale = await writeCommitAction(repo, "merge", {
+    sha: tip2, ref: "refs/heads/feature", refSha: tip2, head: headOf(dir), branch: "main",
+  });
+  assert.equal(stale.ok, false);
+  assert.equal(stale.code, "stale");
+  assert.match(stale.message, /no longer points at/);
+});
+
+test("writeCommitAction() refuses a merge whose HEAD moved", async () => {
+  const { dir, repo, tip1, tip2 } = await fresh();
+  const wrongHead = await writeCommitAction(repo, "merge", {
+    sha: tip2, ref: "refs/heads/feature", refSha: tip2, head: tip1, branch: "main",
+  });
+  assert.equal(wrongHead.ok, false);
+  assert.equal(wrongHead.code, "stale");
+  assert.match(wrongHead.message, /HEAD changed/);
+  assert.equal(headOf(dir), sh(dir, ["rev-parse", "main"]).trim(), "nothing was merged");
+});
+
+test("writeCommitAction() blocks worktree actions mid-operation; ref writes still work", async () => {
+  const { dir, repo, tip1 } = await fresh();
+  // Two branches that both touched shared.txt, so their merge conflicts.
+  commit(dir, "main touches shared", { day: 4, files: { "shared.txt": "main version\n" } });
+  sh(dir, ["checkout", "-q", "-b", "conflicter", tip1]);
+  write(dir, "shared.txt", "conflicter version\n");
+  commit(dir, "conflicter touches shared", { day: 5 });
+  sh(dir, ["checkout", "-q", "main"]);
+  trySh(dir, ["merge", "--no-ff", "conflicter"]);
+  assert.equal((await detectOperation(repo))?.name, "merge");
+
+  const blocked = await writeCommitAction(repo, "checkout", { sha: tip1, head: headOf(dir) });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.code, "operation");
+  assert.match(blocked.message, /Finish a merge/);
+  const blockedReset = await writeCommitAction(repo, "reset", { sha: tip1, mode: "soft", head: headOf(dir) });
+  assert.equal(blockedReset.code, "operation");
+
+  const refOk = await writeCommitAction(repo, "branch", { sha: tip1, name: "mid-merge", head: headOf(dir) });
+  assert.equal(refOk.ok, true, "a ref write does not collide with the operation");
+  sh(dir, ["merge", "--abort"]);
+  assert.equal((await detectOperation(repo))?.name ?? null, null);
+});
+
+test("writeCommitAction() resets in soft, mixed and hard modes", async () => {
+  const { dir, repo, tip1, tip2 } = await fresh();
+  // A clean two-commit branch with local content staged and unstaged on top.
+  sh(dir, ["checkout", "-q", "-b", "resetter", tip1]);
+  commit(dir, "resetter ahead", { day: 4, files: { "shared.txt": "resetter\n" } });
+  write(dir, "staged.txt", "staged\n");
+  sh(dir, ["add", "staged.txt"]);
+  write(dir, "shared.txt", "resetter\nunstaged\n");
+  const head = headOf(dir);
+
+  const soft = await writeCommitAction(repo, "reset", { sha: tip1, mode: "soft", head });
+  assert.equal(soft.ok, true);
+  assert.equal(headOf(dir), tip1, "HEAD moved");
+  const softIndex = sh(dir, ["diff", "--name-only", "--cached"]).split(/\r?\n/);
+  assert.ok(softIndex.includes("staged.txt"), `soft keeps the staged file (${softIndex})`);
+  assert.ok(softIndex.includes("shared.txt"), "soft keeps the index ahead of the target");
+  assert.match(sh(dir, ["diff", "--name-only"]).trim(), /shared\.txt/, "soft keeps working files");
+
+  const mixed = await writeCommitAction(repo, "reset", { sha: tip1, mode: "mixed", head: tip1 });
+  assert.equal(mixed.ok, true);
+  assert.equal(sh(dir, ["diff", "--name-only", "--cached"]).trim(), "", "mixed resets the index");
+  assert.match(sh(dir, ["diff", "--name-only"]).trim(), /shared\.txt/, "mixed keeps working files");
+
+  // Hard overwrites the index and the working tree with the target's,
+  // including a file whose tracked content differed.
+  remove(dir, "staged.txt");
+  write(dir, "feature.txt", "uncommitted content in the way\n");
+  const hard = await writeCommitAction(repo, "reset", { sha: tip2, mode: "hard", head: tip1 });
+  assert.equal(hard.ok, true);
+  assert.equal(sh(dir, ["status", "--porcelain"]).trim(), "", "hard reset the index and working tree");
+  assert.match(sh(dir, ["show", "HEAD:shared.txt"]).trim(), /feature/);
+});
+
+test("writeCommitAction() refuses a reset whose HEAD moved", async () => {
+  const { dir, repo, tip1 } = await fresh();
+  const before = headOf(dir);
+  const stale = await writeCommitAction(repo, "reset", { sha: tip1, mode: "soft", head: "0".repeat(40) });
+  assert.equal(stale.ok, false);
+  assert.equal(stale.code, "stale");
+  assert.match(stale.message, /HEAD changed/);
+  assert.equal(headOf(dir), before, "nothing was reset");
+});
+
+test("writeCommitAction() cherry-picks a commit and asks a merge's mainline", async () => {
+  const { dir, repo, tip1, tip2 } = await fresh();
+  sh(dir, ["checkout", "-q", "-b", "pick", tip1]);
+  const picked = await writeCommitAction(repo, "cherry-pick", { sha: tip2, head: tip1, branch: "pick" });
+  assert.equal(picked.ok, true);
+  assert.equal(sh(dir, ["log", "-1", "--format=%s"]).trim(), "second on feature");
+  assert.ok(existsSync(join(dir, "feature.txt")));
+  assert.notEqual(headOf(dir), tip2, "a new commit was created");
+
+  // A merge commit needs -m: without it Git refuses; with it the mainline
+  // parent's side is kept and the pick is not itself a merge. The merge is
+  // made on a branch whose first-parent line does not already carry the
+  // feature changes, so the -m 1 diff is exactly what the merge brought in.
+  sh(dir, ["checkout", "-q", "-b", "mergey", tip1]);
+  commit(dir, "mergey base", { day: 5, files: { "main-only.txt": "mergey\n" } });
+  sh(dir, ["merge", "--no-ff", "-m", "merge feature", "feature"]);
+  const mergeSha = headOf(dir);
+  assert.equal(sh(dir, ["log", "-1", "--format=%P"]).trim().split(" ").length, 2, "a real merge");
+
+  const plain = await writeCommitAction(repo, "cherry-pick", { sha: mergeSha, head: mergeSha, branch: "mergey" });
+  assert.equal(plain.ok, false);
+  assert.equal(plain.code, "git-error");
+  assert.match(plain.message, /-m/);
+  trySh(dir, ["cherry-pick", "--abort"]);
+
+  sh(dir, ["checkout", "-q", "-b", "pickmerge", tip1]);
+  const withMain = await writeCommitAction(repo, "cherry-pick", {
+    sha: mergeSha, mainline: 1, head: tip1, branch: "pickmerge",
+  });
+  assert.equal(withMain.ok, true);
+  assert.equal(sh(dir, ["log", "-1", "--format=%P"]).trim().split(" ").length, 1, "the cherry-pick is not a merge");
+  assert.match(sh(dir, ["log", "-1", "--format=%s"]).trim(), /merge feature/);
+  assert.ok(existsSync(join(dir, "feature.txt")), "the merged side came in");
+});
+
+test("writeCommitAction() reverts a merge by mainline and a plain commit", async () => {
+  const { dir, repo, tip2 } = await fresh();
+  const head = headOf(dir);
+  const reverted = await writeCommitAction(repo, "revert", { sha: head, head, branch: "main" });
+  assert.equal(reverted.ok, true);
+  assert.match(sh(dir, ["log", "-1", "--format=%s"]).trim(), /Revert .third on main/);
+  assert.equal(sh(dir, ["show", "HEAD:main-only.txt"]).trim(), "main", "the reverted content is back");
+
+  // Reverting a merge needs -m; mainline 1 undoes the merged side while
+  // staying on the first parent's line.
+  sh(dir, ["merge", "--no-ff", "-m", "merge feature", "feature"]);
+  const mergeSha = headOf(dir);
+  const undo = await writeCommitAction(repo, "revert", {
+    sha: mergeSha, mainline: 1, head: mergeSha, branch: "main",
+  });
+  assert.equal(undo.ok, true);
+  assert.match(sh(dir, ["log", "-1", "--format=%s"]).trim(), /Revert .merge feature/);
+  assert.equal(existsSync(join(dir, "feature.txt")), false, "the merged side was undone");
+  assert.equal(sh(dir, ["log", "-1", "--format=%P"]).trim(), mergeSha, "it sits on the merge itself");
+  const stray = await writeCommitAction(repo, "revert", { sha: mergeSha, head: headOf(dir), branch: "main" });
+  assert.equal(stray.ok, false);
+  assert.equal(stray.code, "git-error");
+  assert.match(stray.message, /-m/);
+});
+
+test("writeCommitAction() checks out a commit detached and reports blocking changes", async () => {
+  const { dir, repo, tip1, tip2 } = await fresh();
+  const result = await writeCommitAction(repo, "checkout", { sha: tip1, head: headOf(dir) });
+  assert.equal(result.ok, true);
+  assert.equal(trySh(dir, ["symbolic-ref", "-q", "--short", "HEAD"]), null, "detached HEAD");
+  assert.equal(headOf(dir), tip1);
+
+  // Dirty files that the checkout would overwrite are Git's own refusal, and
+  // the message is passed through untouched.
+  sh(dir, ["checkout", "-q", "-B", "dirty", tip2]);
+  write(dir, "shared.txt", "uncommitted change\n");
+  const dirty = await writeCommitAction(repo, "checkout", { sha: tip1, head: tip2 });
+  assert.equal(dirty.ok, false);
+  assert.equal(dirty.code, "git-error");
+  assert.match(dirty.message, /local changes/i);
+  assert.equal(headOf(dir), tip2, "the checkout did not move");
+});
+
+test("writeCommitAction() reports a conflicted revert as resolvable state", async () => {
+  const { dir, repo, tip1, tip2 } = await fresh();
+  sh(dir, ["checkout", "-q", "-b", "conflicty", tip1]);
+  write(dir, "shared.txt", "one\nconflicty\n");
+  commit(dir, "conflicty change", { day: 6 });
+  const head = headOf(dir);
+  const result = await writeCommitAction(repo, "revert", { sha: tip2, head, branch: "conflicty" });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "conflict", "a conflicted write reports its operation state");
+  assert.match(result.message, /could not revert|error/i);
+  assert.equal(result.changes.operation?.name, "revert", "the fresh status shows the operation");
+  assert.ok(result.changes.conflictCount > 0, "the fresh status shows the conflicts");
+  // The person resolves and continues in the worktree, exactly as the
+  // dialog's message says.
+  write(dir, "shared.txt", "one\nresolved\n");
+  sh(dir, ["add", "shared.txt"]);
+  sh(dir, ["revert", "--continue"]);
+  assert.equal((await detectOperation(repo))?.name ?? null, null, "the operation is gone");
+});
+
+test("writeCommitAction() cancels when the worktree is no longer shown", async () => {
+  const { dir, repo, tip1 } = await fresh();
+  let shown = true;
+  const result = await writeCommitAction(repo, "branch", { sha: tip1, name: "gone", head: headOf(dir) }, () => shown);
+  assert.equal(result.ok, true);
+  shown = false;
+  const cancelled = await writeCommitAction(repo, "branch", { sha: tip1, name: "gone2" }, () => shown);
+  assert.equal(cancelled.ok, false);
+  assert.equal(cancelled.code, "cancelled");
+  assert.equal(trySh(dir, ["rev-parse", "--verify", "refs/heads/gone2"]), null);
+});
+
+test("writeCommitAction() refuses an unavailable commit and unknown actions", async () => {
+  const { dir, repo, tip1 } = await fresh();
+  const gone = await writeCommitAction(repo, "branch", { sha: "1".repeat(40), name: "nope", head: headOf(dir) });
+  assert.equal(gone.ok, false);
+  assert.equal(gone.code, "stale");
+  assert.match(gone.message, /no longer available/);
+
+  const unknown = await writeCommitAction(repo, "explode", { sha: tip1, head: headOf(dir) });
+  assert.equal(unknown.ok, false);
+  assert.equal(unknown.code, "invalid");
+
+  const noSha = await writeCommitAction(repo, "branch", { name: "nope", head: headOf(dir) });
+  assert.equal(noSha.code, "invalid");
+
+  const badMode = await writeCommitAction(repo, "reset", { sha: tip1, mode: "wet", head: headOf(dir) });
+  assert.equal(badMode.ok, false);
+  assert.equal(badMode.code, "invalid");
+});
+
+test("writeCommitAction() works inside a linked worktree without touching the main checkout", async () => {
+  const { dir, repo, tip1, tip2 } = await fresh();
+  const linked = join(tmpdir(), `gitstave-linked-${Date.now()}`);
+  sh(dir, ["worktree", "add", "-q", "-b", "linked", linked, tip1]);
+  try {
+    const linkedRepo = await resolveRepo(linked);
+    const result = await writeCommitAction(linkedRepo, "branch", { sha: tip2, name: "from-linked", head: headOf(linked) });
+    assert.equal(result.ok, true);
+    assert.equal(sh(linked, ["rev-parse", "--verify", "refs/heads/from-linked"]).trim(), tip2);
+    assert.equal(sh(dir, ["rev-parse", "HEAD"]).trim(), headOf(dir), "main checkout untouched");
+    const checkout = await writeCommitAction(linkedRepo, "checkout", { sha: tip2, head: headOf(linked) });
+    assert.equal(checkout.ok, true);
+    assert.equal(headOf(linked), tip2);
+    assert.equal(sh(dir, ["rev-parse", "HEAD"]).trim(), headOf(dir), "main checkout still untouched");
+  } finally {
+    sh(dir, ["worktree", "remove", "--force", linked]);
+  }
+});
+
+test("same-commit branch switches and replaced worktree identities refuse a write", async () => {
+  const { dir, repo, tip1, other } = await fresh();
+  sh(dir, ["checkout", "-qb", "other-name", other]);
+  const plan = { sha: tip1, head: other, branch: "main", mode: "hard" };
+  assert.equal((await writeCommitAction(repo, "reset", plan)).code, "stale");
+  assert.equal(headOf(dir), other);
+  assert.equal((await writeCommitAction({ ...repo, gitDir: repo.gitDir + "/old" },
+    "reset", { ...plan, branch: "other-name" })).code, "stale");
+  assert.equal(headOf(dir), other);
+});
+
+test("interactive rebase shares the write queue and checks its base", async () => {
+  const { repo, other, tip1, tip2 } = await fresh();
+  const plan = { sha: tip1, head: other, branch: "main" };
+  let launched = 0;
+  const launch = () => { launched++; };
+  assert.equal((await writeCommitAction(repo, "rebase", plan, true, launch)).ok, true);
+  assert.equal((await writeCommitAction(repo, "rebase", { ...plan, sha: tip2 }, true, launch)).ok, false);
+  const reset = writeCommitAction(repo, "reset", { ...plan, mode: "soft" });
+  const queued = writeCommitAction(repo, "rebase", plan, true, launch);
+  assert.equal((await reset).ok, true);
+  assert.equal((await queued).code, "stale");
+  assert.equal(launched, 1);
+});

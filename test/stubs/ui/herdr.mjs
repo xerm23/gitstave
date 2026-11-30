@@ -44,7 +44,15 @@ export function pickFolder() { return Promise.resolve(null); }
 export function closeOverlay() {}
 export function openOverlay() {}
 export function notify() {}
-export function run() { return null; }
+export function run(command, args) {
+  const b = bench();
+  if (b) (b.runs ??= []).push([command, args]);
+  return null;
+}
+export function commands() {
+  return bench()?.commands ?? [{ name: "terminal.open", args: ["argv", "folder", "place"].map((name) => ({ name })) }];
+}
+export function terminals() { return bench()?.terminals ?? []; }
 export function hc() { return Promise.resolve({ code: 0, stdout: "", stderr: "" }); }
 export function home() { return ""; }
 export function appHome() { return ""; }

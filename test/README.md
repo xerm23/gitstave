@@ -6,8 +6,8 @@ mod's `herdr` import to a small host that runs `git` with `execFile`.
 From `mods/gitstave`:
 
 ```sh
-node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/details.test.js test/history.test.js test/worktrees.test.js
-node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js
+node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/details.test.js test/history.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js
+node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js
 node --test test/diff-rows.test.mjs
 ```
 
@@ -20,13 +20,55 @@ node --test test/diff-rows.test.mjs
   lines, an unstage taking one hunk out of the index, and refusals when the
   displayed diff no longer matches or nothing is picked.
 
+- `commit-actions.test.js`: the History row menu's writes through
+  writeCommitAction(), each in its own disposable repository: branch and tag
+  creation (with Git's duplicate-name error and ref-name validation), merge
+  by named ref with a moved-source refusal and a stale-HEAD refusal,
+  operation blocking with ref writes still allowed, the three reset modes
+  over a staged and unstaged tree, cherry-pick and revert of plain commits
+  and of merges by mainline, detached checkout with Git's blocking-changes
+  error passed through, a conflicted revert reporting its resolvable
+  operation state, isCurrent cancellation, queued interactive rebase launch, same-commit branch switches, replaced worktree identities, and a linked worktree whose
+  writes leave the main checkout untouched.
 - `details.test.js`: root and merge comparisons, file paging after the first
   500, literal `[bracket]` paths, rename old/new sides, binary and oversized
   previews, and multi-megabyte single-line preflight.
+- `compare.test.js`: the two-commit comparison reads: compareDetails()
+  against commitDetails() for a parent, ancestors several commits back,
+  divergent branches with the sides flipping on order, renames and binary
+  files between arbitrary snapshots, file paging, invalid or missing commit
+  refusals; compareDiff() for text, renames, binary, oversized and unchanged
+  files; commitAncestor() in both directions; and rebaseRange() replaying
+  oldest-first with merge topology marked.
 - `history.test.js`: all-refs and current-branch snapshots, ref decorations,
   page boundaries against a one-shot lane layout, and refs moving mid-scroll.
 - `worktrees.test.js`: raw `git()`, `resolveRepo()` for main/linked/detached/
   unborn checkouts, and `listWorktrees()` including locked and prunable ones.
+- `ui-history.test.js`: the UI layer of the History improvements, on the same
+  stub host and controllable backends. Phase 1: the split divider's one-press
+  drag clamping at both limits and ending on the first button-less move, the
+  re-clamp on pane resize with the preference kept for the room returning,
+  the one-pane fallback when narrow or too short (no divider, full-height
+  drawer with Back), and the full-pane file preview — loading state
+  included — restored by Files and Escape with the split height and the
+  graph and file-list scroll handles untouched. Phase 2: the row menu opened
+  by the host's right-button press at the pointer's row (flipped and clamped
+  near the bottom), the pagination row skipped, selection preserved, Escape
+  and click-away dismissal, Merge's visibility rules, every action's dialog —
+  name prompts with Git's own duplicate error surfacing, the merge source
+  picker, Reset's explicit Hard confirmation, the merge mainline picker,
+  checkout's detached-HEAD explanation — the stale HEAD/worktree refusals
+  before any write, the conflicted outcome keeping the dialog open pointing
+  at the operation state, the rebase preview and its terminal handoff
+  (`git rebase -i --rebase-merges` in a tab rooted at the worktree, refused
+  when HEAD moved), host command capability checks, and the post-action refreshes. Phase 3: Ctrl+click
+  building, removing and replacing the ordered pair, a normal click returning
+  to a single selection, the comparison drawer with both IDs and its way
+  back to the parent-based diff, files opening in the phase-1 preview keyed
+  by the ordered pair, stale compare and file reads that cannot land, the
+  pair surviving pagination and ref-move refreshes but clearing on a scope
+  switch, and the one-pane rules (first pick keeps the graph, Back retains
+  the selection, Escape steps back to the single To).
 - `ui-pagination.test.js`: the UI layer. It loads the real controller and views
   under stubs that enforce the layout rules (no `cx.notify()`/`cx.spawn()`
   inside a render/layout pass), with a controllable history backend. It covers

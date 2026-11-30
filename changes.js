@@ -86,6 +86,10 @@
 //
 // - writeChanges serializes per worktree (queue keyed by gitDir), so two mod
 //   actions cannot interleave their index updates.
+// - writeCommitAction runs the History row menu's branch/tag/merge/reset/
+//   cherry-pick/checkout/revert on the same queue, rechecking HEAD and the
+//   source ref against the state the menu captured and refusing as stale
+//   when they moved.
 // - writeDiffLines stages, unstages or discards the picked rows of one file's
 //   displayed diff, through `git apply` with a patch rebuilt to carry only
 //   those rows. It rides the same queue and the same review token, and refuses
@@ -959,6 +963,167 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
     const changes = await refresh(repo);
     if (result.code === 0) return writeResult(act, "ok", "", changes);
     return writeResult(act, "git-error", gitMessage(result), changes, result.stderr);
+  });
+}
+
+// ---- commit actions ----------------------------------------------------------
+//
+// The History row menu's writes: branch, tag, merge, reset, cherry-pick,
+// checkout and revert. They ride the same per-worktree queue as stage and
+// commit, and recheck the worktree, HEAD and the source ref against the state
+// the menu captured before touching Git, so a moved ref or a row opened on a
+// stale HEAD is refused instead of written.
+
+// git check-ref-format's rules, enough to refuse the names the UI should
+// never hand to `git branch`/`git tag` as an argument-shaped option.
+function validRefName(name) {
+  return typeof name === "string" && name.length > 0 && !name.startsWith("-")
+    && !name.includes("\0") && !/[\x00-\x20\x7f~^:?*\[\\]/.test(name)
+    && !name.includes("..") && !name.includes("@{") && !name.endsWith("/")
+    && !name.endsWith(".") && !name.endsWith(".lock") && !name.startsWith("/")
+    && name.split("/").every((part) => part && !part.startsWith(".") && !part.endsWith(".lock"));
+}
+
+const RESET_MODES = new Set(["soft", "mixed", "hard"]);
+
+/**
+ * One commit action from the History row menu, serialized with stage, unstage
+ * and commit on the same queue. `plan` is the state the menu captured:
+ *   { sha, head, branch?, name?, ref?, mode?, mainline? }
+ * `head` is the HEAD the row was right-clicked under (required for the
+ * actions; a mismatch refuses as stale), `ref` the full name of the
+ * merge source, `mode` the reset mode, `mainline` the
+ * chosen parent of a merge cherry-pick/revert.
+ * @param {{root: string, gitDir: string}} repo
+ * @param {"branch"|"tag"|"merge"|"reset"|"cherry-pick"|"checkout"|"revert"|"rebase"} action
+ * @param {object} plan
+ * @param {boolean|(() => boolean)} [isCurrent] false once the worktree is no longer shown
+ * @param {(() => void)} [openRebase] launch the interactive Git terminal after validation inside the queue
+ * @returns {Promise<object>} WriteResult, as documented above. A Git failure
+ *   that left a merge/rebase/cherry-pick/revert in progress or conflicts
+ *   behind reports code "conflict" with Git's own message, so the caller can
+ *   point at the operation state instead of a plain error.
+ */
+export async function writeCommitAction(repo, action, plan = {}, isCurrent, openRebase) {
+  const root = rootOf(repo);
+  gitDirOf(repo);
+  const act = String(action ?? "");
+  const current = currentCheck(isCurrent);
+  const sha = typeof plan?.sha === "string" && plan.sha ? plan.sha : null;
+
+  return enqueue(queueKey(repo), async () => {
+    if (!current()) {
+      return writeResult(act, "cancelled", "The worktree is no longer the selected one.", null);
+    }
+    if (!["branch", "tag", "merge", "reset", "cherry-pick", "checkout", "revert", "rebase"].includes(act)) {
+      return writeResult(act, "invalid", "Unknown commit action.", null);
+    }
+    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha ?? "")) return writeResult(act, "invalid", "A full commit ID is required.", null);
+    const identity = await git(root, [...READ, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir"]);
+    const [actualRoot, actualDir] = identity.stdout.trimEnd().split(/\r?\n/);
+    if (identity.code !== 0 || !samePath(actualRoot, root) || !samePath(actualDir, repo.gitDir)) {
+      return writeResult(act, "stale", "The selected worktree changed. Open the row again.", null);
+    }
+
+    let before;
+    try {
+      before = await readChanges(repo);
+    } catch (error) {
+      return writeResult(act, "git-error", error?.message ?? "Could not read the repository.", null);
+    }
+
+    // A branch or tag only writes a ref; every other action would collide
+    // with an operation already holding the index and working tree.
+    const touchesWorktree = act !== "branch" && act !== "tag";
+    if (touchesWorktree && before.operation) {
+      return writeResult(act, "operation", `Finish ${before.operation.label} before running ${act}.`, before);
+    }
+
+    // The commit the person clicked must still exist exactly where the menu
+    // saw it. A bare --verify accepts any well-formed hex id, so ^{commit}
+    // is what makes it check the object is really there.
+    const target = await git(root, ["rev-parse", "--verify", "--quiet", `${sha}^{commit}`]);
+    if (target.code !== 0 || target.stdout.trim() !== sha) {
+      return writeResult(act, "stale", `Commit ${sha.slice(0, 8)} is no longer available. Review the row and try again.`, before);
+    }
+
+    if ((plan.head ?? null) !== (before.head ?? null)) {
+      return writeResult(act, "stale", "HEAD changed since the action was chosen. Review the row and try again.", before);
+    }
+
+    if ("branch" in plan && plan.branch !== before.branch) {
+      return writeResult(act, "stale", "The checked-out branch changed. Open the row again.", before);
+    }
+    if ((act === "rebase" || act === "merge") && !before.branch) {
+      return writeResult(act, "invalid", "Check out a branch before running this action.", before);
+    }
+    if (act === "rebase") {
+      if (typeof openRebase !== "function" || sha === before.head) {
+        return writeResult(act, "invalid", "Choose an earlier commit on the current branch.", before);
+      }
+      const ancestry = await git(root, [...READ, "merge-base", "--is-ancestor", sha, before.head]);
+      if (ancestry.code !== 0) return writeResult(act, "stale", "The rebase base is no longer an ancestor.", before);
+      if (!current()) return writeResult(act, "cancelled", "The rebase dialog is no longer current.", before);
+      await openRebase();
+      return writeResult(act, "ok", "Interactive rebase requested in a new terminal tab.", null);
+    }
+
+    if (act === "branch" || act === "tag") {
+      const name = typeof plan.name === "string" ? plan.name.trim() : "";
+      if (!validRefName(name)) {
+        return writeResult(act, "invalid", "Enter a valid Git ref name.", before);
+      }
+    }
+    if (act === "reset" && plan.mode != null && !RESET_MODES.has(String(plan.mode))) {
+      return writeResult(act, "invalid", "The reset mode must be soft, mixed or hard.", before);
+    }
+    if ((act === "cherry-pick" || act === "revert") && plan.mainline != null
+      && !(Number.isInteger(plan.mainline) && plan.mainline >= 1)) {
+      return writeResult(act, "invalid", "The mainline must be a parent number.", before);
+    }
+
+    // A merge sourced at a named ref must still find that ref where the menu
+    // saw it; a moved source would merge the wrong history.
+    const mergeRef = plan.ref;
+    if (act === "merge") {
+      if (typeof mergeRef !== "string" || !/^refs\/(heads|remotes)\//.test(mergeRef) || !validRefName(mergeRef)) {
+        return writeResult(act, "invalid", "Choose a branch to merge.", before);
+      }
+      const at = await git(root, [...READ, "show-ref", "--verify", "--hash", mergeRef]);
+      if (at.code !== 0 || at.stdout.trim() !== sha) {
+        return writeResult(act, "stale",
+          `${mergeRef} no longer points at ${sha.slice(0, 8)}. Review the row and try again.`, before);
+      }
+    }
+
+    let args;
+    if (act === "branch") args = ["branch", plan.name.trim(), sha];
+    else if (act === "tag") args = ["tag", "--no-sign", plan.name.trim(), sha];
+    else if (act === "merge") args = ["merge", "--no-edit", sha];
+    else if (act === "reset") args = ["reset", `--${RESET_MODES.has(String(plan.mode)) ? plan.mode : "mixed"}`, sha];
+    else if (act === "cherry-pick") {
+      args = plan.mainline != null ? ["cherry-pick", "-m", String(plan.mainline), sha] : ["cherry-pick", sha];
+    } else if (act === "checkout") args = ["checkout", "--detach", sha];
+    else {
+      // revert: --no-edit keeps the editor out of a background write.
+      args = plan.mainline != null
+        ? ["revert", "--no-edit", "-m", String(plan.mainline), sha]
+        : ["revert", "--no-edit", sha];
+    }
+
+    if (!current()) {
+      return writeResult(act, "cancelled", "The worktree is no longer the selected one.", before);
+    }
+    const result = await git(root, [...READ, ...args]);
+    const changes = await refresh(repo);
+    if (result.code === 0) return writeResult(act, "ok", "", changes);
+    const message = gitMessage(result);
+    // A merge, cherry-pick or revert that stops on conflicts leaves its state
+    // behind: report that shape so the caller can show it as resolvable.
+    if (changes && (changes.operation || changes.conflictCount > 0)) {
+      return writeResult(act, "conflict", message, changes, result.stderr);
+    }
+    return writeResult(act, "git-error", message, changes, result.stderr);
   });
 }
 

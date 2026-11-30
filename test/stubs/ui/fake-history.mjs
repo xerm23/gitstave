@@ -24,7 +24,7 @@ const rowsFor = (commits) => commits.map(() => ({ lane: 0, segments: [] }));
 export async function resolveRepo(root) {
   const c = ctl();
   await sleep(c?.resolveDelay ?? 0);
-  return {
+  return c?.resolveResult ?? {
     root, gitDir: `${root}/.git`, commonDir: `${root}/.git`, name: "fixture",
     branch: "main", head: hash(c.total - 1), bare: false,
   };
@@ -82,13 +82,69 @@ export async function historyPage(repo, snapshot, offset, priorLanes) {
 }
 
 export async function commitDetails(repo, sha, parent) {
-  return {
+  const c = ctl();
+  (c.detailsCalls ??= []).push({ sha, parent: parent ?? null });
+  await sleep(c.detailsDelay ?? 0);
+  if (c.detailsFailures > 0) {
+    c.detailsFailures--;
+    throw new Error("simulated details failure");
+  }
+  return c.detailsResult ?? {
     sha, short: sha.slice(0, 8), subject: "fixture commit", parents: [],
     author: "Fixture", email: "fixture@example.com", time: 1_700_000_000,
     files: [], stats: { files: 0, add: 0, del: 0 }, parent: parent ?? null,
   };
 }
 
-export async function commitDiff() {
-  return { path: "", rows: [], text: "", add: 0, del: 0 };
+export async function commitDiff(repo, sha, parent, file) {
+  const c = ctl();
+  (c.diffCalls ??= []).push({ sha, parent: parent ?? null });
+  await sleep(c.diffDelay ?? 0);
+  return c.diffResult ?? { path: file?.path ?? "", rows: [], text: "", add: 0, del: 0 };
 }
+
+// The comparison pair's reads: recorded and controllable like the pages. The
+// default file list is tagged with the pair it belongs to, so a test can see
+// which request's result actually landed.
+export async function compareDetails(repo, from, to) {
+  const c = ctl();
+  (c.compareCalls ??= []).push({ from, to });
+  await sleep(c.compareDelay ?? 0);
+  if (c.compareFailures > 0) {
+    c.compareFailures--;
+    throw new Error("simulated compare failure");
+  }
+  return c.compareResult ?? {
+    from, to,
+    files: [{ path: `between-${from.slice(-4)}-${to.slice(-4)}.txt`, status: "M", add: 1, del: 0 }],
+    stats: { files: 1, add: 1, del: 0 },
+    totalFiles: 1, filesOffset: 0, filesLimit: 1, filesTruncated: false, nextFilesOffset: null,
+  };
+}
+
+export async function compareDiff(repo, from, to, file) {
+  const c = ctl();
+  (c.compareDiffCalls ??= []).push({ from, to, path: file?.path ?? String(file ?? "") });
+  await sleep(c.compareDiffDelay ?? 0);
+  return c.compareDiffResult ?? { path: file?.path ?? "", rows: [], text: "", add: 0, del: 0 };
+}
+
+export async function commitAncestor(repo, base, tip) {
+  const c = ctl();
+  (c.ancestorCalls ??= []).push({ base, tip });
+  await sleep(c.ancestorDelay ?? 0);
+  return c.ancestorResult ?? true;
+}
+
+export async function rebaseRange(repo, base, tip) {
+  const c = ctl();
+  (c.rebaseCalls ??= []).push({ base, tip });
+  await sleep(c.rebaseDelay ?? 0);
+  if (c.rebaseFailures > 0) {
+    c.rebaseFailures--;
+    throw new Error("simulated rebase read failure");
+  }
+  return c.rebaseReplay ?? [];
+}
+
+export async function commitAvailable(_root, sha) { return !(ctl().unavailable ?? []).includes(sha); }
