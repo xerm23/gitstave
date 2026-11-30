@@ -24,6 +24,7 @@ export class El {
   id(value) { return this.set("id", value); }
   top(value) { return this.set("top", value); }
   h(value) { return this.set("h", value); }
+  max_h(value) { return this.set("max_h", value); }
   size(...args) { return this.set("size", args); }
   child(c) { if (c !== undefined && c !== null) this._children.push(c); return this.self(); }
   text_color(color) { return this.set("color", color); }

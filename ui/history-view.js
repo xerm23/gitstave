@@ -195,13 +195,16 @@ function fileRow(app, file, i, t, mono) {
     .when(file.del > 0, (e) => e.child(div().flex_none().text_size(10).text_color(t.ansi1).child(`−${file.del}`)));
 }
 
+// The drawer header's two rows, which the message's cap subtracts.
+const DETAIL_TITLE_H = 46, DETAIL_META_H = 24;
+
 // The header's last line: the author and date, with the totals on the right.
 function detailMeta(app, t) {
   const h = app.history, commit = detailCommit(app), d = h.details;
   const author = commit.author ?? d?.author ?? "", time = commit.time ?? d?.time;
   const stats = d ? d.stats ?? { files: d.files?.length ?? 0, add: 0, del: 0 } : null;
   const count = stats ? stats.files ?? d.files?.length ?? 0 : 0;
-  return h_flex().id("gch-detail-meta").h(24).flex_none().pl(12).pr(FILE_PAD_R).pb(4).gap(7).items_center().text_size(10.5)
+  return h_flex().id("gch-detail-meta").h(DETAIL_META_H).flex_none().pl(12).pr(FILE_PAD_R).pb(4).gap(7).items_center().text_size(10.5)
     .child(div().min_w(0).truncate().text_size(11).text_color(t.foreground).child(author))
     .child(div().flex_none().text_color(t.dim).child(time ? `${stamp(time)} · ${ago(time)}` : ""))
     .child(div().flex_1())
@@ -211,22 +214,51 @@ function detailMeta(app, t) {
     .when(Boolean(d?.filesTruncated), (e) => e.child(div().flex_none().text_color(t.dim).child("file list capped")));
 }
 
-// The rest of a multi-line message, null for a bare subject. A plain scroll
-// area capped to a share of the drawer: an `overflow_y_scrollbar` area fills
-// its max height whatever it holds.
+// Commit bodies are hard-wrapped, usually at 72 columns. Joins those lines back
+// into paragraphs so the pane's own width wraps them. A break stays when the
+// next word would still have fit on the line (the author meant it), and around
+// list items, trailers, quotes, tables, headings, indented and fenced blocks.
+export function reflowMessage(text) {
+  const out = [];
+  let prev = null, list = false, fenced = false;
+  for (const raw of String(text ?? "").split("\n")) {
+    const line = raw.trimEnd(), word = line.trim().split(/\s+/)[0];
+    const fence = /^\s*(```|~~~)/.test(line);
+    const item = /^\s*([-*+•]|\d+[.)])\s/.test(line);
+    const block = /^([#>|]|[A-Z]\w*(-\w+)+: )/.test(line) || (/^\s/.test(line) && !list);
+    if (!fenced && !fence && line && !item && !block && prev && prev.length + 1 + word.length > 60) {
+      out[out.length - 1] += ` ${line.trim()}`;
+    } else {
+      out.push(line);
+      list = item || (list && /^\s+\S/.test(line));
+    }
+    if (fence) fenced = !fenced;
+    prev = fence || fenced || block ? null : line;
+  }
+  return out;
+}
+
+// The rest of a multi-line message, null for a bare subject. It shows whole up
+// to half the drawer's space below the header and scrolls beyond that, so the
+// files always keep the other half. A plain scroll area, because an
+// `overflow_y_scrollbar` area fills its max height whatever it holds.
 function detailMessage(app, t, full) {
   const d = app.history.details;
   const message = String(d.message ?? "").split("\n").slice(1).join("\n").trim();
-  const bodyH = full ? 96 : Math.max(32, Math.min(64, Math.round(app.historyDetailPx() * 0.2)));
+  // The full pane is the whole measured area; before its first measure the
+  // split drawer's height is the safe guess. The last pixels are the borders.
+  const drawer = full ? app.historyViewport?.height ?? app.historyDetailPx() : app.historyDetailPx();
+  const bodyH = Math.max(32, Math.floor((drawer - DETAIL_TITLE_H - DETAIL_META_H - 2) / 2));
   // Keyed by commit, so a new selection starts at the top of its message.
   return message
-    ? v_flex().id(`gch-detail-message-${d.sha}`).flex_none().max_h(bodyH).overflow_y_scroll().px(12).pb(6)
-      .children(message.split("\n").map((text) => div().flex_none().text_size(11).text_color(t.muted).child(text || " ")))
+    ? v_flex().id(`gch-detail-message-${d.sha}`).w_full().flex_none().max_h(bodyH).overflow_y_scroll().px(12).py(6)
+      .children(reflowMessage(message).map((text) => div().w_full().flex_none().text_size(11).text_color(t.muted).child(text || " ")))
     : null;
 }
 
-// The drawer under its header: the file list, in all remaining height.
-function detailsBody(app, t, mono) {
+// The drawer under its header: the message body when there is one, and the
+// file list in all remaining height.
+function detailsBody(app, t, mono, full) {
   const h = app.history, commit = detailCommit(app), d = h.details;
   if (!commit) return emptyState("Select a commit", "Choose a row to see its summary, files, and diff.", t, { glyph: "commit" });
   if (d && d.sha !== h.selected && !h.detailsLoading) return emptyState("Commit not found", "The selected commit is no longer in this page.", t, { glyph: "commit", error: true });
@@ -242,7 +274,8 @@ function detailsBody(app, t, mono) {
       .on_item_click((key, cx) => app.commitFileClicked(key, cx))
       .size_full()))
     .when((d.files?.length ?? 0) > 0, (e) => e.child(Scrollbar.vertical(app.ids.commitFiles).viewport_from_layout().absolute().inset_0()));
-  return files;
+  const message = detailMessage(app, t, full);
+  return v_flex().flex_1().min_h(0).when(Boolean(message), (e) => e.child(message)).child(files);
 }
 
 function diffWidth(rows) {
@@ -363,14 +396,13 @@ export function renderDetail(app, t, mono, cx, full) {
   const refs = commit?.refs ?? [];
   // Details of another commit draw as "not found", with nothing in the header.
   const shown = Boolean(commit) && (!h.details || h.details.sha === h.selected || h.detailsLoading);
-  const message = shown && h.details ? detailMessage(app, t, full) : null;
   return v_flex().min_h(0)
     .when(full, (e) => e.flex_1().min_h(0))
     // The split drawer takes the dragged height; the old fixed calculation is
     // only the first preference (see app.detailHeight).
     .when(!full, (e) => e.h(app.historyDetailPx()).flex_none().border_t(1).border_color(t.border))
     .child(v_flex().id("gch-detail-header").flex_none().border_b(1).border_color(t.border)
-      .child(h_flex().h(46).flex_none().pl(full ? 8 : 12).pr(8).gap(6).items_center()
+      .child(h_flex().h(DETAIL_TITLE_H).flex_none().pl(full ? 8 : 12).pr(8).gap(6).items_center()
         .when(full, (e) => e.child(iconButton("gch-detail-back", "back", "History", (_cx) => app.backToList(), t, { compact: true })))
         .child(v_flex().id("gch-detail-title").flex_1().min_w(0).gap(2).overflow_hidden()
           .child(div().min_w(0).truncate().text_size(14).font_semibold().text_color(t.foreground).child(commit?.subject ?? "Commit"))
@@ -383,9 +415,8 @@ export function renderDetail(app, t, mono, cx, full) {
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .on_click((_e, cx) => { app.closeDetails(); cx.notify(); }).child("×")))
-      .when(shown, (e) => e.child(detailMeta(app, t)))
-      .when(Boolean(message), (e) => e.child(message)))
-    .child(detailsBody(app, t, mono));
+      .when(shown, (e) => e.child(detailMeta(app, t))))
+    .child(detailsBody(app, t, mono, full));
 }
 
 // The draggable edge between the commit graph and the details drawer: six

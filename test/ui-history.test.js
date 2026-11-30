@@ -18,6 +18,7 @@ register(new URL("./stubs/ui-hooks.mjs", import.meta.url));
 
 const MOD_ROOT = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const Gitstave = (await import(pathToFileURL(path.join(MOD_ROOT, "ui", "app.js")).href)).default;
+const { reflowMessage } = await import(pathToFileURL(path.join(MOD_ROOT, "ui", "history-view.js")).href);
 
 const HEADERS = 100;
 const hash = (n) => n.toString(16).padStart(40, "0");
@@ -318,9 +319,25 @@ test("the commit drawer is a header with the name, hash, author line and totals,
     // overflow_y_scrollbar areas do: a long message is a capped plain scroll.
     client.history.details = { ...details, message: `fixture commit\n\n${"line\n".repeat(50)}` };
     const long = drawer();
-    const message = findById(findById(long, "gch-detail-header"), `gch-detail-message-${hash(5)}`);
+    const id = `gch-detail-message-${hash(5)}`;
+    assert.equal(findById(findById(long, "gch-detail-header"), id), null, "the message is below the header's border");
+    const message = findById(long, id);
+    const order = long._children.at(-1)._children;
+    assert.equal(order[0], message, "the message is drawn above the file list");
+    assert.ok(findById(order[1], client.ids.commitFiles));
+    assert.ok(message.calls.includes("w_full"));
     assert.ok(message.calls.includes("overflow_y_scroll"));
-    assert.ok(message.calls.includes("max_h"));
+    // The cap is half the space under the header, at every drawer height.
+    const cap = () => findById(bodyOf(client, host), id).attrs.max_h;
+    const half = (height) => Math.floor((height - 46 - 24 - 2) / 2);
+    assert.equal(message.attrs.max_h, half(client.historyDetailPx()));
+    client.historyDetailPref = 560;
+    assert.equal(cap(), half(560), "a taller drawer shows more of the message");
+    client.historyDetailPref = 150;
+    assert.equal(cap(), half(150), "the smallest drawer still leaves half to the files");
+    client.narrow = true;
+    client.pane = "detail";
+    assert.equal(cap(), half(700), "the one-pane drawer shares the whole area");
     const scrollbars = (node) => (node?.calls?.includes("overflow_y_scrollbar") ? 1 : 0)
       + (node?._children ?? []).reduce((sum, child) => sum + scrollbars(child), 0);
     assert.equal(scrollbars(long), 0);
@@ -328,6 +345,21 @@ test("the commit drawer is a header with the name, hash, author line and totals,
   } finally {
     host.shutdown();
   }
+});
+
+test("a hard-wrapped commit body is joined into paragraphs and its meant breaks stay", () => {
+  const wrapped = "The info block was a scroll area that always fills its maximum height,";
+  const cases = [
+    [`${wrapped}\nso only two files fit.\n\nNext.`, [`${wrapped} so only two files fit.`, "", "Next."]],
+    ["Fix one thing\nFix another", ["Fix one thing", "Fix another"]],
+    [`- ${wrapped}\n  so only two fit.\n- second`, [`- ${wrapped} so only two fit.`, "- second"]],
+    [`${wrapped}\n- item`, [wrapped, "- item"]],
+    [`${wrapped}\nCo-authored-by: A <a@e.com>`, [wrapped, "Co-authored-by: A <a@e.com>"]],
+    [`${wrapped}\n    code here`, [wrapped, "    code here"]],
+    [`\`\`\`\n${wrapped}\nsame\n\`\`\`\nafter`, ["```", wrapped, "same", "```", "after"]],
+    [`> ${wrapped}\n> quoted`, [`> ${wrapped}`, "> quoted"]],
+  ];
+  for (const [text, lines] of cases) assert.deepEqual(reflowMessage(text), lines);
 });
 
 // ---------------------------------------------------------------- phase 2
