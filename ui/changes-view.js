@@ -1,8 +1,10 @@
 // Local Changes: rows grouped by Unstaged, Staged, and Conflicts beside the
-// selected file's diff, with the commit form across the bottom. Narrow panes
+// selected file's diff, with the commit form across the bottom. A search box
+// pins to the top of the file list and filters every group live; a
+// right-click on a row opens the menu the controller fills in. Narrow panes
 // show one of the two views at a time.
 import { div, svg, image } from "gpui-kit";
-import { h_flex, v_flex, Scrollbar, v_virtual_list, Input, Textarea } from "gpui-base";
+import { Checkbox, h_flex, v_flex, Scrollbar, v_virtual_list, Input, Textarea } from "gpui-base";
 import { settings } from "herdr";
 import { icon } from "./icons.js";
 import { fileIcon, isLight } from "./file-icons.js";
@@ -101,19 +103,44 @@ function groupRows(app, list, t, mono) {
   return rows;
 }
 
+// The search field pinned above the group blocks: the framed Input the
+// commit form uses, with the magnifier glyph inside the same bordered
+// container because the host's Input has no leading-icon slot. It stays
+// with the files pane in the narrow layout and while the divider drags.
+function searchBox(app, t) {
+  return h_flex().id("gcc-search-box").h(26).flex_none().mx(5).mb(4).px(6).gap(5).items_center()
+    .rounded(5).bg(t.input).border_1().border_color(t.border)
+    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+    .child(svg(icon("search")).size(11).flex_none().text_color(t.dim))
+    .child(Input.new(app.searchField).id("gcc-search").flex_1().min_w(0).h(24).text_size(11).text_color(t.foreground))
+    .when(Boolean(app.filesQuery), (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).cursor_pointer()
+      .hover((s) => s.text_color(t.foreground))
+      .on_click((_e, cx) => {
+        app.searchField.set_value("");
+        app.filesQuery = "";
+        cx.notify();
+      })
+      .child("×")));
+}
+
 function fileList(app, t, mono, cx) {
   const rows = app.changeRows();
   const count = rows.length;
+  const filtering = Boolean(app.filesQuery.trim());
   // pr(10) leaves a gutter between the group blocks and the overlay scrollbar
   // the pane pins to its right edge: the bar rides the padding strip instead of
   // crossing the blocks' borders and rounded corners. pl keeps the left edge
   // tight against the pane.
   return v_flex().relative().flex_1().min_h(0).pl(5).pr(10)
     .on_mouse_down("left", (e) => { app.changePress = e; app.handle.focus(); })
-    .when(count === 0, (e) => e.child(emptyState("No local changes", "Working tree and index match HEAD.", t, { glyph: "check" })))
+    .child(searchBox(app, t))
+    // A filter hides rows but never removes them: the selection and the
+    // displayed diff are untouched, and hidden rows keep their selection.
+    .when(count === 0 && filtering && app.changes.entries.length > 0, (e) => e.child(emptyState("No files match", `No changed file's path contains “${app.filesQuery.trim()}”.`, t, { glyph: "search" })))
+    .when(count === 0 && (!filtering || !app.changes.entries.length), (e) => e.child(emptyState("No local changes", "Working tree and index match HEAD.", t, { glyph: "check" })))
     .when(count > 0, (e) => e.child(v_virtual_list(app.ids.files, count, rows.map((row) => row.type === "header" ? GROUP_HEADER_HEIGHT + GROUP_GAP : FILE_ROW), (i) => rows[i]?.key ?? String(i),
       (range) => rows.slice(range.start, range.end).map((row, index) => {
-        if (row.type === "header") return v_flex().pt(GROUP_GAP).child(groupHeader(row.group, row.count, t, row.selected, groupBorder(row.group, t)));
+        if (row.type === "header") return v_flex().pt(GROUP_GAP).child(groupHeader(row.group, row.count, t, row.selected, groupBorder(row.group, t), row.matchCount));
         // The bordered block runs to the next group header; its last row — a
         // file or a collapsed folder — carries the rounded bottom.
         const next = rows[range.start + index + 1]?.type;
@@ -122,6 +149,10 @@ function fileList(app, t, mono, cx) {
       }))
       .track_scroll(app.filesScroll)
       .on_item_click((key, cx) => app.clickChangeRow(key, cx))
+      // A right-button press on a row, delivered per row with the window
+      // position and the row's own bounds: no per-row handler and no
+      // surrounding-pane capture; the controller selects and opens the menu.
+      .on_item_secondary_click((key, event, cx) => app.openRowMenu(key, event, cx))
       .size_full()))
     .when(count > 0, (e) => e.child(Scrollbar.vertical(app.ids.files).viewport_from_layout().absolute().inset_0()));
 }
@@ -303,9 +334,16 @@ function diffPane(app, t, mono, cx) {
 function commitForm(app, t, mono, cx) {
   const c = app.changes;
   const staged = c.stagedCount ?? 0;
-  const blocked = !app.validated ? "Validating this worktree before writing…" : c.commitBlock || (c.operation ? `Finish ${c.operation.label ?? c.operation.name} first.` : null)
+  const amendOn = Boolean(app.amend);
+  // While Amend is checked, an empty index is allowed: `git commit --amend`
+  // with nothing staged rewrites only the message. The box itself is
+  // disabled in an unborn worktree — there is no HEAD commit to rewrite.
+  const amendDisabled = Boolean(c.unborn) || app.writing;
+  const blocked = !app.validated ? "Validating this worktree before writing…"
+    : amendOn && c.unborn ? "An unborn worktree has no commit to amend."
+    : c.commitBlock || (c.operation ? `Finish ${c.operation.label ?? c.operation.name} first.` : null)
     || (c.conflicts.length ? "Resolve conflicts before committing." : null)
-    || (!staged ? "Stage files to commit." : null);
+    || (!staged && !amendOn ? "Stage files to commit." : null);
   return v_flex().flex_none().border_t(1).border_color(t.border).bg(t.surface).p(8).gap(5)
     // The native fields handle their own focus. Keep the view's background press off the form.
     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
@@ -326,8 +364,26 @@ function commitForm(app, t, mono, cx) {
           cx.notify();
         })
         .child(app.commitError)))
-      .when(!app.commitError, (e) => e.child(div().flex_1().min_w(0).text_size(9.5).text_color(t.dim).child(blocked ?? "Commits run your configured hooks and signing.")))
-      .child(actionButton("gcc-commit", `Commit ${staged} file${staged === 1 ? "" : "s"}`, (cx) => app.commit(cx), t,
+      .when(!app.commitError, (e) => e.child(div().flex_1().min_w(0).text_size(9.5).text_color(t.dim)
+        .child(amendOn ? "Amend rewrites HEAD; its message comes from this form." : blocked ?? "Commits run your configured hooks and signing.")))
+      // The one-shot Amend box, immediately left of the commit button: the
+      // host's controlled Checkbox carries activation, focus, disabled and
+      // checked state with no styling, so the box and its label are drawn
+      // here with Gitstave's own palette, the way the toolbar buttons are.
+      .child(Checkbox.new("gcc-amend")
+        .checked(amendOn)
+        .disabled(amendDisabled)
+        .on_change((checked, cx) => app.setAmend(checked, cx))
+        .w(13).h(13).flex_none().rounded(3)
+        .when(!amendDisabled, (e) => e.cursor_pointer())
+        .border_1().border_color(amendOn ? t.accent : t.border)
+        .bg(amendOn ? t.accent : t.input)
+        .child(div().text_size(9).flex().items_center().justify_center()
+          .text_color(amendOn ? t.solid_foreground : t.dim).child(amendOn ? "✓" : "")))
+      .child(div().text_size(11).text_color(amendDisabled ? t.dim : amendOn ? t.accent : t.muted).cursor_pointer()
+        .on_click((_e, cx) => { if (!amendDisabled) app.setAmend(!amendOn, cx); })
+        .child("Amend"))
+      .child(actionButton("gcc-commit", amendOn ? "Amend commit" : `Commit ${staged} file${staged === 1 ? "" : "s"}`, (cx) => app.commit(cx), t,
         { primary: true, disabled: Boolean(blocked) || app.writing || !c.canCommit })));
 }
 

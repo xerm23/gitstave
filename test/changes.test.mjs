@@ -35,6 +35,15 @@ export function git(cwd, args) {
       });
   });
 }
+export function run(command, args, options = {}) {
+  return new Promise((resolve) => {
+    execFile(command, args, { ...options, encoding: "utf8", maxBuffer: 32 * 1024 * 1024, windowsHide: true },
+      (error, stdout, stderr) => {
+        const code = error ? (typeof error.code === "number" ? error.code : 1) : 0;
+        resolve({ code, stdout: stdout ?? "", stderr: stderr ?? "" });
+      });
+  });
+}
 `);
 
 const { readChanges, changeDiff, writeChanges, filterPatch, writeDiffLines } = await import(pathToFileURL(join(harness, "changes.js")).href);

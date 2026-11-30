@@ -20,3 +20,16 @@ export function exec(command, args = [], options = {}) {
 // changes.js resolves its granted patch directory from the app home; these
 // fixtures point it at the harness directory before changes.js loads.
 export function appHome() { return globalThis.__gcAppHome ?? ""; }
+
+// The host's window facts, as the ignore write needs them for its copier.
+// A test may override the platform through __gcPlatform.
+export function window() {
+  const platform = globalThis.__gcPlatform ?? (process.platform === "win32" ? "windows" : "macos");
+  return { platform, visible: true };
+}
+
+// watch.js links watchFolder from the host; the watch fixtures drive
+// WatchManager.dispatch directly and never start a real folder watch.
+export function watchFolder() {
+  throw new Error("watchFolder is not stubbed for fixtures");
+}

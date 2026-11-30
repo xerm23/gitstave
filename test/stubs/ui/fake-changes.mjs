@@ -9,10 +9,10 @@ export async function readChanges() {
   c.changesCalls++;
   await sleep(c.changesDelay ?? 0);
   return {
-    head: hash(c.total - 1), branch: "main", detached: false, unborn: false,
+    head: hash(c.total - 1), branch: "main", detached: false, unborn: Boolean(c.unborn),
     upstream: c.upstream ?? null, ahead: c.ahead ?? 0, behind: c.behind ?? 0,
     groups: { unstaged: [], staged: [], conflicts: [], ...c.changeGroups },
-    canCommit: true, review: null, operation: null,
+    canCommit: true, review: null, operation: c.operation ?? null,
   };
 }
 
@@ -32,6 +32,19 @@ export function writeCommitAction(repo, action, plan, isCurrent, openRebase) {
   }
   return Promise.resolve(c.actionResult ?? { ok: true, action, code: "ok", message: "", changes: null });
 }
+
+// The discard confirmation's working-copy capture: a test answers through
+// backend.worktreeState, or every path reads as unchanged.
+export function worktreeState(_repo, paths) {
+  const c = ctl();
+  c.worktreeCalls ??= [];
+  c.worktreeCalls.push([...paths]);
+  const state = {};
+  for (const path of paths) state[path] = (c.worktreeState ?? {})[path] ?? "digest-of-" + path;
+  return Promise.resolve(state);
+}
+
+export function headCommitMessage() { return Promise.resolve(null); }
 
 export function writeDiffLines(_repo, _reviewed, entry, action, patch, picked) {
   const c = ctl();

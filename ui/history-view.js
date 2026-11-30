@@ -138,7 +138,7 @@ function commitList(app, t, mono, cx) {
       // The host's right-button press per row: the key, the window position
       // and the row's own bounds. The pagination row reports "__more" through
       // the same handler and is skipped by the controller.
-      .on_item_secondary_click((key, event, cx) => app.openRowMenu(key, event, cx))
+      .on_item_secondary_click((key, event, cx) => app.openHistoryRowMenu(key, event, cx))
       .size_full())
     .child(Scrollbar.vertical(app.ids.history).viewport_from_layout().absolute().inset_0());
 }

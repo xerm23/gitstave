@@ -6,8 +6,8 @@ mod's `herdr` import to a small host that runs `git` with `execFile`.
 From `mods/gitstave`:
 
 ```sh
-node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/details.test.js test/history.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js
-node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js
+node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/details.test.js test/history.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs
+node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js
 node --test test/diff-rows.test.mjs
 ```
 
@@ -20,6 +20,10 @@ node --test test/diff-rows.test.mjs
   lines, an unstage taking one hunk out of the index, and refusals when the
   displayed diff no longer matches or nothing is picked.
 
+- `actions.test.mjs` and `stashes.test.mjs` exercise Changes actions and stash
+  operations in disposable Git repositories.
+- `ui-file-actions.test.js` covers Changes selection, filtering, file menus,
+  amend, and the Stashes tab.
 - `commit-actions.test.js`: the History row menu's writes through
   writeCommitAction(), each in its own disposable repository: branch and tag
   creation (with Git's duplicate-name error and ref-name validation), merge
@@ -44,6 +48,13 @@ node --test test/diff-rows.test.mjs
   page boundaries against a one-shot lane layout, and refs moving mid-scroll.
 - `worktrees.test.js`: raw `git()`, `resolveRepo()` for main/linked/detached/
   unborn checkouts, and `listWorktrees()` including locked and prunable ones.
+- `watch.test.mjs`: the dispatch layer. It drives `WatchManager.dispatch`
+  directly with the path spellings Windows delivers — verbatim drive
+  (`//?/C:/...`) and UNC (`//?/UNC/server/share/...`) names folding onto
+  plain-spelled roots and vice versa, in both directions — so branch and stash
+  events still land, the root-overflow event still fires everything, events
+  under unrelated roots stay silent, and POSIX and plain paths are untouched.
+  Pure dispatch: no folder watch is started.
 - `ui-history.test.js`: the UI layer of the History improvements, on the same
   stub host and controllable backends. Phase 1: the split divider's one-press
   drag clamping at both limits and ending on the first button-less move, the

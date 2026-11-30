@@ -85,7 +85,10 @@
 // Writes
 //
 // - writeChanges serializes per worktree (queue keyed by gitDir), so two mod
-//   actions cannot interleave their index updates.
+//   actions cannot interleave their index updates. The queue itself is
+//   exported so stashes.js can serialize stash mutations across linked
+//   worktrees (keyed by the common directory) while still coordinating with
+//   each worktree's own queue.
 // - writeCommitAction runs the History row menu's branch/tag/merge/reset/
 //   cherry-pick/checkout/revert on the same queue, rechecking HEAD and the
 //   source ref against the state the menu captured and refusing as stale
@@ -104,7 +107,19 @@
 //   `git rm --cached` so the working file survives.
 // - Commit refuses while a merge/rebase/cherry-pick/revert/am is in progress or
 //   while conflicts remain, and runs plain `git commit -m`, leaving hooks and
-//   signing exactly as configured.
+//   signing exactly as configured. With opts.amend it appends `--amend`
+//   instead: the message always comes from the form (no editor), the tree is
+//   rewritten from the index, and an empty index rewrites only the message.
+// - Discard (action "discard") restores tracked unstaged rows from the index
+//   with `git restore --worktree`, leaving the staged side alone, and deletes
+//   selected untracked rows with `git clean`. opts.expected carries the
+//   working-copy content digests captured when the person confirmed; a file
+//   that changed since — even in a way that keeps its status letter — makes
+//   the whole write stale.
+// - Ignore (action "ignore") appends one anchored, escaped literal rule per
+//   untracked path to the worktree's root .gitignore, preserving the file's
+//   bytes and line endings, skipping paths already ignored, and reporting
+//   paths a nested ignore file keeps visible after the write.
 import { git } from "./git.js";
 import { appHome } from "herdr";
 // The one filesystem touch in this layer: the rebuilt patch has to reach
@@ -790,6 +805,24 @@ function queueKey(repo) {
   return String(repo.gitDir || repo.root).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
 }
 
+// The queue key of the directory every linked worktree shares. Stash
+// mutations serialize on this one as well, so a stash created in one checkout
+// cannot interleave with another checkout's writes to the shared ref.
+export function commonQueueKey(repo) {
+  return String(repo.commonDir || repo.gitDir || repo.root).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
+// One worktree's writes run in order. Reads and the guard checks happen inside
+// the queued task so they see the previous write's result. Exported for
+// stashes.js, which chains a shared-directory queue onto a worktree queue.
+export function enqueueGit(key, task) {
+  return enqueue(key, task);
+}
+
+export function gitQueueKey(repo) {
+  return queueKey(repo);
+}
+
 function currentCheck(isCurrent) {
   if (typeof isCurrent === "function") {
     return () => {
@@ -813,8 +846,9 @@ function entryKeys(entries) {
 
 // Returns a reason string when the reviewed snapshot no longer matches what is
 // on disk, otherwise null. Only the acted-on rows are checked; an unrelated
-// working-tree edit does not invalidate a stage action.
-function staleReason(repo, reviewed, before, keys) {
+// working-tree edit does not invalidate a stage action. Exported for
+// stashes.js, whose writes carry the same review token.
+export function staleReason(repo, reviewed, before, keys) {
   if (reviewed === null || reviewed === undefined) return null;
   if (typeof reviewed !== "object") return "The reviewed changes are not usable. Review them again.";
   if (reviewed.root !== undefined && !samePath(reviewed.root, repo.root)) {
@@ -851,35 +885,109 @@ async function refresh(repo) {
   }
 }
 
-function validPath(path) {
+// Exported for stashes.js, whose writes carry paths from the same status
+// records and need the same shape check before they reach Git.
+export function validPath(path) {
   return typeof path === "string" && path.length > 0 && !path.includes("\0")
-    && !path.startsWith("/") && !/^[A-Za-z]:/.test(path);
+    && !path.startsWith("/") && !/^[A-Za-z]:/.test(path)
+    && path.split("/").every(part => part && part !== "." && part !== ".." && part.toLowerCase() !== ".git");
+}
+
+// ---- amend prefill ----------------------------------------------------------
+
+/** HEAD's commit message, split the way the commit form draws it, or null in
+ *  an unborn repository. One read, cached by the caller until HEAD moves. */
+export async function headCommitMessage(repo) {
+  const root = rootOf(repo);
+  const result = await git(root, [...READ, "log", "-1", "--format=%B", repo.head || "HEAD", "--"]);
+  if (result.code !== 0) return null;
+  const text = result.stdout.replace(/\r\n/g, "\n").replace(/\n+$/, "");
+  const lines = text.split("\n");
+  const subject = (lines[0] ?? "").trim();
+  const body = lines.slice(1).join("\n").replace(/^\n+|\n+$/g, "");
+  return { subject, body: body.trim() ? body : "" };
+}
+
+// ---- working-copy fingerprints ---------------------------------------------
+
+/** The current content digest of each path's working-copy file, by path:
+ *  a blob id, or null when the file is absent from disk. The discard
+ *  confirmation captures these, and the write refuses as stale when they no
+ *  longer match — catching same-status edits the review token cannot see. */
+export async function worktreeState(repo, paths) {
+  const root = rootOf(repo);
+  const list = [...new Set(paths)];
+  if (!list.every(validPath)) throw new Error("Invalid working-copy path.");
+  const state = Object.create(null);
+  if (!list.length) return state;
+  // Git supplies a POSIX shell on Windows as well. Paths are positional
+  // arguments, never interpolated into the script. Distinguish a link's
+  // target text from regular-file bytes, and a missing file from a read error.
+  const command = 'alias.gitstave-state=!f() { for p do '
+    + 'if test -L "$p"; then link=$(readlink "./$p" && printf .) || exit 1; '
+    + 'printf "link:"; printf %s "$link" | git hash-object --stdin || exit 1; '
+    + 'elif test -f "$p"; then if test -x "$p"; then printf "executable:"; fi; '
+    + 'git hash-object --no-filters -- "$p" || exit 1; '
+    + 'elif test -e "$p"; then exit 1; else printf "missing\\n"; fi; done; }; f';
+  const check = await git(root, ["-c", command, "gitstave-state", ...list]);
+  const hashes = check.stdout.trimEnd().split("\n");
+  if (check.code !== 0 || list.length !== hashes.length) throw new Error("Could not fingerprint the selected files.");
+  list.forEach((p, i) => { state[p] = hashes[i] === "missing" ? null : hashes[i]; });
+  return state;
+}
+
+// ---- ignore rules -----------------------------------------------------------
+
+// One anchored, escaped literal rule for a repo-relative path: a leading "/"
+// pins it to the root, and every character Git's ignore patterns give a
+// meaning to is escaped so the rule matches exactly this path and nothing
+// else. A path a single rule cannot describe (it contains a newline, so no
+// line of an ignore file can hold it) returns null and the caller reports it.
+export function ignoreRule(path) {
+  if (typeof path !== "string" || !path || path.includes("\0") || /[\r\n]/.test(path)) return null;
+  let rule = "";
+  for (let i = 0; i < path.length; i++) {
+    const ch = path[i];
+    if ("\\*?[]".includes(ch)) rule += `\\${ch}`;
+    else if ((ch === "#" || ch === "!") && (i === 0 || path[i - 1] === "/")) rule += `\\${ch}`;
+    // Git trims a trailing space unless it is escaped; interior spaces are
+    // already literal. Only the path's final character can be trailing.
+    else if (ch === " " && i === path.length - 1) rule += "\\ ";
+    else rule += ch;
+  }
+  return `/${rule}`;
 }
 
 /**
- * Stages, unstages or commits. Serialized per worktree; guards against a
- * changed HEAD/index/content or a worktree switch; refuses commits during an
- * operation or with conflicts. Always returns fresh Changes when it can.
+ * Stages, unstages, discards, ignores or commits. Serialized per worktree;
+ * guards against a changed HEAD/index/content or a worktree switch; refuses
+ * commits during an operation or with conflicts. Always returns fresh Changes
+ * when it can.
  * @param {{root: string, gitDir: string}} repo
  * @param {object|null} reviewed the review token from readChanges
- * @param {"stage"|"unstage"|"commit"} action
+ * @param {"stage"|"unstage"|"discard"|"ignore"|"commit"} action
  * @param {Array<object|string>} entries selected rows (or their keys)
  * @param {string} message commit message
  * @param {boolean|(() => boolean)} [isCurrent] false once the worktree is no longer shown
+ * @param {{amend?: boolean, expected?: object|null}} [opts] amend rewrites
+ *   HEAD through the same guarded write; expected carries the working-copy
+ *   digests a discard confirmation captured.
  * @returns {Promise<object>} WriteResult, as documented above.
  */
-export async function writeChanges(repo, reviewed, action, entries, message, isCurrent) {
+export async function writeChanges(repo, reviewed, action, entries, message, isCurrent, opts = {}) {
   const root = rootOf(repo);
   gitDirOf(repo);
   const act = String(action ?? "");
   const current = currentCheck(isCurrent);
   const keys = entryKeys(entries);
+  const amend = Boolean(opts.amend);
+  const expected = opts.expected ?? null;
 
   return enqueue(queueKey(repo), async () => {
     if (!current()) {
       return writeResult(act, "cancelled", "The worktree is no longer the selected one.", null);
     }
-    if (act !== "stage" && act !== "unstage" && act !== "commit") {
+    if (act !== "stage" && act !== "unstage" && act !== "commit" && act !== "discard" && act !== "ignore") {
       return writeResult(act, "invalid", "Unknown change action.", null);
     }
 
@@ -901,7 +1009,12 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
         const count = before.conflictCount;
         return writeResult(act, "conflict", `${count} unresolved conflict${count === 1 ? "" : "s"} must be resolved before committing.`, before);
       }
-      if (before.stagedCount === 0) {
+      if (amend && before.head === null) {
+        // An unborn worktree has no HEAD commit to rewrite; the form's box is
+        // disabled for one, and a write that arrives anyway is refused here.
+        return writeResult(act, "unborn", "An unborn worktree has no commit to amend.", before);
+      }
+      if (before.stagedCount === 0 && !amend) {
         return writeResult(act, "nothing", "There are no staged files to commit.", before);
       }
       const text = typeof message === "string" ? message : "";
@@ -910,10 +1023,85 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
       if (!current()) {
         return writeResult(act, "cancelled", "The worktree is no longer the selected one.", before);
       }
-      const commit = await git(root, ["--no-pager", "commit", "-m", text]);
+      // `--amend` with an empty index rewrites only the message: the tree
+      // comes back identical, so no staged files are required for it.
+      const commit = await git(root, ["--no-pager", "commit", ...(amend ? ["--amend"] : []), "-m", text]);
       const changes = await refresh(repo);
-      if (commit.code === 0) return writeResult(act, "ok", "", changes);
+      if (commit.code === 0) return writeResult(act, "ok", amend ? "Amended HEAD." : "", changes);
       return writeResult(act, "commit-failed", gitMessage(commit), changes, commit.stderr);
+    }
+
+    if (act === "discard") {
+      // Every acted-on row must be an unstaged one: tracked rows restore from
+      // the index, untracked rows are deleted by name. Staged rows are not
+      // eligible (unstage first), and conflicts and submodules need their own
+      // handling, so a selection holding any of those is refused whole.
+      if (!keys.length) return writeResult(act, "nothing", "Nothing to discard.", before);
+      const targets = [];
+      for (const key of keys) {
+        const entry = before.entries.find((candidate) => candidate.key === key);
+        if (!entry) continue;
+        if (entry.group !== "unstaged") continue;
+        if (entry.submodule) continue;
+        targets.push(entry);
+      }
+      if (targets.length !== keys.length) {
+        return writeResult(act, "invalid",
+          "Every selected row must be an unstaged file. Unstage staged edits first; conflicts and submodules need their own handling.",
+          before);
+      }
+      const paths = [];
+      const untracked = [];
+      for (const entry of targets) {
+        if (!validPath(entry.path)) {
+          return writeResult(act, "invalid", "A selected path is not a repository-relative path.", before);
+        }
+        if (entry.untracked) untracked.push(entry.path);
+        else if (!paths.includes(entry.path)) paths.push(entry.path);
+      }
+      // The content recheck: whatever the confirmation captured must still be
+      // what is on disk, including edits that leave the status letter alone.
+      if (!expected || [...paths, ...untracked].some(path => !Object.prototype.hasOwnProperty.call(expected, path))) {
+        return writeResult(act, "stale", "Review every working copy before discarding.", before);
+      }
+      {
+        const now = await worktreeState(repo, [...paths, ...untracked]);
+        for (const path of [...paths, ...untracked]) {
+          const want = expected[path];
+          const have = Object.prototype.hasOwnProperty.call(now, path) ? now[path] : undefined;
+          if ((want ?? null) !== (have ?? null)) {
+            return writeResult(act, "stale", `${path} changed since the discard was confirmed. Review it again.`, before);
+          }
+        }
+      }
+      if (!paths.length && !untracked.length) {
+        return writeResult(act, "nothing", "Nothing to discard.", before);
+      }
+      if (!current()) {
+        return writeResult(act, "cancelled", "The worktree is no longer the selected one.", before);
+      }
+      const results = [];
+      // Tracked unstaged rows go back to their index content; the index and
+      // the staged side are never touched by a worktree-only restore.
+      if (paths.length) {
+        results.push(await git(root, [...READ, LITERAL, "restore", "--worktree", "--", ...paths]));
+      }
+      // An untracked row's discard is the file's deletion, by name.
+      if (untracked.length && results.every(r => r.code === 0)) {
+        if (!current()) return writeResult(act, "cancelled", "The selected worktree changed.", await refresh(repo));
+        results.push(await git(root, [...READ, LITERAL, "clean", "-f", "--", ...untracked]));
+      }
+      const failed = results.find((result) => result.code !== 0);
+      const changes = await refresh(repo);
+      if (failed) return writeResult(act, "git-error", gitMessage(failed), changes, failed.stderr);
+      const said = [];
+      if (paths.length) said.push(`restored ${paths.length} tracked file${paths.length === 1 ? "" : "s"} from the index`);
+      if (untracked.length) said.push(`deleted ${untracked.length} untracked file${untracked.length === 1 ? "" : "s"}`);
+      return writeResult(act, "ok", `Discarded: ${said.join("; ")}.`, changes);
+    }
+
+    if (act === "ignore") {
+      return writeIgnores(repo, act, before, keys, current);
     }
 
     // Stage and unstage act only on rows that still exist with the same side.
@@ -1125,6 +1313,110 @@ export async function writeCommitAction(repo, action, plan = {}, isCurrent, open
     }
     return writeResult(act, "git-error", message, changes, result.stderr);
   });
+}
+
+// ---- ignore write -----------------------------------------------------------
+
+// Appends one anchored, escaped rule per selected untracked path to the root
+// .gitignore. Runs inside the queue (the caller is a queued writeChanges
+// action), re-reads the ignore file there so a concurrent edit is respected,
+// and verifies afterwards that each written rule takes effect.
+async function writeIgnores(repo, act, before, keys, current) {
+  const root = rootOf(repo);
+  if (!keys.length) return writeResult(act, "nothing", "Nothing to ignore.", before);
+  const targets = [];
+  for (const key of keys) {
+    const entry = before.entries.find((candidate) => candidate.key === key);
+    if (entry && entry.group === "unstaged" && entry.untracked) targets.push(entry);
+  }
+  if (targets.length !== keys.length) {
+    return writeResult(act, "invalid", "Ignore needs untracked files only.", before);
+  }
+  const paths = [...new Set(targets.map((entry) => entry.path))];
+  if (!paths.every(validPath) || paths.includes(".gitignore")) {
+    return writeResult(act, "invalid", "Choose untracked files other than the root .gitignore.", before);
+  }
+  if (!paths.length) return writeResult(act, "invalid", "No path to act on.", before);
+
+  const unrepresentable = [];
+  const rules = [];
+  for (const path of paths) {
+    const rule = ignoreRule(path);
+    if (rule === null) unrepresentable.push(path);
+    else rules.push({ path, rule });
+  }
+  if (unrepresentable.length || !rules.length) {
+    return writeResult(act, "invalid",
+      unrepresentable.length ? `No single ignore rule can describe ${unrepresentable[0]}.` : "No path to act on.", before);
+  }
+
+  // check-ignore's -v -z machine format is only offered with --stdin, and the
+  // mod's exec cannot pipe one in; a constant shell alias funnels the path —
+  // a positional argument, never interpolated into the alias text — through
+  // printf as a NUL-terminated name and reads the four NUL-separated fields
+  // back. The alias is fixed, so the path cannot widen it into other commands.
+  const CHECK_IGNORE = 'alias.gitstave-check-ignore=!f() { '
+    + 'printf \'%s\\0\' "$1" | git check-ignore --no-index -v -z --stdin; }; f';
+
+  // A path some rule already ignores — the root file's own or a nested one's —
+  // needs no new rule: this is the effective-duplicate check.
+  const already = [];
+  const needed = [];
+  for (const item of rules) {
+    const check = await git(root, [...READ, "check-ignore", "--no-index", "-q", "--", "./" + item.path]);
+    if (check.code === 0) already.push(item.path);
+    else if (check.code === 1) {
+      const match = await git(root, [...READ, "-c", CHECK_IGNORE, "gitstave-check-ignore", "./" + item.path]);
+      if (match.code > 1) return writeResult(act, "git-error", gitMessage(match), before);
+      const [source, , pattern] = match.stdout.split("\0");
+      needed.push({ ...item, nested: Boolean(source && source !== ".gitignore" && pattern?.startsWith("!")) });
+    }
+    else return writeResult(act, "git-error", gitMessage(check), before);
+  }
+  let added = [];
+  if (needed.length && !current()) {
+    return writeResult(act, "cancelled", "The worktree is no longer the selected one.", before);
+  }
+  if (needed.length) {
+    // Keep the original bytes and permissions. Build a sibling file and
+    // rename it over .gitignore only if the original still matches. Never
+    // follow a root ignore symlink or write through a hard link.
+    const command = 'alias.gitstave-ignore=!f() { '
+      + 'file=.gitignore; lock=.gitignore.gitstave-lock; '
+      + 'if test -L "$file" || { test -e "$file" && ! test -f "$file"; }; then echo "Expected a regular .gitignore" >&2; return 1; fi; '
+      + '(set -C; : > "$lock") || return 1; trap \'rm -f "$lock"\' EXIT; '
+      + 'old=missing; cr=; if test -f "$file"; then '
+      + 'old=$(git hash-object --no-filters -- "$file") && cp -p "$file" "$lock" || return 1; '
+      + 'mark=$(printf \'\\r\'); while IFS= read -r line; do case "$line" in *"$mark") cr=$mark; break;; esac; done < "$lock"; fi; '
+      + 'i=0; count=0; while test "$#" -ge 2; do rule=$1; nested=$2; shift 2; i=$((i+1)); '
+      + 'if test "$nested" = yes && { grep -Fqx -e "$rule" "$lock" || grep -Fqx -e "$rule$cr" "$lock"; }; then continue; fi; '
+      + 'if test "$count" = 0 && test -s "$lock" && test "$(tail -c 1 "$lock" | wc -l)" -eq 0; then printf "%s\\n" "$cr" >> "$lock" || return 1; fi; '
+      + 'printf "%s%s\\n" "$rule" "$cr" >> "$lock" || return 1; echo "$i"; count=$((count+1)); done; '
+      + 'if test "$count" = 0; then return 0; fi; '
+      + 'now=missing; if test -f "$file"; then now=$(git hash-object --no-filters -- "$file") || return 1; fi; '
+      + 'if test -L "$file" || test "$old" != "$now"; then echo ".gitignore changed during the write" >&2; return 1; fi; '
+      + 'mv -f "$lock" "$file"; }; f';
+    const write = await git(root, ["-c", command, "gitstave-ignore", ...needed.flatMap(item => [item.rule, item.nested ? "yes" : "no"])]);
+    if (write.code !== 0) return writeResult(act, "git-error", gitMessage(write), await refresh(repo));
+    added = write.stdout.trim().split(/\s+/).filter(Boolean).map(n => needed[Number(n) - 1].path);
+  }
+
+  // The verification: every rule just written must actually ignore its path.
+  // A nested ignore file's negation can keep the path visible; the person is
+  // told rather than left with a rule that does nothing.
+  const ineffective = [];
+  for (const path of added) {
+    const check = await git(root, [...READ, "check-ignore", "--no-index", "-q", "--", "./" + path]);
+    if (check.code !== 0) ineffective.push(path);
+  }
+  const changes = await refresh(repo);
+  const said = [];
+  if (added.length) said.push(`added ${added.length} rule${added.length === 1 ? "" : "s"} to .gitignore`);
+  if (already.length) said.push(`${already.length} path${already.length === 1 ? " was" : "s were"} already ignored`);
+  if (unrepresentable.length) said.push(`${unrepresentable.length} cannot be described by a single rule`);
+  if (ineffective.length) said.push(`${ineffective.length} stayed visible (a nested ignore file overrides the root rule)`);
+  if (!said.length) said.push("every rule was already present");
+  return writeResult(act, "ok", `Ignore: ${said.join("; ")}.`, changes);
 }
 
 /**

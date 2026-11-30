@@ -19,6 +19,8 @@ export class El {
   }
   self() { return this._proxy ?? this; }
   set(k, v) { this.attrs[k] = v; return this.self(); }
+  disabled(value) { return this.set("disabled", value); }
+  checked(value) { return this.set("checked", value); }
   id(value) { return this.set("id", value); }
   top(value) { return this.set("top", value); }
   h(value) { return this.set("h", value); }
@@ -31,6 +33,7 @@ export class El {
   when(cond, fn) { if (cond) fn(this.self()); return this.self(); }
   hover(_fn) { return this.self(); }
   on_click(fn) { this.attrs.on_click = fn; return this.self(); }
+  on_change(fn) { return this.set("on_change", fn); }
   on_double_click(_fn) { return this.self(); }
   on_mouse_down(btn, fn) { return this.set(`on_mouse_down:${btn}`, fn); }
   on_mouse_up(_btn, _fn) { return this.self(); }
@@ -139,6 +142,13 @@ export class Textarea extends Input {
   static new(state) { return new Textarea(state); }
 }
 
+// The host's controlled Checkbox: activation state only, no styling. The
+// view under test chains checked/disabled/on_change/child onto it the way
+// the real element takes them.
+export const Checkbox = {
+  new: (id) => make("checkbox").id(id),
+};
+
 export class VirtualListScrollHandle {
   constructor() { this.calls = []; this.pos = { x: 0, y: 0 }; this.contentH = 0; this.viewH = 0; }
   static new() { return new VirtualListScrollHandle(); }
@@ -159,5 +169,5 @@ export const Text = (s) => make("text").set("text", s);
 
 export default {
   div, h_flex, v_flex, svg, img, PathBuilder, Scrollbar, v_virtual_list, TextView, View,
-  InputState, TextareaState, VirtualListScrollHandle, Input, Textarea, canvas, image,
+  InputState, TextareaState, VirtualListScrollHandle, Input, Textarea, Checkbox, canvas, image,
 };

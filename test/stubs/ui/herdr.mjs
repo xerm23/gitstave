@@ -35,14 +35,18 @@ export function spaces() {
 }
 export function panes() { return bench()?.panes ?? []; }
 export function focused() { return bench()?.focus ?? { pane: null, cwd: bench()?.repo ?? "", terminal: null }; }
-export function window() { return { visible: bench()?.visible ?? true }; }
+export function window() { return { visible: bench()?.visible ?? true, platform: bench()?.platform ?? "windows" }; }
 export function layout() { return null; }
 export function machines() { return []; }
 export function updates() { return { app: { version: "test" }, mods: {}, checks: true, checking: false }; }
 
 export function pickFolder() { return Promise.resolve(null); }
 export function closeOverlay() {}
-export function openOverlay() {}
+export function openOverlay(spec) {
+  const b = bench();
+  (b.overlays ??= []).push(spec);
+  return `ov-${b.overlays.length}`;
+}
 export function notify() {}
 export function run(command, args) {
   const b = bench();

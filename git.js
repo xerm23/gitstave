@@ -14,6 +14,13 @@ export function git(cwd, args, options = {}) {
   return exec("git", args, { cwd, ...options });
 }
 
+/** Runs any program (tar, cp, the platform opener) with Herdr's exec, which
+ *  takes an argv array and never a shell line. Used by the file actions that
+ *  Git itself has no command for. */
+export function run(command, args, options = {}) {
+  return exec(command, args, options).catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) }));
+}
+
 /** Git's own words, without its hints, for a failed result. */
 export function gitError(result, fallback = "git failed") {
   const lines = (result?.stderr || result?.stdout || "").split(/\r?\n/)

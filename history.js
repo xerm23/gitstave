@@ -131,6 +131,7 @@ const MAX_DIFF_BYTES = 512 * 1024;
 const MAX_BLOB_BYTES = 2 * 1024 * 1024; // preflight: never fetch a patch for a bigger side
 const MAX_LINE = 2000;
 const MAX_TIP_ARG_BYTES = 28000; // Windows' CreateProcess limit, with headroom
+const FILE_HISTORY_LIMIT = 500;
 const FORMAT = "%H%x00%h%x00%P%x00%an%x00%ae%x00%at%x00%s";
 const METADATA = "%H%x00%h%x00%P%x00%an%x00%ae%x00%at%x00%cn%x00%ce%x00%ct%x00%D%x00%s%x00%B";
 const objectId = (s) => typeof s === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(s) && !/^0+$/.test(s);
@@ -575,6 +576,38 @@ function diffRows(text) {
  *  parent), with a root commit compared against the empty tree. Renames use
  *  both sides; binary and oversized changes stay bounded. See the contract at
  *  the top of this file. */
+/** One file's commit history, newest first, following the renames Git can
+ *  see from today's path backwards. The path is passed literally, so names
+ *  with spaces, brackets or wildcard characters stay whole. Empty for a path
+ *  Git has never committed; the caller shows the empty state. */
+export async function fileHistory(repo, path) {
+  const root = repo?.root;
+  if (!root) throw new Error("fileHistory needs a resolved repository");
+  if (typeof path !== "string" || !path) throw new Error("fileHistory needs a file path");
+  if (!repo.head) return { path, commits: [] };
+  const result = await git(root, [...READ, "log", "-z", "--follow", "--name-status", `--format=${FORMAT}`, `-n${FILE_HISTORY_LIMIT}`, "--", literal(path)]);
+  if (result.code !== 0) throw new Error(gitError(result, "git log failed"));
+  const fields = result.stdout.split("\0");
+  const commits = [];
+  let name = path;
+  for (let i = 0; i < fields.length && fields[i];) {
+    const [commit] = parseLog(fields.slice(i, i + 7).join("\0") + "\0");
+    i += 7;
+    const historicalPath = name;
+    let oldPath = null;
+    while (i < fields.length && fields[i] && !objectId(fields[i])) {
+      const status = fields[i++].trim();
+      const first = fields[i++];
+      if (status.startsWith("R") || status.startsWith("C")) {
+        const second = fields[i++];
+        if (second === historicalPath) { oldPath = first; name = first; }
+      }
+    }
+    commits.push({ ...commit, path: historicalPath, oldPath, refs: [], head: false });
+  }
+  return { path, commits };
+}
+
 export async function commitDiff(repo, sha, parent, file) {
   const root = repo?.root;
   if (!root) throw new Error("commitDiff needs a resolved repository");

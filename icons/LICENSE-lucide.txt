@@ -1,4 +1,4 @@
-Most icons in this folder are drawn after Lucide (https://lucide.dev).
+The search icon and most other icons in this folder are drawn after Lucide (https://lucide.dev).
 
 ISC License
 

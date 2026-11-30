@@ -148,3 +148,11 @@ export async function rebaseRange(repo, base, tip) {
 }
 
 export async function commitAvailable(_root, sha) { return !(ctl().unavailable ?? []).includes(sha); }
+// The one-file log behind the History… menu command: a test answers through
+// backend.fileHistoryCommits.
+export async function fileHistory(_repo, path) {
+  const c = ctl();
+  c.fileHistoryCalls ??= [];
+  c.fileHistoryCalls.push(path);
+  return { path, commits: c.fileHistoryCommits ?? [] };
+}

@@ -2,7 +2,7 @@
 // Run: node --import ./test/stubs/hooks.mjs --test test/history.test.js
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
-import { historyPage, historySnapshot, resolveRepo } from "../history.js";
+import { commitDiff, fileHistory, historyPage, historySnapshot, resolveRepo } from "../history.js";
 import { cleanup, commit, historyRepo, initRepo, sh, temp } from "./helpers.js";
 
 after(cleanup);
@@ -157,4 +157,22 @@ test("historyPage() clamps offsets and sizes", async () => {
   assert.ok(second.commits.length <= 2);
   const full = await historySnapshot(repo, "current", { pageSize: 100 });
   assert.deepEqual(second.commits.map((commit) => commit.hash), full.commits.slice(2, 4).map((commit) => commit.hash));
+});
+
+test("file history keeps each committed name and previews the rename and its predecessor", async () => {
+  const dir = initRepo(temp());
+  const unborn = await resolveRepo(dir);
+  assert.deepEqual((await fileHistory(unborn, "new [1].txt")).commits, []);
+  const old = "before [x].txt", name = "new [1].txt";
+  commit(dir, "create", { files: { [old]: "one\ntwo\n" } });
+  sh(dir, ["mv", old, name]);
+  commit(dir, "rename");
+  const repo = await resolveRepo(dir);
+  const { commits } = await fileHistory(repo, name);
+  assert.deepEqual(commits.map(c => [c.subject, c.path, c.oldPath]), [["rename", name, old], ["create", old, null]]);
+  const rename = await commitDiff(repo, commits[0].hash, null, commits[0]);
+  const first = await commitDiff(repo, commits[1].hash, null, commits[1]);
+  assert.equal(rename.oldPath, old);
+  assert.equal(rename.add, 0);
+  assert.equal(first.add, 2);
 });

@@ -79,14 +79,18 @@ export function emptyState(title, body, t, opts = {}) {
 export const GROUP_HEADER_HEIGHT = 34;
 export const GROUP_CORNER_RADIUS = 6;
 
-export function groupHeader(group, count, t, selected, background) {
+export function groupHeader(group, count, t, selected, background, matchCount = null) {
   const label = group === "unstaged" ? "Unstaged" : group === "staged" ? "Staged" : "Conflicts";
   const color = group === "conflicts" ? t.ansi1 : t.foreground;
+  // While a search filter is live the header shows the matches against the
+  // group's total (`Unstaged 3/12`); the Select all / Deselect all control
+  // keeps acting on every entry in the group, not just the visible ones.
+  const number = matchCount !== null && matchCount !== count ? `${matchCount}/${count}` : String(count);
   return h_flex().h(GROUP_HEADER_HEIGHT).w_full().px(8).gap(6).items_center()
     .rounded_t(GROUP_CORNER_RADIUS).bg(background).text_size(10.5).cursor_pointer()
     .when(selected || group === "conflicts", (e) => e.child(div().w(12).flex_none().text_color(selected ? t.accent : t.dim).child(selected ? "✓" : "!")))
     .child(div().text_size(14).font_bold().text_color(color).child(label))
-    .child(div().text_color(t.dim).child(String(count)))
+    .child(div().text_color(t.dim).child(number))
     .child(div().flex_1())
     .child(h_flex().h(22).px(8).flex_none().items_center().rounded(5).bg(t.surface)
       .text_color(t.foreground).hover((s) => s.bg(t.hover))
