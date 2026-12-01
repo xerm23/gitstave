@@ -88,13 +88,13 @@ The manual workspace lists conflicted files alongside their named Git sides. Use
 
 Choosing a side or deleting a conflict asks before replacing edits to Git's generated file. If the file changes after the preview or while the confirmation is open, review it again. This also protects binary and large files.
 
-While the workspace is active, other Gitstave writes to that worktree are locked. Fetch, History, Stashes and the worktree picker remain available. When the last conflict is resolved, review the staged diff and click **Continue** to advance the operation. Conflicts without an operation offer **Leave** to return to the regular Changes view.
+While the workspace is active, other Gitstave writes to that worktree are locked. Fetch, History, Stashes and the worktree picker remain available. When the last conflict is resolved, review the staged diff and click **Continue** to advance the operation. Conflicts without an operation, or in one Gitstave cannot name, offer **Leave** to return to the regular Changes view.
 
 Choose **Let an agent resolve them** in the conflict popup or **Hand to agent** in the manual workspace to start an installed agent in a background terminal. Gitstave remembers the agent you pick. It asks the agent to resolve and stage the files, leaving **Continue** to you. Set `settings.agent.task` in `mod.json` to supply your own task text.
 
 Changes shows how many files the agent has resolved. Use **Open agent** when it needs input, **Stop** to interrupt and keep the worktree locked, or **Take over** to enter the manual workspace once Gitstave confirms it stopped. **Unlock anyway** lets you release a stuck lock after confirmation. The lock follows the worktree across Gitstave copies and restarts. Fetch and browsing remain available.
 
-After the turn, Gitstave checks Git for remaining conflicts, leftover markers, additional changed paths, and commits the agent made. Review the staged changes before continuing. If **Continue** stops on another conflict in the same operation, Gitstave hands that step to the same agent and pauses again for review.
+After the turn, Gitstave checks Git for remaining conflicts, leftover markers, additional changed paths, and commits the agent made. Review the staged changes before continuing. If **Continue** stops on another conflict in the same operation, Gitstave hands that step to the same agent and pauses again for review. If the agent stopped with a question, answer in its terminal: Gitstave follows it again and checks the result when it is done. **Dismiss** closes a result, which also goes once the repository moves on.
 
 ## Diff highlighting
 

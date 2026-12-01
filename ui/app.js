@@ -41,6 +41,7 @@ import { pullPreference, remoteDialog, remoteProgress } from "./remote-view.js";
 import { Branches } from "./branches.js";
 import { branchBackdrop, renderBranches, renderBranchAsk } from "./branches-view.js";
 import { AgentJob } from "./agent-job.js";
+import { tabShowing } from "./showing.js";
 import { MessageAgent } from "./message-agent.js";
 import { agentCard, agentConfirmation, agentIndicator, agentResult } from "./agent-job-view.js";
 import { amendBlock, commitBlock, commitButtonState, commitSignOff, FOOTER_HEIGHT, rememberCommitSignOff, renderCommitMenu, renderRecentAsk } from "./commit-menu.js";
@@ -5378,12 +5379,7 @@ export default class Gitstave extends View {
   tickRemote(cx) {
     const busy = this.remoteBusy;
     if (!busy || this.hidden() || !this.current(busy.gen, busy.repo.root)) return;
-    const pane = props()?.pane;
-    if (pane) {
-      const tab = panes().find((item) => item.pane === pane)?.tab;
-      const active = spaces().find((space) => space.active)?.tabs?.find((item) => item.active)?.id;
-      if (active && tab && active !== tab) return;
-    }
+    if (!tabShowing()) return;
     const now = Date.now();
     if (now - busy.lastTick < 1000) return;
     busy.lastTick = now;

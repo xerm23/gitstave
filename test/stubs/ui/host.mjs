@@ -48,7 +48,10 @@ export class Host {
     this.cx = {
       spawn: (fn) => host.spawn(fn),
       notify: () => host.notify(),
-      focus_handle: () => ({ focus() {} }),
+      focus_handle: () => ({
+        focus() { host.bench.focusCalls = (host.bench.focusCalls ?? 0) + 1; },
+        is_focused: () => host.bench.keyboard ?? false,
+      }),
       stop_propagation: () => {},
       write_to_clipboard: (text) => {
         (host.bench.clipboard ??= []).push(String(text));

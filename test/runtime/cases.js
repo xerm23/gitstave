@@ -55,6 +55,13 @@ const manual = (app, preview, resolved = false) => {
   app.conflict.manual = { key: app.conflict.key(), paths: [path], selected: path, list: [item],
     files: new Map([[path, item]]), fileHeights: [24], preview };
 };
+const agentJob = (app, { setShared, packPaths }, fields) => {
+  conflicted(app);
+  const paths = Array.from({ length: 5000 }, (_, i) => `src/generated/file${i}.txt`);
+  app.changes.conflicts = paths.slice(1).map((name) => ({ ...conflictFile, path: name }));
+  setShared("gitstave.jobs", { [app.conflict.key()]: { token: "job", label: "job", agent: { name: "Example Agent" },
+    conflictPaths: packPaths(paths), started: Date.now(), turn: 0, ...fields } });
+};
 const target = { remote: "origin", ref: local.ref };
 const entry = { oid: parent, index: 0, selector: "stash@{0}", time, message: "Save example" };
 const overlay = (check, id, setup, options = {}) => ({ check, expect: [id], setup, ...options });
@@ -256,6 +263,21 @@ export const cases = {
     app.conflict.prompt = { operation, count: 1, choice: "agent", agentMenu: true };
     app.agentJob.catalog = { selected: agent, options: [agent] };
   }),
+  "Sequencer workspace with Leave": view(["gc-conflict-leave"], (app) => {
+    manual(app, null);
+    app.changes.operation = { name: "sequencer" };
+  }),
+  "Agent card for an unsubmitted task, many files": view(["gc-agent-card", "1 of 5000 files resolved"], (app, _cx, h) => {
+    agentJob(app, h, { state: "failed", outcome: "not-started", alsoChanged: ["a.txt"] });
+    const start = Date.now();
+    app.agentJob.progress(app.agentJob.job(), app.changes.conflicts);
+    if (Date.now() - start > 50) throw new Error("Counting the conflicts took too long");
+    app.agentJob.counted = null;
+  }),
+  "Agent result with Dismiss": view(["gc-agent-dismiss", "and 80 more"], (app, _cx, h) => {
+    agentJob(app, h, { state: "review", outcome: "markers", markers: Array.from({ length: 100 }, (_, i) => `file${i}.txt`) });
+    Object.assign(app.changes, { conflicts: [], conflictCount: 0 });
+  }, { narrow: true }),
   "Agent confirmation": overlay("agentConfirmation", "gc-agent-confirmation", (app) => {
     app.agentJob.ask = { action: "replace" };
   }),

@@ -9,9 +9,9 @@ const note = (label, t) => div().text_size(11).text_color(t.muted).child(label);
 const header = (label, t) => div().font_semibold().text_color(t.foreground).child(label);
 const blockLabels = { a: "Use A", b: "Use B", ab: "Both (A then B)", ba: "Both (B then A)" };
 
-function dialog(id, child, t) {
+function dialog(id, child, t, app) {
   return v_flex().id(`gc-conflict-${id}`).absolute().inset_0().items_center().justify_center().bg(`${t.background}e6`)
-    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+    .on_mouse_down("left", (_e, cx) => { app.handle.focus(); cx.stop_propagation(); })
     .child(v_flex().w(400).max_w_full().gap(9).p(14).rounded(8).bg(t.surface).border_1().border_color(t.border).children(child));
 }
 
@@ -59,7 +59,7 @@ export function conflictPrompt(app, t) {
       .child(button("start", "Start", (cx) => workspace.choose(prompt.choice, cx), t, {
         primary: !prompt.working, disabled: prompt.choice === "agent" && (!agentEnabled || app.writing),
       })),
-  ], t);
+  ], t, app);
 }
 
 export function conflictConfirmation(app, t) {
@@ -76,7 +76,7 @@ export function conflictConfirmation(app, t) {
     h_flex().gap(6).justify_end()
       .child(button("cancel", "Cancel", (cx) => workspace.confirm(false, cx), t))
       .child(button("confirm-write", confirm, (cx) => workspace.confirm(true, cx), t, { primary: true })),
-  ], t);
+  ], t, app);
 }
 
 function codePreview(app, t, mono) {
@@ -134,7 +134,7 @@ export function conflictView(app, t, mono) {
         { disabled: blocked || Boolean(app.agentJob.catalog && !app.agentJob.catalog.error && !app.agentJob.catalog.options.length) })))
       .when(Boolean(op && op.name !== "sequencer"), (e) => e.child(button("workspace-abort", "Abort…", (cx) =>
         app.requestOperation("abort", cx, true), t, { disabled: blocked })))
-      .when(!op, (e) => e.child(button("leave", "Leave", (cx) => workspace.leave(cx), t, { disabled: app.writing })))
+      .when(!op || op.name === "sequencer", (e) => e.child(button("leave", "Leave", (cx) => workspace.leave(cx), t, { disabled: app.writing })))
       .when(Boolean(!remaining && op && op.name !== "sequencer"), (e) => e.child(button("continue", "Continue", (cx) =>
         app.requestOperation("continue", cx, true), t, { primary: true, disabled: blocked })))
       .when(Boolean(!remaining && app.operationEmpty), (e) => e.child(button("skip", "Skip", (cx) =>

@@ -568,3 +568,67 @@ test("Recent messages fills an empty draft and asks before replacing typed text"
   assert.equal(app.commitSubject.value(), "First subject");
   assert.equal(app.commitBody.value(), "First body");
 });
+
+test("a message agent without a status, or missing from one list, keeps its job and its diff", async (t) => {
+  const ui = await fixture(t);
+  const { root, app, click, settle, refresh, host } = ui, b = host.bench;
+  stageFile(root);
+  await refresh();
+  b.knownAgents = () => [{ key: "codex", name: "Codex", installed: true, run: ["codex"] }];
+  let file, terminal, label;
+  b.hc = (args) => {
+    if (args[0] === "run") {
+      label = args.find((value) => value.startsWith("gitstave.message=")).split("=")[1];
+      file = join(args[args.indexOf("--cwd") + 1], label + ".diff");
+      terminal = { address: "draft", state: "live", status: null, turn: 0, labels: { "gitstave.message": label } };
+      b.terminals = [terminal];
+      return { code: 0, stdout: '{"address":"draft"}', stderr: "" };
+    }
+    if (args[0] === "get") return terminal ? { code: 0, stdout: JSON.stringify(terminal), stderr: "" } : { code: 3, stdout: "", stderr: "not found" };
+    return { code: 0, stdout: `${label}_BEGIN\nDrafted\n${label}_END\n`, stderr: "" };
+  };
+  const start = async () => {
+    click("gcc-commit-arrow");
+    click("gcc-commit-message-agent");
+    await settle();
+    click("gcc-message-agent-0");
+    await settle();
+    app.messageAgent.job.started -= 61_000;
+  };
+  const tick = async () => { app.messageAgent.tick(host.cx); await settle(); };
+  await start();
+  await tick();
+  assert.ok(app.messageAgent.job);
+  assert.match(readFileSync(file, "utf8"), /stage\.txt/);
+  b.terminals = [];
+  for (let i = 0; i < 4; i++) await tick();
+  assert.ok(app.messageAgent.job, "Herdr still has the terminal");
+  b.terminals = [terminal];
+  Object.assign(terminal, { status: "done", turn: 1 });
+  await tick();
+  assert.equal(app.commitSubject.value(), "Drafted");
+  assert.throws(() => readFileSync(file));
+  app.commitSubject.set_value("");
+
+  await start();
+  Object.assign(terminal, { status: "error", turn: 1 });
+  await tick();
+  assert.equal(app.messageAgent.job, null);
+  assert.ok(readFileSync(file, "utf8"), "the terminal lives on");
+  terminal.state = "finished";
+  await tick();
+  assert.throws(() => readFileSync(file));
+  assert.deepEqual(b.shared["gitstave.messages"], {});
+
+  await start();
+  terminal = null;
+  b.terminals = [];
+  for (let i = 0; i < 4; i++) await tick();
+  assert.equal(app.messageAgent.job, null);
+  assert.match(app.commitError, /did not return/);
+  app.commitError = null;
+
+  await start();
+  await app.close(host.cx);
+  assert.ok(readFileSync(file, "utf8"), "closing Gitstave leaves the agent its diff");
+});

@@ -4,6 +4,7 @@ import { resolveTheme } from "./ui/theme.js";
 import { cases, seed } from "./cases.js";
 import { setShared } from "herdr";
 import { InputState } from "gpui-base";
+import { packPaths } from "./ui/shared-paths.js";
 import { parseDiffRows } from "./ui/diff-rows.js";
 import { materializeRows } from "./virtual-list.js";
 import { name, narrow, palette } from "./case.js";
@@ -18,7 +19,7 @@ export default class RuntimeRender extends View {
     app.checkingMode = false;
     seed(app, narrow);
     app.colors = resolveTheme(undefined, palette);
-    cases[name].setup(app, cx, { setShared, InputState, parseDiffRows });
+    cases[name].setup(app, cx, { setShared, InputState, parseDiffRows, packPaths });
   }
 
   render(cx) {

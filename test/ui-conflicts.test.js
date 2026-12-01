@@ -328,3 +328,70 @@ test("Merge tool opens a Herdr terminal and its staged resolution arrives throug
   assert.match(content(element(client, ui, "gc-conflict-workspace")), /Review staged result/);
   assert.match(content(element(client, ui, "gc-conflict-preview")), /tool resolved/);
 });
+
+for (const here of [false, true]) {
+  test(`a conflict found by a refresh ${here ? "takes" : "does not take"} the keyboard`, async (t) => {
+    const fixture = divergent();
+    const ui = await harness(t, fixture.dir, { keyboard: here });
+    const client = await ui.open();
+    ui.host.bench.focusCalls = 0;
+    startOperation(fixture, "merge");
+    await refresh(client, ui);
+    await ui.settled();
+    assert.ok(element(client, ui, "gc-conflict-prompt"));
+    assert.equal(ui.host.bench.focusCalls, here ? 1 : 0);
+    click(client, ui, "gc-conflict-later");
+    ui.host.bench.focusCalls = 0;
+    ui.host.bench.keyboard = false;
+    click(client, ui, "gcc-operation-resolve");
+    assert.equal(ui.host.bench.focusCalls, 1, "the person asked for this one");
+  });
+}
+
+test("the focused pane decides whether a found conflict may take the keyboard", async (t) => {
+  const fixture = divergent();
+  const ui = await harness(t, fixture.dir, { keyboard: true });
+  const client = await ui.open();
+  ui.host.bench.props.pane = "gitstave";
+  ui.host.bench.focus = { pane: "terminal", cwd: fixture.dir };
+  ui.host.bench.focusCalls = 0;
+  startOperation(fixture, "merge");
+  await refresh(client, ui);
+  assert.ok(element(client, ui, "gc-conflict-prompt"));
+  assert.equal(ui.host.bench.focusCalls, 0);
+});
+
+test("a copy in a background tab does not claim the prompt until its tab is shown", async (t) => {
+  const fixture = divergent();
+  const ui = await harness(t, fixture.dir);
+  const client = await ui.open(), b = ui.host.bench;
+  b.props.pane = "mine";
+  b.panes = [{ pane: "mine", tab: "tab-1", mod: "gitstave" }];
+  const tabs = (shown) => { b.space = { tabs: ["tab-1", "tab-2"].map((id) => ({ id, active: id === shown })) }; };
+  tabs("tab-2");
+  startOperation(fixture, "merge");
+  await refresh(client, ui);
+  client.conflict.sync(ui.host.cx);
+  await ui.settled();
+  assert.equal(element(client, ui, "gc-conflict-prompt"), null);
+  assert.equal(Object.keys(b.shared[promptKey] ?? {}).length, 0);
+  tabs("tab-1");
+  client.conflict.sync(ui.host.cx);
+  await ui.settled();
+  assert.ok(element(client, ui, "gc-conflict-prompt"));
+});
+
+test("manual mode on a bare sequencer offers Leave", async (t) => {
+  const fixture = divergent({ steps: 2 });
+  startOperation(fixture, "cherry-pick");
+  runGit(fixture.dir, ["update-ref", "-d", "CHERRY_PICK_HEAD"]);
+  write(fixture.dir, ".git/sequencer/todo", "unreadable\n");
+  const ui = await harness(t, fixture.dir);
+  const client = await ui.open();
+  assert.equal(client.changes.operation?.name, "sequencer");
+  click(client, ui, "gc-conflict-start");
+  await ui.settled();
+  click(client, ui, "gc-conflict-leave");
+  assert.equal(element(client, ui, "gc-conflict-workspace"), null);
+  assert.equal(client.conflict.locked(), false);
+});

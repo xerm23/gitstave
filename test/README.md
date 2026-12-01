@@ -84,7 +84,8 @@ node --test test/runtime-render.test.mjs
   Sign off, and Recent messages with confirmation for draft replacement.
   It also drives Shift, focus, pointer and click reconciliation, unavailable
   push reasons, retry, branch and fixup selection, publish choice and the force
-  lease dialog, message agent results, and the Stashes write lock.
+  lease dialog, message agent results and its diff
+  while the terminal lives, and the Stashes write lock.
 - `commit-actions.test.js`: the History row menu's writes through
   writeCommitAction(), each in its own disposable repository: branch and tag
   creation (with Git's duplicate-name error and ref-name validation), merge
@@ -256,13 +257,16 @@ Fixtures live in the system temp folder and are removed when each file ends.
   visibility and persistence across copies, restarts and operation steps,
   retrying a merge, the working-agent note and disabled handoff, worktree
   write locks, Fetch during manual resolution, Merge tool launching a terminal
-  and refreshing through the watch, Leave, staged review, marker confirmation,
+  and refreshing through the watch, keyboard focus and background tabs, Leave
+  (also on a bare sequencer), staged review, marker confirmation,
   edited-file overwrite confirmation and Undo.
 - `ui-agent-job.test.js` uses real Git and replaces only the Herdr terminal
   calls. It covers agent discovery and selection, launch and tab fallback, an
   atomic claim across copies, live progress, all repository outcomes, status
   and restart recovery, reuse on Continue, Stop and Take over, explicit lock
-  recovery, and refusal of open or queued writes.
+  recovery, refusal of open or queued writes, prompts after a question or Stop,
+  sends to a done terminal, incomplete terminal lists, dismissed and dropped
+  records, and conflict lists too long for a shared array.
 - `conflict-blocks.test.mjs` covers sliced parsing, all four choices, CRLF and
   missing final newlines, diff3/zdiff3 base, and whole-file fallbacks.
 

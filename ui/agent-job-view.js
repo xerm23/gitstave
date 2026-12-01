@@ -2,6 +2,7 @@ import { div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { actionButton } from "./chrome.js";
 import { icon } from "./icons.js";
+import { countPaths, listPaths } from "./shared-paths.js";
 
 const button = (id, label, click, t, opts) => actionButton(`gc-agent-${id}`, label, click, t, { compact: true, ...opts });
 const spinner = (size) => svg(icon("loader")).size(size).spin(900).flex_none();
@@ -22,13 +23,14 @@ function elapsed(start) {
 
 export function agentCard(controller, t) {
   const job = controller.job(), blocked = job.state === "blocked" && !job.stop;
-  const waiting = controller.waiting(job), total = job.conflictPaths.length;
-  const remaining = controller.app.changes.conflicts.filter(({ path }) => job.conflictPaths.includes(path)).length;
+  const waiting = controller.waiting(job);
+  const { total, left } = controller.progress(job, controller.app.changes.conflicts);
   const interrupting = job.stop === "interrupting";
   const failed = job.state === "failed", paused = Boolean(job.stop) || failed;
   const title = job.outcome === "remaining" ? `Stopped with ${job.remaining} file${job.remaining === 1 ? "" : "s"} left`
     : job.outcome === "read-error" ? "Could not check the agent's changes"
     : job.outcome === "send-error" ? "Could not send the next task. Open the agent and retry when it is idle."
+    : job.outcome === "not-started" ? "The next task may not have been submitted. Open the agent and check its prompt."
     : interrupting ? "Interrupting the agent…"
     : job.stop === "stopped" ? "Agent stopped"
     : job.stop ? "Waiting for the agent to stop"
@@ -38,11 +40,11 @@ export function agentCard(controller, t) {
     .child(div().font_semibold().text_color(t.foreground).child(title))
     .when(blocked, (e) => e.child(text("Needs you", t.blocked)))
     .when(waiting, (e) => e.child(text("Waiting for the agent", t.blocked)))
-    .child(text(`${total - remaining} of ${total} files resolved · ${elapsed(job.started)}`, t.muted))
+    .child(text(`${total - left} of ${total} files resolved · ${elapsed(job.started)}`, t.muted))
     .when(Boolean(job.error), (e) => e.child(text(job.error, t.ansi1)))
-    .when(Boolean(job.alsoChanged?.length), (e) => e.child(text(`Also changed: ${job.alsoChanged.join(", ")}`, t.blocked)))
+    .when(countPaths(job.alsoChanged) > 0, (e) => e.child(text(`Also changed: ${listPaths(job.alsoChanged)}`, t.blocked)))
     .child(h_flex().items_center().justify_center().flex_wrap().gap(6)
-      .child(button("open", "Open agent", () => controller.open(), t, { primary: blocked || waiting || job.outcome === "send-error" }))
+      .child(button("open", "Open agent", () => controller.open(), t, { primary: blocked || waiting || ["send-error", "not-started"].includes(job.outcome) }))
       .when(!paused, (e) => e.child(button("stop", "Stop", (cx) => controller.interrupt(false, cx), t, { disabled: !job.address })))
       .when(["remaining", "send-error"].includes(job.outcome) || job.stop === "stopped", (e) =>
         e.child(button("retry", "Ask it to go on", (cx) => controller.retry(cx), t)))
@@ -67,7 +69,7 @@ export function agentConfirmation(controller, t) {
 
 export function agentResult(app, t) {
   const controller = app.agentJob, job = controller.job();
-  if (!job?.outcome || (job.outcome === "ready" && !controller.ready(app.changes))) return null;
+  if (!job?.outcome || job.dismissed || (job.outcome === "ready" && !controller.ready(app.changes))) return null;
   const titles = {
     different: "The repository changed during the agent’s turn.",
     continued: job.commits?.length ? "The agent advanced the operation. Review the new commits."
@@ -87,8 +89,8 @@ export function agentResult(app, t) {
   return v_flex().id("gc-agent-result").flex_none().px(8).py(5).gap(4).bg(t.raised).border_b(1).border_color(t.border)
     .child(text(title, ["ready", "resolved"].includes(job.outcome) ? t.foreground : t.blocked))
     .when(job.outcome === "different", (e) => e.child(text(current || "Detached HEAD", t.muted)))
-    .when(Boolean(job.markers?.length), (e) => e.child(text(job.markers.join(", "), t.muted)))
-    .when(Boolean(job.alsoChanged?.length), (e) => e.child(text(`Also changed: ${job.alsoChanged.join(", ")}`, t.blocked)))
+    .when(countPaths(job.markers) > 0, (e) => e.child(text(listPaths(job.markers), t.muted)))
+    .when(countPaths(job.alsoChanged) > 0, (e) => e.child(text(`Also changed: ${listPaths(job.alsoChanged)}`, t.blocked)))
     .child(h_flex().gap(6).flex_wrap()
       .children(job.commits?.map((hash) => button(hash, `Review ${hash.slice(0, 7)}`, (cx) => {
         app.setView("history", cx);
@@ -100,5 +102,6 @@ export function agentResult(app, t) {
         e.child(button("open", "Open agent", () => controller.open(), t)))
       .when(job.outcome === "launch-error" && Boolean(app.changes.conflictCount), (e) =>
         e.child(button("retry", "Retry", (cx) => controller.retry(cx), t)))
-      .when(job.outcome === "markers", (e) => e.child(button("manual", "Review manually", (cx) => controller.reviewManual(cx), t))));
+      .when(job.outcome === "markers", (e) => e.child(button("manual", "Review manually", (cx) => controller.reviewManual(cx), t)))
+      .child(button("dismiss", "Dismiss", (cx) => controller.dismiss(cx), t)));
 }

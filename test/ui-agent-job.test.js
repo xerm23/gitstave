@@ -1,5 +1,6 @@
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { registerHooks } from "node:module";
 import { cleanup, write } from "./helpers.js";
 import { divergent, runGit, startOperation } from "./operation-fixtures.js";
@@ -20,6 +21,7 @@ after(cleanup);
 const JOBS = "gitstave.jobs";
 const codex = { key: "codex", name: "Codex", run: ["codex", "--no-daemon"], installed: true };
 const claude = { key: "claude", name: "Claude Code", icon: "icons/claude.svg", tint: true, run: ["claude"], installed: true };
+const refused = (code, message) => ({ code, stdout: "", stderr: JSON.stringify({ error: { kind: "refused", message } }) });
 const success = (body) => ({ code: 0, stdout: JSON.stringify(body), stderr: "" });
 
 function find(node, predicate) {
@@ -59,10 +61,18 @@ function harness(t, dir, extra = {}) {
       return success({ address });
     }
     if (args[0] === "send") {
-      const terminal = b.terminals.find(({ address }) => address === args[4]);
-      assert.equal(terminal?.status, "idle");
+      // As hc: --if takes one exact status, and a blocked program is refused.
+      const when = args[1] === "--if" ? args[2] : null, address = args[args.indexOf("--json") + 1];
+      const terminal = b.core?.(address) ?? b.terminals.find((item) => item.address === address);
+      if (when && terminal.status !== when) return refused(10, `${address} is ${terminal.status}, not ${when}`);
+      if (terminal.status === "blocked") return refused(9, `${address} is blocked`);
+      if (extra.pasted) return success({ started: false, turn: terminal.turn });
       terminal.status = "working";
       return success({ started: true, turn: terminal.turn });
+    }
+    if (args[0] === "get") {
+      const terminal = b.core?.(args[2]) ?? b.terminals.find(({ address }) => address === args[2]);
+      return terminal ? success({ ...terminal, status: terminal.status && { state: terminal.status } }) : refused(3, "not found");
     }
     throw new Error("Unexpected hc command " + args[0]);
   };
@@ -299,10 +309,10 @@ test("a live labeled terminal is reattached after restart; a wrong label is eval
   ui.replaceJob({ attached: 0 });
   resolve(dir);
   const without = await ui.open();
-  await ui.tick(without);
+  for (let i = 0; i < 3; i++) await ui.tick(without);
   assert.equal(ui.job().outcome, "ready");
   assert.equal(without.agentJob.locked(), false);
-  assert.equal(ui.calls.length, 1);
+  assert.deepEqual([...new Set(ui.calls.slice(1).map(([command]) => command))], ["get"]);
 });
 
 test("exit without a status report evaluates the real repository", async (t) => {
@@ -606,4 +616,315 @@ test("a write queued before the claim checks the lock again before invoking Git"
   assert.match(runGit(dir, ["status", "--short"]), /UU one\.txt/);
   assert.equal(second.writing, false);
   assert.ok(ui.at(first, "gc-agent-card"));
+});
+
+for (const status of ["done", "idle"]) {
+  test(`an agent that answers after ending ${status} with a question is followed again and evaluated`, async (t) => {
+    const { dir } = merge();
+    const ui = harness(t, dir), app = await ui.open();
+    await ui.start(app);
+    await ui.finish(app, status);
+    assert.equal(ui.job().outcome, "remaining");
+    await ui.tick(app);
+    assert.equal(ui.job().outcome, "remaining");
+    ui.b.terminals[0].status = "working";
+    await ui.tick(app);
+    assert.equal(ui.job().state, "working");
+    assert.match(content(ui.at(app, "gc-agent-card")), /is resolving conflicts/);
+    resolve(dir);
+    await ui.finish(app, status);
+    assert.equal(ui.job().outcome, "ready");
+    assert.equal(app.agentJob.locked(), false);
+  });
+}
+
+test("a turn that passed between two ticks, also after an error, is evaluated", async (t) => {
+  const { dir } = merge({ steps: 2 });
+  const ui = harness(t, dir), app = await ui.open();
+  await ui.start(app);
+  await ui.finish(app, "error");
+  assert.equal(ui.job().remaining, 2);
+  resolve(dir);
+  resolve(dir, "two.txt");
+  await ui.finish(app);
+  await ui.tick(app);
+  assert.equal(ui.job().outcome, "ready");
+});
+
+test("a dialog that opens and closes without a turn is evaluated again", async (t) => {
+  const { dir } = merge();
+  const ui = harness(t, dir), app = await ui.open();
+  await ui.start(app);
+  await ui.finish(app);
+  ui.b.terminals[0].status = "blocked";
+  await ui.tick(app);
+  assert.match(content(ui.at(app, "gc-agent-card")), /Needs you/);
+  ui.b.terminals[0].status = "idle";
+  await ui.tick(app);
+  assert.equal(ui.job().outcome, "remaining");
+});
+
+for (const late of [false, true]) {
+  test(`a prompt after a ${late ? "late" : "confirmed"} Stop goes back to working and unlocks at the end`, async (t) => {
+    const { dir } = merge();
+    const ui = harness(t, dir, { hc(args, b) {
+      if (args[0] === "run") {
+        b.terminals.push({ address: "t1", labels: { "gitstave.job": ui.job().token }, state: "live", status: "working", turn: 0 });
+        return success({ address: "t1" });
+      }
+      assert.equal(args[0], "interrupt");
+      if (late) return success({ outcome: "still_working" });
+      Object.assign(b.terminals[0], { status: "idle", turn: 1 });
+      return success({ outcome: "stopped" });
+    } });
+    const app = await ui.open();
+    await ui.start(app);
+    ui.click(app, "gc-agent-stop");
+    await ui.settled();
+    await ui.tick(app);
+    assert.equal(ui.job().stop, late ? "requested" : "stopped");
+    Object.assign(ui.b.terminals[0], { status: "idle", turn: 1 });
+    await ui.tick(app);
+    assert.equal(ui.job().stop, "stopped");
+    assert.equal(app.agentJob.locked(), true);
+    ui.b.terminals[0].status = "working";
+    await ui.tick(app);
+    assert.equal(ui.job().stop, null);
+    assert.equal(ui.job().state, "working");
+    resolve(dir);
+    await ui.finish(app);
+    assert.equal(ui.job().outcome, "ready");
+  });
+}
+
+test("Ask it to go on and Continue send to a terminal that reports done", async (t) => {
+  const fixture = divergent({ steps: 2 });
+  startOperation(fixture, "rebase");
+  const ui = harness(t, fixture.dir), app = await ui.open();
+  await ui.start(app);
+  await ui.finish(app);
+  ui.click(app, "gc-agent-retry");
+  await ui.settled();
+  const sent = () => ui.calls.slice(-2).map((args) => args.slice(0, 3));
+  assert.deepEqual(sent(), [["get", "--json", "t1"], ["send", "--json", "t1"]]);
+  resolve(fixture.dir);
+  await ui.finish(app);
+  ui.calls.length = 0;
+  ui.click(app, "gcc-operation-continue");
+  await ui.settled();
+  assert.deepEqual(sent(), [["get", "--json", "t1"], ["send", "--json", "t1"]]);
+  assert.equal(ui.b.terminals[0].status, "working");
+  assert.equal(app.agentJob.locked(), true);
+});
+
+test("a list that still says idle falls back to the done check", async (t) => {
+  const { dir } = merge();
+  const ui = harness(t, dir), app = await ui.open();
+  await ui.start(app);
+  await ui.finish(app, "idle");
+  ui.b.core = () => ({ ...ui.b.terminals[0], status: "done" });
+  ui.click(app, "gc-agent-retry");
+  await ui.settled();
+  assert.deepEqual(ui.calls.slice(1).map((args) => args.slice(0, 2)), [["send", "--if"], ["get", "--json"], ["send", "--json"]]);
+});
+
+for (const [name, change] of Object.entries({
+  working: { status: "working" }, blocked: { status: "blocked" }, "in another turn": { turn: 9 } })) {
+  test(`nothing is sent to an agent that turns out to be ${name}`, async (t) => {
+    const { dir } = merge();
+    const ui = harness(t, dir), app = await ui.open();
+    await ui.start(app);
+    await ui.finish(app);
+    ui.b.core = () => ({ ...ui.b.terminals[0], ...change });
+    ui.click(app, "gc-agent-retry");
+    await ui.settled();
+    assert.deepEqual(ui.calls.slice(1).map(([command]) => command), ["get"]);
+    assert.equal(ui.job().outcome, "send-error");
+    assert.equal(app.agentJob.locked(), true);
+  });
+}
+
+test("a message pasted but not submitted is reported without offering to paste it twice", async (t) => {
+  const { dir } = merge();
+  const ui = harness(t, dir, { pasted: true }), app = await ui.open();
+  await ui.start(app);
+  await ui.finish(app);
+  ui.click(app, "gc-agent-retry");
+  await ui.settled();
+  assert.match(content(ui.at(app, "gc-agent-card")), /may not have been submitted/);
+  assert.equal(ui.at(app, "gc-agent-retry"), null);
+  assert.equal(app.agentJob.locked(), true);
+  ui.b.terminals[0].status = "working";
+  await ui.tick(app);
+  assert.equal(ui.job().state, "working");
+});
+
+test("missing terminals keep the lock until Herdr confirms, also on Take over, and a returning turn locks again", async (t) => {
+  const { dir } = merge();
+  const ui = harness(t, dir), app = await ui.open();
+  await ui.start(app);
+  ui.b.terminals[0].status = "working";
+  await ui.tick(app);
+  ui.replaceJob({ attached: 0 });
+  resolve(dir);
+  const all = ui.b.terminals;
+  // The harness also ticks by itself, so a list is not left empty for long.
+  const once = () => { ui.b.terminals = []; app.agentJob.sync(ui.cx); app.agentJob.sync(ui.cx); ui.b.terminals = all; };
+  once();
+  await ui.tick(app);
+  assert.equal(app.agentJob.locked(), true);
+  once();
+  await ui.tick(app);
+  assert.equal(ui.calls.length, 1);
+  ui.b.terminals = [];
+  ui.b.machines = [{ name: null, layout: "loading" }];
+  for (let i = 0; i < 5; i++) await ui.tick(app);
+  assert.equal(ui.calls.length, 1);
+  ui.b.machines = undefined;
+  ui.b.core = () => all[0];
+  for (let i = 0; i < 4; i++) await ui.tick(app);
+  assert.ok(ui.calls.some(([command]) => command === "get"));
+  assert.equal(app.agentJob.locked(), true);
+  const hc = ui.b.hc;
+  ui.b.hc = async (args) => args[0] === "interrupt" ? success({ outcome: "still_working" }) : hc(args);
+  ui.click(app, "gc-agent-take-over");
+  await ui.settled();
+  assert.equal(app.agentJob.locked(), true);
+  assert.equal(ui.at(app, "gc-conflict-workspace"), null);
+  ui.replaceJob({ stop: null, evaluatedTurn: null });
+  ui.b.core = undefined;
+  for (let i = 0; i < 4; i++) await ui.tick(app);
+  assert.equal(ui.job().outcome, "ready");
+  assert.equal(app.agentJob.locked(), false);
+  ui.b.terminals = all;
+  await ui.tick(app);
+  assert.equal(app.agentJob.locked(), true, "the same turn still works");
+  assert.equal(ui.job().state, "working");
+});
+
+test("Ask it to go on with a late terminal list does not start a second agent", async (t) => {
+  const { dir } = merge();
+  const ui = harness(t, dir), app = await ui.open();
+  await ui.start(app);
+  await ui.finish(app);
+  const all = ui.b.terminals;
+  ui.b.terminals = [];
+  ui.b.core = () => all[0];
+  ui.click(app, "gc-agent-retry");
+  await ui.settled();
+  assert.deepEqual(ui.calls.map(([command]) => command).filter((command) => command !== "get"), ["run", "send"]);
+});
+
+test("a list that empties while Git is read does not unlock", async (t) => {
+  const { dir } = merge();
+  const ui = harness(t, dir), app = await ui.open();
+  await ui.start(app);
+  resolve(dir);
+  const all = ui.b.terminals;
+  Object.assign(all[0], { status: "done", turn: 1 });
+  ui.b.core = () => all[0];
+  ui.b.exec = (...args) => { ui.b.terminals = []; return exec(...args); };
+  await ui.tick(app);
+  assert.equal(app.agentJob.locked(), true);
+  ui.b.exec = exec;
+  ui.b.terminals = all;
+  await ui.tick(app);
+  assert.equal(ui.job().outcome, "ready");
+});
+
+for (const outcome of ["aborted", "continued", "markers", "unmatched", "launch-error", "committed", "resolved", "different"]) {
+  test(`a result of ${outcome} can be dismissed, and goes once the repository moved on`, async (t) => {
+    const { dir } = divergent();
+    const ui = harness(t, dir), app = await ui.open();
+    const head = runGit(dir, ["rev-parse", "HEAD"]).trim();
+    const key = app.conflict.key();
+    const record = { token: "x", label: "x", state: "review", outcome, error: "Failed", agent: codex, operation: null, head,
+      resultHead: head, resultKey: null, conflictPaths: [], changedPaths: [], started: Date.now() };
+    const put = (fields) => { ui.b.shared[JOBS] = { [key]: { ...record, ...fields } }; };
+    put();
+    ui.click(app, "gc-agent-dismiss");
+    assert.deepEqual(ui.b.shared[JOBS], {});
+    assert.equal(ui.at(app, "gc-agent-result"), null);
+    put();
+    await app.refreshChanges(ui.cx, { refresh: true });
+    assert.ok(ui.job(), "the result still describes the repository");
+    runGit(dir, ["commit", "--allow-empty", "-qm", "Moved on"]);
+    put({ recorded: Date.now() + 60_000 });
+    await app.refreshChanges(ui.cx, { refresh: true });
+    assert.ok(ui.job(), "an older read proves nothing");
+    put();
+    await app.refreshChanges(ui.cx, { refresh: true });
+    assert.equal(ui.job(), undefined);
+  });
+}
+
+test("Dismiss on Ready keeps Continue's handoff, and a finished operation drops the job", async (t) => {
+  const { dir } = merge();
+  const ui = harness(t, dir), app = await ui.open();
+  await ui.start(app);
+  resolve(dir);
+  await ui.finish(app);
+  ui.click(app, "gc-agent-dismiss");
+  assert.equal(ui.at(app, "gc-agent-result"), null);
+  assert.equal(ui.job().outcome, "ready");
+  ui.click(app, "gcc-operation-continue");
+  await ui.settled();
+  assert.equal(ui.job(), undefined);
+});
+
+test("records of removed worktrees and old results are dropped, live and recent ones stay", async (t) => {
+  const { dir } = divergent();
+  const ui = harness(t, dir), app = await ui.open();
+  const started = Date.now() - 8 * 24 * 3600_000;
+  const record = { state: "working", label: "a", started, commonDir: app.repo.commonDir, root: dir + "-gone" };
+  ui.b.terminals = [{ address: "t9", labels: { "gitstave.job": "live" }, state: "live" }];
+  ui.b.shared[JOBS] = { removed: record, live: { ...record, label: "live" }, recent: { ...record, started: Date.now() },
+    present: { ...record, root: app.worktrees[0].path }, result: { ...record, commonDir: null, state: "cancelled" } };
+  await app.refreshChanges(ui.cx, { refresh: true });
+  assert.deepEqual(Object.keys(ui.b.shared[JOBS]).sort(), ["live", "present", "recent"]);
+});
+
+test("more conflicts than a shared array may hold keep every check", async (t) => {
+  const { dir } = merge();
+  const many = Array.from({ length: 10_500 }, (_, i) => `many/${i}.txt`);
+  const shared = new Proxy({}, { set(target, key, value) {
+    JSON.stringify(value, (_key, item) => {
+      if (Array.isArray(item) && item.length > 10_000) throw new Error(`array has ${item.length} items, over the 10000-item bridge limit`);
+      return item;
+    });
+    return Reflect.set(target, key, value);
+  } });
+  const ui = harness(t, dir, { shared }), app = await ui.open();
+  const blob = runGit(dir, ["rev-parse", "HEAD:one.txt"]).trim();
+  execFileSync("git", ["update-index", "--index-info"], { cwd: dir,
+    input: many.flatMap((path) => [1, 2, 3].map((stage) => `100644 ${blob} ${stage}\t${path}\n`)).join("") });
+  await app.refreshChanges(ui.cx, { refresh: true, dirty: true });
+  await ui.settled();
+  assert.equal(app.changes.conflictCount, 10_501);
+  ui.click(app, "gc-conflict-start");
+  await ui.settled();
+  assert.match(content(ui.at(app, "gc-agent-card")), /0 of 10501 files resolved/);
+  assert.equal(ui.job().conflictPaths.count, 10_501);
+  assert.equal(ui.calls.filter(([command]) => command === "run").length, 1);
+  runGit(dir, ["rm", "-q", "--cached", "--", "many/9999.txt"]);
+  write(dir, "extra.txt", "x");
+  await app.refreshChanges(ui.cx, { refresh: true, dirty: true });
+  assert.match(content(ui.at(app, "gc-agent-card")), /1 of 10501 files resolved/);
+  await ui.finish(app);
+  assert.equal(ui.job().outcome, "remaining");
+  assert.deepEqual(ui.job().alsoChanged, ["extra.txt"]);
+});
+
+test("the progress of 5,000 conflicts is counted once per read of Changes", async (t) => {
+  const { dir } = merge();
+  const ui = harness(t, dir), app = await ui.open();
+  await ui.start(app);
+  const all = Array.from({ length: 5000 }, (_, i) => `many/${i}.txt`);
+  ui.replaceJob({ token: "many", conflictPaths: all });
+  let reads = 0;
+  app.changes.conflicts = all.slice(1).map((path) => ({ get path() { reads++; return path; } }));
+  app.agentJob.progress(ui.job(), app.changes.conflicts);
+  assert.equal(reads, 4999);
+  assert.match(content(ui.at(app, "gc-agent-card")), /1 of 5000 files resolved/);
+  assert.equal(reads, 4999);
 });

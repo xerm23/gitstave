@@ -37,7 +37,7 @@ export function panes() { return bench()?.panes ?? []; }
 export function focused() { return bench()?.focus ?? { pane: null, cwd: bench()?.repo ?? "", terminal: null }; }
 export function window() { return { active: bench()?.active ?? true, visible: bench()?.visible ?? true, platform: bench()?.platform ?? "windows" }; }
 export function layout() { return null; }
-export function machines() { return []; }
+export function machines() { return bench()?.machines ?? [{ name: null, layout: "ready" }]; }
 export function updates() { return { app: { version: "test" }, mods: {}, checks: true, checking: false }; }
 
 export function pickFolder() { return Promise.resolve(bench().pickedFolder ?? null); }
