@@ -49,6 +49,7 @@
 //     untracked, unmerged, intentToAdd, submodule, rename, copy: boolean,
 //     conflict: string | null,      // the XY pair of an unmerged record, e.g. "UU"
 //     stages: { base, ours, theirs } | null,  // unmerged stage ids
+//     conflictModes: [base, stage2, stage3] | null,
 //     indexMode, indexOid, worktreeMode: string | null,
 //   }
 //
@@ -272,6 +273,7 @@ function makeEntry(fields) {
     copy: false,
     conflict: null,
     stages: null,
+    conflictModes: null,
     indexMode: null,
     indexOid: null,
     worktreeMode: null,
@@ -429,6 +431,7 @@ export function parseStatus(text) {
         indexMode: parts[3],
         worktreeMode: parts[6],
         stages: { base: h1, ours: h2, theirs: h3 },
+        conflictModes: parts.slice(3, 6),
       }));
       continue;
     }
@@ -970,7 +973,7 @@ export function gitQueueKey(repo) {
   return queueKey(repo);
 }
 
-function currentCheck(isCurrent) {
+export function currentCheck(isCurrent) {
   if (typeof isCurrent === "function") {
     return () => {
       try {
@@ -1043,7 +1046,7 @@ const OPERATION_COMMANDS = new Map([
   ["am", "!GIT_EDITOR=true git am"],
 ]);
 
-function operationKey(op) {
+export function operationKey(op) {
   return op ? JSON.stringify([op.name, op.startHead, op.target, op.step, op.total, op.edit]) : null;
 }
 

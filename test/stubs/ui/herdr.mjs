@@ -59,7 +59,7 @@ export function commands() {
 export function terminals() { return bench()?.terminals ?? []; }
 export function hc() { return Promise.resolve({ code: 0, stdout: "", stderr: "" }); }
 export function home() { return ""; }
-export function appHome() { return ""; }
+export function appHome() { return globalThis.__gcAppHome ?? ""; }
 export function readTextFile(path) {
   if (path === "/mods/gitstave/mod.json") return Promise.resolve(bench()?.modManifest ?? null);
   // Anything else reads the real disk, as the host does: null when missing.

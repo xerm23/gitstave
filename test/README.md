@@ -218,6 +218,17 @@ node --test test/diff-rows.test.mjs test/cache.test.mjs
 
 Fixtures live in the system temp folder and are removed when each file ends.
 
+- `conflicts.test.mjs` uses real Git for all seven unmerged codes, literal-path
+  side choices and Undo, branch names during merge and rebase, externally
+  resolved paths, marker confirmation, CRLF block patches and stale writes,
+  and submodule and queue guards.
+- `ui-conflicts.test.js` uses real Git with the UI harness to exercise prompt
+  visibility and persistence across copies, restarts and operation steps,
+  retrying a merge, the working-agent note and disabled handoff, worktree
+  write locks, Leave, staged review, marker confirmation and Undo.
+- `conflict-blocks.test.mjs` covers sliced parsing, all four choices, CRLF and
+  missing final newlines, diff3/zdiff3 base, and whole-file fallbacks.
+
 - `search.test.mjs` exercises all five search modes with real Git, including
   literal paths, option-like queries, branch scope, commit IDs and pagination.
 - `commit-extras.test.js` exercises remote permalinks, user-selected patch

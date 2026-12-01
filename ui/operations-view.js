@@ -35,6 +35,8 @@ export function operationBar(app, t) {
     (cx) => app.requestOperation(action, cx), t, { compact: true, disabled: disabled || blocked });
   return v_flex().flex_none()
     .when(Boolean(op || conflict), (e) => e.child(bar("gcc-operation", parts.join(" · "), conflict ? t.ansi1 : t.blocked, t)
+      .when(conflict > 0, (b) => b.child(actionButton("gcc-operation-resolve", "Resolve…",
+        (cx) => app.conflict.openPrompt(cx), t, { compact: true, disabled })))
       .when(Boolean(op && op.name !== "sequencer"), (b) => b
         .child(button("continue", "Continue", conflict > 0))
         .when(canSkipOperation(op), (row) => row.child(button("skip", "Skip")))

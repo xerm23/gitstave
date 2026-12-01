@@ -18,13 +18,13 @@ Run from the repository root. The suites need different import hooks, so a bare 
 
 ```sh
 # Git-backed suites, real git in temp repositories (about 60 s)
-node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs test/search.test.mjs test/commit-extras.test.js test/operations.test.js
+node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs test/search.test.mjs test/commit-extras.test.js test/operations.test.js test/conflicts.test.mjs
 
 # UI suites, real controller and views on a stub host (about 20 s)
-node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-refresh.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-cache.test.js test/ui-held.test.js test/ui-search.test.js test/ui-operations.test.js test/ui-commit.test.js
+node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-refresh.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-cache.test.js test/ui-held.test.js test/ui-search.test.js test/ui-operations.test.js test/ui-commit.test.js test/ui-conflicts.test.js
 
 # Pure modules, no hooks
-node --test test/diff-rows.test.mjs test/cache.test.mjs
+node --test test/diff-rows.test.mjs test/cache.test.mjs test/conflict-blocks.test.mjs
 
 # One test: use the hooks of the file's suite. A pattern that matches nothing
 # still reports one pass, so check the test name in the output.
@@ -54,6 +54,7 @@ herdr-app check .
 
 - `history.js`: read-only paged log with graph lanes, worktree labels and detached tips, commit details, comparisons, file history.
 - `changes.js`: status, previews, index and working-tree writes, and queued commit actions. Operation state includes the starting HEAD, target and step. Bisect is independent. `writeOperation` checks the reviewed state on the worktree queue, runs the fixed editor-free commands, and rescans Continue warnings after confirmation.
+- `conflicts.js`: conflict-side names and scoped resolve-undo reads, conflict writes on the Changes queue, and worktree-only patches for blocks from the pure `conflict-blocks.js` parser.
 - `search.js`: flat paged commit searches over Git history, optionally scoped to selected branches.
 - `commit-extras.js`: commit permalinks, patch export and detached worktree creation.
 - `stashes.js`: the stash stack, built on `changes.js` queues and checks.
@@ -74,6 +75,8 @@ The header comments of `history.js`, `changes.js` and `stashes.js` are the contr
 **Two kinds of menu.** History's row menu is drawn inside the view (`rowMenu`). The Changes row menu is a popup overlay, which is a separate instance of this mod running with `mode: "menu"`. It gets plain-data props and sends its command back through `shared("gitstave.menu.<token>")`; the owner rechecks everything before acting. Anything in `init`, `render` or `close` has to handle `menuMode`.
 
 **Commit menu.** `ui/commit-menu.js` derives the split button's mode and label and draws the menu after the body. The controller captures the visible unstaged rows when Commit all is selected, and `writeChanges` stages and commits in one queue entry. Sign off is stored by common Git directory. Recent messages are read only when requested.
+
+**Conflict workspace.** `ui/conflict-workspace.js` claims the popup once per worktree operation in `shared("gitstave.prompted")`. Manual mode replaces Changes through `ui/conflict-view.js`, locks the controller and queued write callbacks, and scopes resolve-undo to paths seen in this step. The workspace parses and colors selected conflict blocks across timer turns outside render.
 
 **Theme.** Views take colors from the palette `t` in `ui/theme.js`, not from Herdr's `theme()`. Both built-in palettes must have the same keys, so a new color goes into both.
 

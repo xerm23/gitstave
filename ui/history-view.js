@@ -11,6 +11,7 @@ import { actionButton, iconButton, emptyState, chip, metricText, separator } fro
 import { decorateDiffRows, wordBand, sidePairs } from "./diff-rows.js";
 import { DIFF_ROW, diffText, diffToggles, findStrip, sideRow } from "./diff-chrome.js";
 import { syntaxColors } from "./syntax.js";
+import { conflictLockReason } from "./conflict-workspace.js";
 
 const ROW = 26;
 export { ROW };
@@ -621,6 +622,7 @@ function detailWorktrees(worktrees, root, t) {
 
 export function renderDetail(app, t, mono, cx, full) {
   const h = app.history, commit = detailCommit(app);
+  const locked = app.conflict?.locked();
   const root = app.historyRoot ?? app.repo?.root;
   const refs = commit?.refs ?? [];
   const worktrees = refs.filter((ref) => ref.kind === "worktree");
@@ -649,7 +651,7 @@ export function renderDetail(app, t, mono, cx, full) {
           .child(iconButton("gch-detail-copy-message", "file", "msg", (cx) => app.copyCommitField(cx, "message"), t, { compact: true }))
           .child(iconButton("gch-detail-host", "cloud", "host", (cx) => app.openDetailHost(cx), t, { compact: true }))
           .child(iconButton("gch-detail-patch", "save", "patch", (cx) => app.detailPatch(cx), t, { compact: true }))
-          .child(iconButton("gch-detail-worktree", "folder", "wt", (cx) => app.detailWorktree(cx), t, { compact: true })))
+          .child(iconButton("gch-detail-worktree", "folder", "wt", (cx) => app.detailWorktree(cx), t, { compact: true, disabled: locked })))
         .child(div().flex_none().text_size(9.5).text_color(t.dim).child(h.detailsLoading ? "reading…" : ""))
         .child(h_flex().id("gch-detail-close").size(36).flex_none().items_center().justify_center().rounded(6).text_size(28).text_color(t.muted).cursor_pointer()
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -659,8 +661,9 @@ export function renderDetail(app, t, mono, cx, full) {
       .when(shown && worktrees.length > 0, (e) => e.child(detailWorktrees(worktrees, root, t))))
     .when(Boolean(h.details?.files?.length), (e) => e.child(h_flex().px(8).h(24).flex_none().gap(8).items_center()
       .child(iconButton("gch-detail-restore", "rotate-cw", h.restoreFrom ? "Cancel restore" : "Restore a file",
-        (cx) => app.toggleRestoreFiles(cx), t, { compact: true }))
-      .when(Boolean(h.restoreFrom), (e) => e.child(div().text_size(10).text_color(t.muted).child("Choose a file to restore.")))))
+        (cx) => app.toggleRestoreFiles(cx), t, { compact: true, disabled: locked }))
+      .when(locked || Boolean(h.restoreFrom), (e) => e.child(div().text_size(10).text_color(t.muted)
+        .child(locked ? conflictLockReason : "Choose a file to restore.")))))
     .child(detailsBody(app, t, mono, full));
 }
 

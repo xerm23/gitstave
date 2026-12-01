@@ -11,6 +11,7 @@ import { decorateDiffRows, diffWidth, wordBand } from "./diff-rows.js";
 import { syntaxColors } from "./syntax.js";
 import { fileIcon, isLight } from "./file-icons.js";
 import { DIFF_ROW } from "./changes-view.js";
+import { conflictLockReason } from "./conflict-workspace.js";
 
 const STASH_ROW = 34, FILE_ROW = 24;
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -136,7 +137,8 @@ function detail(app, t, mono, cx) {
     .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_semibold().text_color(entry ? t.foreground : t.dim)
       .child(entry ? (entry.message || "(no message)") : "Select a stash"))
     .when(Boolean(entry), (e) => e.child(chip(entry.selector, t.accent, t, { active: true, glyph: "folder" })));
-  const applyRow = h_flex().flex_none().px(8).py(6).gap(8).items_center().border_b(1).border_color(t.border)
+  const locked = app.conflict.locked();
+  const applyRow = h_flex().flex_none().px(8).py(6).gap(8).items_center().flex_wrap().border_b(1).border_color(t.border)
     .child(div().text_size(9.5).text_color(t.dim).child(entry ? stamp(entry.time) : ""))
     .child(div().flex_1())
     // The staged-state restore rides with Apply as an option, drawn with
@@ -152,9 +154,10 @@ function detail(app, t, mono, cx) {
       .child("Restore staged state"))
     .child(actionButton("gcs-apply", app.stashActionBusy === "apply" ? "Applying…" : "Apply",
       (cx) => app.applySelectedStash(cx), t,
-      { compact: true, disabled: !entry || Boolean(app.stashActionBusy) || app.writing || !app.validated }))
+      { compact: true, disabled: locked || !entry || Boolean(app.stashActionBusy) || app.writing || !app.validated }))
     .child(actionButton("gcs-drop", "Drop…", (cx) => entry && app.openDropStashAsk(entry, cx), t,
-      { compact: true, disabled: !entry || Boolean(app.stashActionBusy) }));
+      { compact: true, disabled: locked || !entry || Boolean(app.stashActionBusy) }))
+    .when(locked, (e) => e.child(div().text_size(10).text_color(t.muted).child(conflictLockReason)));
   return v_flex().flex_1().min_h(0)
     .child(header)
     .when(Boolean(entry), (e) => e.child(applyRow))

@@ -50,6 +50,12 @@ The bar at the top of Local Changes shows an active merge, rebase, cherry-pick, 
 
 The bisect bar has its own **Reset** control, which is available once active operations and conflicts have been resolved. You can commit during a bisect. Conflicts without an active operation show a count. When Gitstave applied the stash that caused them, the bar names the stash and shows that it was kept.
 
+Gitstave prompts once when it sees a conflicted operation. Choose **Start** to resolve files manually, or **Decide later** to keep using Local Changes. **Resolve…** in the operation bar reopens the choices. Subsequent steps of a rebase or cherry-pick use the same choice.
+
+The manual workspace lists conflicted files alongside their named Git sides. Use a whole side, keep or delete a file where one side removed it, open the working copy, or run Git's configured merge tool. For text conflicts, each block offers either side or both in either order. Diff3 and zdiff3 conflicts also show the base. **Mark resolved** stages your edited file and asks before staging leftover conflict markers. **Undo…** restores a resolved file's conflict from Git's saved index stages and confirms before overwriting the working copy. Resolve submodule conflicts in a terminal.
+
+While the workspace is active, other Gitstave writes to that worktree are locked. History, Stashes and the worktree picker remain available. When the last conflict is resolved, review the staged diff and click **Continue** to advance the operation. Conflicts without an operation offer **Leave** to return to the regular Changes view.
+
 ## Diff highlighting
 
 In History and Changes previews, use the toolbar to ignore whitespace,

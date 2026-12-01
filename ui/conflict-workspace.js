@@ -1,0 +1,394 @@
+// Owns the prompt and workspace for the current worktree. The shared record
+// is claimed in one script turn, before painting the prompt in its owner.
+import { panes, shared, setShared } from "herdr";
+import { changeDiff } from "../changes.js";
+import { readConflicts, conflictSideNames, readConflictText, startConflictPreview, writeConflict } from "../conflicts.js";
+import { parseConflictSlice } from "../conflict-blocks.js";
+import { asPath } from "../git.js";
+import { parseDiffRows } from "./diff-rows.js";
+import { openWithDefault } from "./outside.js";
+import { languageOf, tokenizeLine } from "./syntax.js";
+
+const promptKey = "gitstave.prompted";
+export const conflictLockReason = "Finish resolving conflicts in Changes.";
+const records = () => shared(promptKey) ?? {};
+const pathKey = (value) => {
+  const path = asPath(value).replace(/^\/\/\?\/UNC\//i, "//").replace(/^\/\/\?\//, "");
+  return /^(?:[a-z]:|\/\/)/i.test(path) ? path.toLowerCase() : path;
+};
+
+function update(key, next) {
+  const all = records();
+  if (JSON.stringify(all[key]) === JSON.stringify(next)) return;
+  const changed = { ...all };
+  if (next) changed[key] = next;
+  else delete changed[key];
+  setShared(promptKey, changed);
+}
+
+function identity(changes, previous) {
+  const op = changes.operation;
+  if (!op) {
+    const paths = changes.conflicts.map(({ path }) => path);
+    const current = new Set(paths);
+    const overlaps = previous?.paths.some((path) => current.has(path));
+    const firstPaths = previous?.firstPaths && (!paths.length || overlaps) ? previous.firstPaths : paths;
+    return JSON.stringify([changes.head, firstPaths]);
+  }
+  const sequence = op.step != null && ["rebase", "am", "cherry-pick", "revert"].includes(op.name);
+  return JSON.stringify([op.name, op.startHead ?? changes.head, sequence ? null : op.target]);
+}
+
+function stepKey(changes) {
+  const op = changes.operation;
+  return JSON.stringify([changes.head, op?.step, op?.target]);
+}
+
+function workingAgent(root, worktrees) {
+  const base = pathKey(root);
+  const nested = worktrees.map(({ path }) => pathKey(path)).filter((path) => path.startsWith(base + "/"));
+  return panes().find((pane) => {
+    if (!pane.cwd || pane.status !== "working") return false;
+    const cwd = pathKey(pane.cwd);
+    return cwd === base || (cwd.startsWith(base + "/") &&
+      !nested.some((path) => cwd === path || cwd.startsWith(path + "/")));
+  });
+}
+
+export class ConflictWorkspace {
+  constructor(app) {
+    this.app = app;
+    // Phase 5 can supply the agent choice and its start handler here.
+    this.agent = null;
+    this.reset();
+  }
+
+  reset() {
+    this.prompt = this.manual = this.ask = null;
+    this.fresh = false;
+  }
+
+  key() {
+    const dir = this.app.repo?.gitDir;
+    return dir ? pathKey(dir) : null;
+  }
+
+  locked() {
+    const key = this.key();
+    if (!key || !this.app.validated) return false;
+    const record = records()[key];
+    if (this.manual?.key === key && record?.choice !== "later") return true;
+    return record?.choice === "manual";
+  }
+
+  sync(cx, { fresh = false, dirty = false } = {}) {
+    const app = this.app, key = this.key(), c = app.changes;
+    if (fresh) this.fresh = true;
+    if (!key || !this.fresh || !app.readable() || !c.review) return;
+    let record = records()[key];
+    if (!fresh) {
+      if (app.hidden()) return;
+      if (this.prompt && (record?.choice ?? null) !== this.prompt.previousChoice) {
+        this.prompt = null;
+        cx.notify();
+      }
+      if (record?.choice === "later" && this.manual) {
+        this.manual = this.ask = null;
+        cx.notify();
+      } else if (record?.choice === "manual" && !this.manual && record.id === identity(c, record)) {
+        this.enterManual(record, cx);
+        this.load(cx);
+      }
+      return;
+    }
+    const paths = c.conflicts.map((entry) => entry.path);
+    const previous = record ?? this.manual;
+    const id = identity(c, previous), step = stepKey(c);
+    if (record && (record.id !== id || (!c.operation && !paths.length))) {
+      update(key, undefined);
+      record = null;
+    }
+    if (this.manual && (this.manual.key !== key || this.manual.id !== id || record?.choice === "later")) {
+      this.manual = this.ask = null;
+      cx.notify();
+    }
+    if (this.prompt && (this.prompt.key !== key || this.prompt.id !== id || !paths.length ||
+        (record?.choice ?? null) !== this.prompt.previousChoice)) {
+      this.prompt = null;
+      cx.notify();
+    }
+    if (paths.length && !record && !app.hidden()) {
+      const firstPaths = !c.operation && previous?.id === id ? previous.firstPaths : paths;
+      record = { id, step, paths, firstPaths, choice: this.manual ? "manual" : null };
+      update(key, record);
+      if (!record.choice) this.openPrompt(cx);
+    } else if (record && paths.length) {
+      const next = record.step === step ? [...new Set([...record.paths, ...paths])] : paths;
+      record = { ...record, step, paths: next };
+      update(key, record);
+    }
+    if (record?.choice === "manual" && !this.manual) this.enterManual(record, cx);
+    if (!this.manual) return;
+    if (paths.length && this.manual.step !== step) {
+      this.manual.step = step;
+      this.manual.paths = record?.paths ?? paths;
+      this.manual.selected = null;
+      this.ask = null;
+    } else if (record?.step === step) {
+      this.manual.paths = record.paths;
+    }
+    if (dirty || this.manual.review?.staged !== c.review.staged || this.manual.loadedStep !== step) this.load(cx);
+  }
+
+  openPrompt(cx) {
+    const app = this.app, key = this.key(), c = app.changes;
+    if (!key || !app.readable() || !c.conflictCount || !c.review || app.hidden()) return;
+    const agent = workingAgent(app.repo.root, app.worktrees);
+    const record = records()[key];
+    this.prompt = { key, id: identity(c, record), count: c.conflictCount, operation: c.operation,
+      previousChoice: record?.choice ?? null,
+      working: agent ? agent.program?.name ?? agent.app ?? agent.title ?? "An agent" : null,
+      choice: this.agent?.onStart ? this.agent.choice ?? "agent" : "manual" };
+    app.handle.focus();
+    cx.notify();
+  }
+
+  choose(choice, cx) {
+    const { app, prompt } = this;
+    if (!prompt || this.key() !== prompt.key || identity(app.changes, records()[prompt.key]) !== prompt.id) return;
+    const existing = records()[prompt.key];
+    if ((existing?.choice ?? null) !== prompt.previousChoice) {
+      this.prompt = null;
+      cx.notify();
+      return;
+    }
+    const c = app.changes;
+    const record = existing?.id === prompt.id ? existing
+      : { id: prompt.id, step: stepKey(c), paths: c.conflicts.map(({ path }) => path),
+        firstPaths: c.conflicts.map(({ path }) => path) };
+    this.prompt = null;
+    if (choice === "abort") {
+      this.openChoice(record, this.manual ? "manual" : "later");
+      app.requestOperation("abort", cx, Boolean(this.manual));
+    } else if (choice === "agent" && this.agent?.onStart) {
+      this.openChoice(record, "agent");
+      this.manual = this.ask = null;
+      this.agent.onStart(cx);
+    } else if (choice === "manual") {
+      this.enterManual(this.openChoice(record, "manual"), cx);
+      app.setView("changes", cx);
+      this.load(cx);
+    } else {
+      this.openChoice(record, this.manual ? "manual" : "later");
+    }
+    app.handle.focus();
+    cx.notify();
+  }
+
+  openChoice(record, choice) {
+    const next = { ...record, choice };
+    update(this.key(), next);
+    return next;
+  }
+
+  enterManual(record, cx) {
+    this.manual = { ...record, key: this.key(), files: new Map(), selected: null, sides: null, loading: true };
+    const app = this.app;
+    app.fileHistory = app.commitMenu = app.recentCommitAsk = null;
+    app.discardAsk = app.discardRowsAsk = app.restoreAsk = app.stashAsk = app.dropAsk = app.operationAsk = null;
+    if (app.rowAsk && !app.rowAsk.busy) app.dismissCommitDialog();
+    cx.notify();
+  }
+
+  leave(cx) {
+    const key = this.key(), record = records()[key];
+    if (record?.choice === "manual") this.openChoice(record, "later");
+    this.manual = this.ask = this.prompt = null;
+    cx.notify();
+  }
+
+  load(cx) {
+    const { app, manual } = this;
+    const { repo, gen, changes } = app, root = repo.root;
+    const read = {};
+    manual.loading = true;
+    manual.read = read;
+    manual.review = changes.review;
+    manual.loadedStep = stepKey(changes);
+    cx.spawn(async (cx) => {
+      try {
+        const [files, sides] = await Promise.all([
+          readConflicts(repo, changes, manual.paths),
+          changes.conflictCount && (manual.namesStep !== manual.step || !manual.sides)
+            ? conflictSideNames(repo, changes) : manual.sides,
+        ]);
+        if (!app.current(gen, root) || this.manual !== manual || manual.read !== read) return;
+        manual.files = new Map(files.map((file) => [file.path, file]));
+        manual.sides = app.stashConflict ? [sides?.[0], "Stashed changes"] : sides;
+        manual.namesStep = manual.step;
+        manual.error = null;
+        const staged = changes.groups.staged;
+        const stagedPaths = new Set(staged.map(({ path }) => path));
+        manual.list = changes.conflictCount ? files : [...staged.map((entry) => ({ ...entry, resolved: true })),
+          ...files.filter((file) => !stagedPaths.has(file.path))];
+        manual.fileHeights = manual.list.map(() => 24);
+        const selected = manual.selected;
+        const next = !changes.conflictCount && staged.length
+          ? (staged.find((entry) => entry.path === selected) ?? staged[0]).path
+          : (files.find((entry) => entry.path === selected) ?? files.find((entry) => !entry.resolved) ?? files[0])?.path;
+        this.select(next, cx);
+      } catch (error) {
+        if (this.manual === manual && manual.read === read) {
+          manual.error = String(error?.message ?? error);
+          manual.loadedStep = null;
+        }
+      } finally {
+        if (this.manual === manual && manual.read === read) {
+          manual.loading = false;
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  select(path, cx) {
+    const { app, manual } = this;
+    if (!manual) return;
+    const { repo, gen } = app;
+    manual.selected = path;
+    manual.preview = null;
+    const review = !app.changes.conflictCount;
+    const file = review ? app.changes.groups.staged.find((entry) => entry.path === path)
+      : manual.files.get(path);
+    const ticket = {};
+    const operation = app.changes.operation;
+    manual.previewTicket = ticket;
+    cx.notify();
+    if (!file) return;
+    cx.spawn(async (cx) => {
+      const current = () => this.manual === manual && manual.previewTicket === ticket && app.current(gen, repo.root);
+      if (!current()) return;
+      try {
+        if (review) {
+          const diff = await changeDiff(repo, file);
+          if (current()) {
+            const rows = diff.text ? parseDiffRows(diff.text) : [];
+            manual.preview = { rows, heights: rows.map(() => 20), note: diff.note };
+            cx.notify();
+          }
+        } else {
+          const text = await readConflictText(repo, file);
+          if (!current() || file.resolved || file.submodule) return;
+          const parse = startConflictPreview(text), language = languageOf(path);
+          const turn = (cx) => {
+            if (!current()) return;
+            parseConflictSlice(parse, Date.now() + 4);
+            if (!parse.done) { cx.timer.after(1, turn); return; }
+            if (parse.unsupported) {
+              manual.preview = { unsupported: true };
+              cx.notify();
+              return;
+            }
+            const incoming = operation ? null : parse.blocks[0]?.incoming?.slice(0, 64);
+            this.color(parse, path, language, incoming, current, cx);
+          };
+          turn(cx);
+        }
+      } catch (error) {
+        if (current()) { manual.error = String(error?.message ?? error); cx.notify(); }
+      }
+    });
+  }
+
+  color(parse, path, language, incoming, current, cx) {
+    const sides = ["a", "base", "b"];
+    const rows = [], heights = [];
+    const push = (row, height = 20) => { rows.push(row); heights.push(height); };
+    let index = 0, side = 0, line = -1, state = null;
+    const turn = (cx) => {
+      if (!current()) return;
+      const deadline = Date.now() + 4;
+      for (let i = 0; index < parse.blocks.length && i < 128 && Date.now() < deadline; i++) {
+        const block = parse.blocks[index], name = sides[side], lines = block[name];
+        if (line === -1) {
+          if (side === 0) push({ block, index }, 28);
+          if (lines) push({ side: name });
+          line = 0;
+        } else if (line < (lines?.length ?? 0)) {
+          const text = lines[line++].replace(/\r?\n$/, "");
+          const out = tokenizeLine(text, language, state);
+          state = out.state;
+          push({ text, runs: out.runs });
+        } else {
+          line = -1;
+          state = null;
+          if (++side === sides.length) { side = 0; index++; }
+        }
+      }
+      if (index < parse.blocks.length) cx.timer.after(1, turn);
+      else { this.manual.preview = { path, text: parse.text, rows, heights, incoming }; cx.notify(); }
+    };
+    turn(cx);
+  }
+
+  selectedFile() {
+    return this.manual?.files.get(this.manual.selected);
+  }
+
+  sideNames() {
+    const { sides, preview } = this.manual;
+    return [sides?.[0] ?? "Current branch", preview?.incoming ?? sides?.[1] ?? "Incoming changes"];
+  }
+
+  run(action, cx, options, checked) {
+    const { app, manual } = this;
+    const file = checked?.file ?? this.selectedFile();
+    if (!manual || !file || file.submodule || app.writing || app.syncSpace(cx)) return;
+    if (action === "block" && (options?.path !== file.path || options.text !== manual.preview?.text)) return;
+    const { repo, gen } = app, root = repo.root;
+    const review = checked?.review ?? manual.review;
+    if (!review) return;
+    if (action === "open") {
+      cx.spawn(async (cx) => {
+        const error = await openWithDefault(`${root}/${file.path}`);
+        if (this.manual === manual && error) { manual.error = error; cx.notify(); }
+      });
+      return;
+    }
+    if (action === "undo" && !checked) {
+      this.ask = { action, review, file };
+      app.handle.focus();
+      cx.notify();
+      return;
+    }
+    app.pendingWrites++;
+    app.writing = true;
+    manual.message = null;
+    const current = () => app.current(gen, root) && this.manual === manual && this.locked();
+    cx.notify();
+    cx.spawn(async (cx) => {
+      let result;
+      try { result = await writeConflict(repo, review, file.path, action, options, current); }
+      catch (error) { result = { message: String(error?.message ?? error) }; }
+      app.pendingWrites = Math.max(0, app.pendingWrites - 1);
+      app.writing = app.pendingWrites > 0;
+      if (!current()) { cx.notify(); return; }
+      if (result.code === "markers") {
+        this.ask = { action, review: result.changes.review, file, confirmed: result.digest };
+        app.handle.focus();
+      } else {
+        manual.message = result.message || null;
+        if (result.changes) app.applyConflictResult(result.changes, cx);
+        else await app.refreshChanges(cx, { refresh: true, quiet: true, dirty: true });
+      }
+      cx.notify();
+    });
+  }
+
+  confirm(yes, cx) {
+    const ask = this.ask;
+    this.ask = null;
+    if (yes && ask) this.run(ask.action, cx, { confirmed: ask.confirmed }, ask);
+    cx.notify();
+  }
+}
