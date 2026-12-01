@@ -132,7 +132,7 @@ test("Undo uses the completed interactive rebase in the branch reflog", async ()
   write(root, ".git/sequence.cjs", 'const fs = require("node:fs"); const p = process.argv[2]; fs.writeFileSync(p, fs.readFileSync(p, "utf8").replace(/^pick ([^ ]+) drop$/m, "drop $1 drop"));');
   const plan = { sha: base, head: tip, branch: "main" };
   const result = await writeCommitAction(repo, "rebase", plan, null, () =>
-    sh(root, ["rebase", "-i", "--rebase-merges", "--no-update-refs", base], {
+    sh(root, ["rebase", "-i", "--rebase-merges", "--no-autostash", "--no-update-refs", base], {
       GIT_SEQUENCE_EDITOR: `node "${script.replace(/\\/g, "/")}"`,
     }));
   assert.equal(result.ok, true, result.message);

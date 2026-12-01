@@ -728,7 +728,7 @@ test("Interactive rebase previews the replayed commits and hands off to a termin
     assert.equal(await host.settle(), true);
     assert.deepEqual(bench.runs, [[
       "terminal.open",
-      { place: "tab", folder: bench.repo, argv: ["git", "rebase", "-i", "--rebase-merges", "--no-update-refs", hash(7)] },
+      { place: "tab", folder: bench.repo, argv: ["git", "rebase", "-i", "--rebase-merges", "--no-autostash", "--no-update-refs", hash(7)] },
     ]]);
     assert.equal(client.rowAsk, null);
     assert.match(client.lastMessage, /terminal/);

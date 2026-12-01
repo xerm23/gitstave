@@ -2651,7 +2651,7 @@ export default class Gitstave extends View {
     const prior = this.writeQueues.get(root) ?? Promise.resolve();
     const current = () => this.canWriteWorktree(gen, root) && this.rowAsk === ask;
     const openRebase = () => run("terminal.open", {
-      place: "tab", folder: root, argv: ["git", "rebase", "-i", "--rebase-merges", "--no-update-refs", ask.hash],
+      place: "tab", folder: root, argv: ["git", "rebase", "-i", "--rebase-merges", "--no-autostash", "--no-update-refs", ask.hash],
     });
     const task = prior.catch(() => {}).then(() => writeCommitAction(repo, action, plan, current, openRebase));
     this.writeQueues.set(root, task.catch(() => {}));

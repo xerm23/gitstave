@@ -127,6 +127,24 @@ test("Switch replaces an ignored file that the target tracks, as Git does", asyn
   assert.equal(text(dir, "new"), "theirs\n");
 });
 
+for (const [name, replace] of Object.entries(replaced)) {
+  test(`Merge leaves ${name} alone when merge.autostash is on`, async () => {
+    const { dir } = base();
+    const sha = other(dir, { new: "theirs\n" });
+    sh(dir, ["config", "merge.autostash", "true"]);
+    write(dir, "z", "mine\n");
+    const place = replace(dir);
+    const { repo, changes } = await open(dir);
+    const result = await writeCommitAction(repo, "merge", { sha, ref: "refs/heads/other", head: repo.head, branch: repo.branch,
+      review: changes.review });
+    assert.equal(text(dir, place), "precious\n", result.message);
+    assert.equal(text(dir, "z"), "mine\n");
+    assert.equal((await listStashes(repo)).list.length, 0);
+    assert.ok(result.code === "ok" || (result.code !== "unknown" && sh(dir, ["rev-parse", "HEAD"]).trim() === repo.head),
+      `${result.code}: ${result.message}`);
+  });
+}
+
 // ---- Edits that assume-unchanged hides -------------------------------------
 
 const stashAll = (repo, changes) => createStash(repo, changes.review, keysOf(changes));

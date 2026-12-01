@@ -2177,7 +2177,9 @@ export async function writeCommitAction(repo, action, plan = {}, isCurrent, open
       args = act === "cherry-pick" ? ["cherry-pick", ...shas] : ["revert", "--no-edit", ...shas];
     } else if (act === "branch") args = ["branch", plan.name.trim(), sha];
     else if (act === "tag") args = ["tag", "--no-sign", plan.name.trim(), sha];
-    else if (act === "merge") args = ["merge", "--no-edit", sha];
+    // An autostash of Git's own would skip the stash checks and can delete
+    // ignored files.
+    else if (act === "merge") args = ["merge", "--no-edit", "--no-autostash", sha];
     else if (act === "reset") args = ["reset", `--${RESET_MODES.has(String(plan.mode)) ? plan.mode : "mixed"}`, sha];
     else if (act === "cherry-pick") {
       args = plan.mainline != null ? ["cherry-pick", "-m", String(plan.mainline), sha] : ["cherry-pick", sha];

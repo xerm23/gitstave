@@ -45,7 +45,7 @@ node --test test/runtime-render.test.mjs
 - `unreviewed.test.mjs` checks that no write removes or overwrites a file nobody
   reviewed: ignored files in the way of a stash save or apply, nested
   repositories, hidden edits of assume-unchanged files under a stash or hard
-  reset, names that differ only in case, names MSYS would rewrite, folders that
+  reset, files a configured autostash would delete under a merge, names that differ only in case, names MSYS would rewrite, folders that
   cannot be listed, paths that became folders, and selections of 1,200 paths.
   The case tests skip on a case-sensitive filesystem.
 - `operations.test.js` drives Continue, Skip and Abort with a failing inherited
