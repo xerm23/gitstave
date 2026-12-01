@@ -88,9 +88,10 @@ const objectId = (s) => typeof s === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})
 /** Git paths as the mod compares and displays them: forward slashes, no trailing slash. */
 export const asPath = (p) => String(p ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
 
-const samePath = (a, b) => {
-  const x = asPath(a), y = asPath(b);
-  return x === y || (/^[a-zA-Z]:/.test(x) && x.toLowerCase() === y.toLowerCase());
+export const samePath = (a, b) => {
+  const plain = (p) => asPath(p).replace(/^\/\/\?\/UNC\//i, "//").replace(/^\/\/\?\//, "");
+  const x = plain(a), y = plain(b);
+  return x === y || (/^(?:[a-z]:|\/\/)/i.test(x) && x.toLowerCase() === y.toLowerCase());
 };
 
 /** Resolves the checkout containing `cwd`, or null when it isn't a repository.
@@ -158,7 +159,7 @@ async function resolveStepwise(cwd) {
  *  ("" when git records a lock without one). `current` is the checkout
  *  containing `root`, and `main` is Git's first entry. */
 export async function listWorktrees(root) {
-  const result = await git(root, ["worktree", "list", "--porcelain", "-z"]);
+  const result = await git(root, [...READ, "worktree", "list", "--porcelain", "-z"]);
   if (result.code !== 0) throw new Error(gitError(result, "git worktree list failed"));
   const worktrees = [];
   let current = null;

@@ -5,6 +5,8 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { rmSync } from "node:fs";
+import { join } from "node:path";
 import { commitDetails, commitAvailable, historyPage, historySnapshot, resolveRepo } from "../history.js";
 import { cleanup, commit, historyRepo, initRepo, sh, temp } from "./helpers.js";
 
@@ -90,19 +92,42 @@ async function samePagesAsOld(dir, scope) {
   return snapshot;
 }
 
-test("an unchanged repository answers after two processes and no log", async () => {
+test("an unchanged repository answers after three processes and no log", async () => {
   const fixture = historyRepo();
   const repo = await resolveRepo(fixture.dir);
   for (const scope of ["all", "current"]) {
     const first = await historySnapshot(repo, scope);
     const { value, log } = await counted(() => historySnapshot(repo, scope, { known: first.signature }));
-    assert.deepEqual(value, { unchanged: true, head: first.head, branch: first.branch, signature: first.signature });
-    assert.equal(log.length, 2, `${scope}: ${JSON.stringify(log)}`);
+    assert.deepEqual(value, { unchanged: true, head: first.head, branch: first.branch, signature: first.signature, worktrees: first.worktrees });
+    assert.equal(log.length, 3, `${scope}: ${JSON.stringify(log)}`);
+    assert.ok(has(log, "worktree"));
     assert.ok(!has(log, "log") && !has(log, "merge-base"));
     // A signature of the other scope never matches.
     const other = await historySnapshot(repo, scope === "all" ? "current" : "all", { known: first.signature });
     assert.equal(other.unchanged, undefined);
   }
+});
+
+test("missing detached checkouts tolerate a missing tip on every page and in tip reduction", async () => {
+  const dir = bulkRepo(4);
+  const wt = join(temp(), "missing");
+  sh(dir, ["worktree", "add", "--detach", wt]);
+  const tip = commit(wt, "exclusive", { files: { "only.txt": "only" } });
+  rmSync(wt, { recursive: true });
+  const repo = await resolveRepo(dir);
+  const present = await historySnapshot(repo, "all");
+  assert.equal(present.commits.find((c) => c.hash === tip)?.refs[0]?.kind, "worktree");
+  assert.equal(typeof present.refs.find((ref) => ref.kind === "worktree" && ref.sha === tip)?.prunable, "string");
+  rmSync(join(repo.commonDir, "objects", tip.slice(0, 2), tip.slice(2)));
+  const initial = await counted(() => historySnapshot(repo, "all", { pageSize: 1 }));
+  assert.ok(has(initial.log, "--ignore-missing"));
+  assert.ok(initial.value.tips.includes(tip));
+  const next = await counted(() => historyPage(repo, initial.value, initial.value.nextOffset, initial.value.nextLanes));
+  assert.ok(has(next.log, "--ignore-missing"));
+  assert.deepEqual(await allHashes(repo, initial.value), oldHashes(dir));
+  const reduced = await counted(() => historySnapshot(repo, "all", { tipArgBytes: 41 }));
+  assert.deepEqual(reduced.value.tips, [repo.head], "the fallback drops the missing tip");
+  assert.deepEqual(await allHashes(repo, reduced.value), oldHashes(dir));
 });
 
 test("any ref or HEAD change gives a full snapshot", async () => {

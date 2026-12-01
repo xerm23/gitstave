@@ -222,8 +222,12 @@ test("the graph draws at most the lane cap, with its dot at the edge and a mark 
   } finally { globalThis.window.paint_path = realPaint; }
 });
 
-test("a sibling worktree's index write runs no Git; its HEAD change wakes the refs and worktree reads", async () => {
-  const { client, host, backend, execs } = newClient({ changeGroups: GROUPS });
+test("a sibling worktree's index write runs no Git; its HEAD change shares the history worktree list", async () => {
+  const root = "D:/fixture/repo", commonDir = "D:/fixture/common/.git";
+  const { client, host, backend, execs } = newClient({
+    changeGroups: GROUPS,
+    resolveResult: { root, commonDir, gitDir: `${commonDir}/worktrees/ours`, branch: "main", head: OID(2) },
+  });
   try {
     assert.equal(await host.settle(), true);
     for (let i = 0; i < 100 && !(client.validated && client.watch.started); i++) await sleep(20);
@@ -232,20 +236,22 @@ test("a sibling worktree's index write runs no Git; its HEAD change wakes the re
     backend.worktreesGate = () => { backend.worktreeCalls++; };
     const read = () => [backend.snapshotCalls, backend.changesCalls, backend.worktreeCalls, execs.count];
     const before = read();
-    // A `git add` in a sibling linked worktree, seen by this checkout's watch.
-    const emit = (rel) => host.bench.watches.filter((w) => w.dir === host.bench.repo).at(-1)
-      .emit([`${host.bench.repo}/${rel}`]);
-    emit(".git/worktrees/wt2/index");
+    // A linked checkout sees a sibling's writes in the shared Git directory.
+    const emit = (rel) => host.bench.watches.filter((w) => w.dir === commonDir).at(-1)
+      .emit([`${commonDir}/${rel}`]);
+    emit("worktrees/wt2/index");
     assert.equal(await host.settle({ quietMs: 400 }), true);
     assert.deepEqual(read(), before, "a sibling's index write wakes nothing");
     // A branch switch there moves its HEAD: the refs and the worktree list
     // are re-read, and Changes with them.
-    emit(".git/worktrees/wt2/HEAD");
+    backend.worktreeName = "from the snapshot";
+    emit("worktrees/wt2/HEAD");
     for (let i = 0; i < 100 && backend.snapshotCalls === before[0]; i++) await sleep(20);
     assert.equal(await host.settle({ quietMs: 400 }), true);
     const after = read();
     assert.equal(after[0], before[0] + 1, "History re-read the refs");
     assert.equal(after[1], before[1] + 1, "Changes re-read");
-    assert.equal(after[2], before[2] + 1, "the worktree list re-read");
+    assert.equal(after[2], before[2], "no separate worktree read");
+    assert.equal(client.worktrees[0].name, "from the snapshot");
   } finally { host.shutdown(); }
 });

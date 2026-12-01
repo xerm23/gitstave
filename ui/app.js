@@ -13,7 +13,7 @@ import {
 } from "../history.js";
 import { readChanges, changeDiff, writeChanges, writeDiffLines, writeCommitAction, writeRestoreFile, worktreeState, headCommitMessage, restoreFileState } from "../changes.js";
 import { listStashes, createStash, applyStash, dropStash, stashRestriction, stashFiles, stashFileDiff } from "../stashes.js";
-import { runRemote } from "../git.js";
+import { runRemote, samePath as sameWorktreePath } from "../git.js";
 import { searchCommits } from "../search.js";
 import { remoteCommitUrl, saveCommitPatch, createWorktreeAt } from "../commit-extras.js";
 import { openWithDefault, openWebUrl, revealPaths, externalDiff } from "./outside.js";
@@ -58,9 +58,9 @@ const CHANGE_DELAY_MS = 140, BACKOFF_MAX_MS = 2000;
 const QUIET_MARGIN_MS = 300;
 // Under 4 processes a second: the gap after a read start is its process cost
 // divided by 3. A Changes read is one process (`git status`), a reread of an
-// open diff adds 2; a History read costs 2 when nothing moved.
+// open diff adds 2; a History read costs 3 when nothing moved.
 const MAX_PROCS_PER_S = 3;
-const CHANGES_PROCS = 1, DIFF_PROCS = 2, HISTORY_PROCS = 2;
+const CHANGES_PROCS = 1, DIFF_PROCS = 2, HISTORY_PROCS = 3;
 // Details load once the selection has rested this long.
 const DETAILS_REST_MS = 120;
 // A message, author, sha or path search runs once the query has rested this
@@ -72,7 +72,7 @@ const SEARCH_PAGE = 50;
 const DIFF_CONTEXTS = [3, 10, 25];
 const freshPace = () => ({ lastEvent: -Infinity, delay: CHANGE_DELAY_MS, lastStart: -Infinity, duration: 0, diff: false });
 
-const REF_ORDER = { detached: 0, branch: 0, tag: 1, remote: 2 };
+const REF_ORDER = { detached: 0, worktree: 1, branch: 2, tag: 3, remote: 4 };
 const REMOTE_ACTIONS = {
   fetch: { label: "Fetch", glyph: "rotate-cw" },
   pull: { label: "Pull", glyph: "arrow-down" },
@@ -100,9 +100,9 @@ function isHeadRef(ref, commit, head, branch) {
 function redecorateCommits(commits, head, branch) {
   if (!head && !branch) return commits;
   return (commits ?? []).map((commit) => {
-    const refs = (commit.refs ?? []).map((ref) => ({ ...ref, head: isHeadRef(ref, commit, head, branch) }))
+    const refs = (commit.refs ?? []).map((ref) => ref.kind === "worktree" ? ref : { ...ref, head: isHeadRef(ref, commit, head, branch) })
       .sort((a, b) => Number(Boolean(b.head)) - Number(Boolean(a.head))
-        || (REF_ORDER[a.kind] ?? 3) - (REF_ORDER[b.kind] ?? 3)
+        || (REF_ORDER[a.kind] ?? 5) - (REF_ORDER[b.kind] ?? 5)
         || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     return { ...commit, refs, head: refs.some((ref) => ref.head) };
   });
@@ -762,8 +762,9 @@ export default class Gitstave extends View {
       && !inside(repo.commonDir, repo.gitDir)) dirs.push({ path: repo.commonDir, scope: "shared" });
     this.watch.start(cx, dirs, {
       changes: (cx) => this.watched("changes", () => this.queueChanges(cx, true)),
-      refs: (cx) => this.watched("history changes meta", () => { this.queueHistory(cx); this.queueChanges(cx, true); this.queueWorktrees(cx); }),
-      meta: (cx) => this.watched("meta", () => this.queueWorktrees(cx)),
+      refs: (cx) => this.watched("history changes", () => { this.queueHistory(cx); this.queueChanges(cx, true); }),
+      // A refs read already includes the worktree list.
+      meta: (cx, refs) => { if (!refs) this.watched("meta", () => this.queueWorktrees(cx)); },
       // A push or drop from another terminal wakes only the stash view: no
       // history, changes or worktree read is spent on a stack that moved.
       stash: (cx) => this.watched("stash", () => this.queueStashes(cx)),
@@ -836,7 +837,7 @@ export default class Gitstave extends View {
       this.worktreesTimer = false;
       if (this.closed) return;
       if (this.hidden()) { this.missed.meta = true; return; }
-      this.loadWorktrees(cx, true, true);
+      this.loadWorktrees(cx, null, true);
     });
   }
 
@@ -911,11 +912,11 @@ export default class Gitstave extends View {
     else if (this.watch.healthy && !this.watchRestarted) { this.lastPoll = now; return this.pollWorktrees(cx); }
     else this.readTab(cx);
     this.lastPoll = now; this.watchRestarted = false;
-    this.pollWorktrees(cx);
+    if (this.view !== "history") this.pollWorktrees(cx);
   }
 
   pollWorktrees(cx) {
-    if (this.worktreesOpen) this.loadWorktrees(cx, true);
+    if (this.worktreesOpen) this.loadWorktrees(cx);
   }
 
   // Reads the showing tab, quietly once it has loaded.
@@ -947,7 +948,7 @@ export default class Gitstave extends View {
     this.enterTab(cx);
     if (m.changes && this.view !== "changes") cx.spawn(async (cx) => this.refreshChanges(cx, { refresh: true, quiet: true, dirty: true }));
     if (m.history && this.view !== "history") cx.spawn(async (cx) => this.refreshHistory(cx, { refresh: true, quiet: true }));
-    if (m.meta) this.loadWorktrees(cx, true);
+    if (m.meta && !m.history && this.view !== "history") this.loadWorktrees(cx);
     if (m.stash && this.view !== "stashes") this.stashesStale = true;
   }
 
@@ -961,9 +962,7 @@ export default class Gitstave extends View {
       if (active === "history") await this.refreshChanges(cx, { refresh: true, initial: true, validate: opts.validate, quiet: Boolean(this.changes.entries.length) });
       else await this.refreshHistory(cx, { refresh: true, quiet: Boolean(this.history.commits.length) });
       if (this.closed || this.gen !== gen) return;
-      // Worktrees, the cached commit's drawer, and a cached changes preview are
-      // useful but must not compete with the active view's first rows.
-      this.loadWorktrees(cx, false);
+      // The cached drawer and changes preview must not compete with first rows.
       this.readDrawer(cx);
       if (this.changes.primary) {
         const entry = this.findChangeEntry(this.changes.primary);
@@ -979,6 +978,7 @@ export default class Gitstave extends View {
     if (!repo) return;
     if (this.historyBusy) { this.historyAgain = true; this.historyAgainNow = this.historyAgainNow || !opts.watch; return; }
     const gen = this.gen, root = repo.root, scope = this.scope;
+    const worktreesSeq = this.worktreesSeq;
     const seq = ++this.historySeq;
     this.historyBusy = true; this.historyStart = Date.now();
     this.historyPace.lastStart = this.historyStart;
@@ -987,7 +987,7 @@ export default class Gitstave extends View {
     const started = Date.now();
     let changed = false;
     try {
-      // A loaded view of this scope and repository lets Git stop after the refs
+      // A loaded view of this scope and repository lets Git stop at the signature
       // when nothing moved, and a changed one keeps as many commits as showed.
       const prior = this.history.loaded ? this.history.snapshot : null;
       const ours = prior && repo.commonDir && prior.scope === scope && samePath(prior.commonDir, repo.commonDir);
@@ -996,6 +996,7 @@ export default class Gitstave extends View {
         ours ? { known: prior.signature, count: this.history.commits.length }
           : this.heldFrom(repo) ? { count: held.history.commits.length } : undefined);
       if (this.historySeq !== seq || !this.current(gen, root) || this.scope !== scope) return;
+      if (this.worktreesSeq === worktreesSeq) changed = this.loadWorktrees(cx, snapshot.worktrees);
       if (this.repo && (this.repo.head !== snapshot.head || this.repo.branch !== snapshot.branch)) {
         this.repo = { ...this.repo, head: snapshot.head, branch: snapshot.branch, detached: Boolean(snapshot.head && !snapshot.branch) };
         rememberRepo(root, this.repo);
@@ -2062,7 +2063,8 @@ export default class Gitstave extends View {
     this.rowMenuItem = null;
     this.rowMenuScroll.scroll_to_item(0);
     this.rowMenu = {
-      sources, hash: commit.hash, short: commit.short ?? commit.hash.slice(0, 8), subject: commit.subject,
+      sources, worktrees: (commit.refs ?? []).filter((ref) => ref.kind === "worktree"),
+      hash: commit.hash, short: commit.short ?? commit.hash.slice(0, 8), subject: commit.subject,
       parents: commit.parents ?? [], merge: commit.parents.length > 1,
       gen: this.gen, root: this.repo.root,
       head: this.repo.head ?? null, branch: this.repo.branch ?? null,
@@ -2165,10 +2167,15 @@ export default class Gitstave extends View {
     const marks = m.marks ?? null;
     const marked = marks?.length ?? 0;
     const hasMerge = Boolean(m.markCommits?.some((c) => (c.parents ?? []).length > 1));
-    const groups = [[
+    const groups = m.worktrees?.length ? [m.worktrees.flatMap((wt, i) => [
+      { id: `worktree-open-${i}`, label: `Open worktree ${wt.name}`, glyph: "folder",
+        disabled: wt.prunable !== null || sameWorktreePath(wt.path, this.repo?.root) },
+      { id: `worktree-space-${i}`, label: "Open in new Herdr space", glyph: "folder", disabled: wt.prunable !== null },
+    ])] : [];
+    groups.push([
       { id: "branch", label: "New branch…", glyph: "branch" },
       { id: "tag", label: "New tag…", glyph: "tag" },
-    ]];
+    ]);
     if (m.branch && m.sources.length && m.hash !== m.head) {
       groups.push([{ id: "merge", label: `Merge into ${m.branch}…`, glyph: "merge" }]);
     }
@@ -2254,6 +2261,18 @@ export default class Gitstave extends View {
     const m = this.rowMenu;
     if (!m) return;
     this.rowMenu = null;
+    const worktreeAction = /^worktree-(open|space)-(\d+)$/.exec(id);
+    if (worktreeAction) {
+      const wt = m.worktrees[Number(worktreeAction[2])];
+      const current = this.commitOf(m.hash)?.refs;
+      if (wt && this.current(m.gen, m.root) && current?.some((ref) =>
+        ref.kind === "worktree" && sameWorktreePath(ref.path, wt.path) && ref.prunable === null)) {
+        if (worktreeAction[1] === "open") return this.selectWorktree(wt.path, cx);
+        run("space.new", { folder: wt.path, name: wt.name, machine: "" });
+      }
+      cx.notify();
+      return;
+    }
     const base = {
       kind: id, hash: m.hash, short: m.short, subject: m.subject,
       gen: m.gen, root: m.root, head: m.head, branch: m.branch,
@@ -2418,7 +2437,6 @@ export default class Gitstave extends View {
       else this.refreshChanges(cx, { refresh: true, quiet: true, dirty: true });
       // HEAD, refs and the worktree list all moved: re-read them too.
       this.refreshHistory(cx, { refresh: true, quiet: true });
-      this.loadWorktrees(cx, true);
       putChanges(root, this.changesCacheState());
       cx.notify();
     });
@@ -2568,7 +2586,7 @@ export default class Gitstave extends View {
       if (result?.ok || result?.code === "unknown") {
         this.dismissWorktreeAsk();
         this.lastMessage = result.message;
-        this.loadWorktrees(cx, true);
+        this.refreshHistory(cx, { refresh: true, quiet: true });
       } else {
         ask.busy = false;
         ask.error = result?.message ?? "The worktree was not created.";
@@ -3336,7 +3354,6 @@ export default class Gitstave extends View {
       }
       if (ok && action === "commit") {
         this.refreshHistory(cx, { refresh: true, quiet: true });
-        this.loadWorktrees(cx, true);
       } else if (ok && this.changes.primary) {
         const entry = this.findChangeEntry(this.changes.primary);
         if (entry) this.openChangeDiff(cx, entry, { force: true });
@@ -4727,11 +4744,23 @@ export default class Gitstave extends View {
 
   // ---- worktrees -------------------------------------------------------
 
-  loadWorktrees(cx, force = false, watch = false) {
+  loadWorktrees(cx, list, watch = false) {
     const repo = this.repo;
     if (!repo) return;
-    if (this.worktreesBusy) { this.worktreesAgain = true; this.worktreesAgainNow = this.worktreesAgainNow || !watch; return; }
     const gen = this.gen, root = repo.root;
+    if (list) {
+      // A snapshot started after any in-flight list read it supersedes.
+      if (this.worktreesBusy) {
+        this.worktreesSeq++;
+        this.worktreesBusy = this.worktreesAgain = this.worktreesAgainNow = false;
+      }
+      const next = list.map((wt) => ({ ...wt, current: sameWorktreePath(wt.path, root) }));
+      if (JSON.stringify(next) === JSON.stringify(this.worktrees)) return false;
+      this.worktrees = next;
+      putWorktrees(root, next);
+      return true;
+    }
+    if (this.worktreesBusy) { this.worktreesAgain = true; this.worktreesAgainNow = this.worktreesAgainNow || !watch; return; }
     const cached = cachedWorktrees(root);
     if (cached && !this.worktrees.length) this.worktrees = cached.list;
     this.worktreesBusy = true; this.worktreesStart = Date.now();
@@ -4753,7 +4782,7 @@ export default class Gitstave extends View {
           if (this.worktreesAgain) {
             const now = this.worktreesAgainNow;
             this.worktreesAgain = false; this.worktreesAgainNow = false;
-            if (now) this.loadWorktrees(cx, true);
+            if (now) this.loadWorktrees(cx);
             else this.queueWorktrees(cx);
           }
         }
@@ -4851,7 +4880,6 @@ export default class Gitstave extends View {
     if (!this.repo) return;
     if (!this.validated) { this.lastMessage = "Validating the worktree…"; cx.notify(); return; }
     const gen = this.gen;
-    this.loadWorktrees(cx, true);
     if (this.stashes.loaded || this.view === "stashes") this.refreshStashes(cx, { quiet: true });
     cx.spawn(async (cx) => {
       if (this.gen !== gen) return;
@@ -5066,7 +5094,7 @@ export default class Gitstave extends View {
         this.remoteOpen = false;
         this.worktreesOpen = !this.worktreesOpen;
         // Refresh on open: a worktree added since the last poll must appear.
-        if (this.worktreesOpen) this.loadWorktrees(cx, true);
+        if (this.worktreesOpen) this.loadWorktrees(cx);
         cx.notify();
       })
       .child(svg(icon("folder")).size(12).flex_none().text_color(t.muted))

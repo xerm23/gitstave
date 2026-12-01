@@ -30,12 +30,17 @@ export async function resolveRepo(root) {
   };
 }
 
-export function listWorktrees(root) {
+function worktreeList(root) {
   const c = ctl();
-  return Promise.resolve(c.worktreesGate?.()).then(() => [{
+  return [{
     path: root, branch: "main", head: hash(c.total - 1), name: c.worktreeName ?? "fixture",
     current: true, locked: null, prunable: null, bare: false, detached: false,
-  }]);
+  }];
+}
+
+export function listWorktrees(root) {
+  const c = ctl();
+  return Promise.resolve(c.worktreesGate?.()).then(() => worktreeList(root));
 }
 
 export async function historySnapshot(repo, scope, options = {}) {
@@ -43,18 +48,19 @@ export async function historySnapshot(repo, scope, options = {}) {
   c.snapshotCalls++;
   await sleep(c.snapshotDelay ?? 0);
   if (c.snapshotGate) await c.snapshotGate();
-  const signature = ["v1", scope, "main", hash(c.total - 1), `r${c.signatureVersion}`].join("\0");
+  const worktrees = worktreeList(repo.root);
+  const signature = ["v2", scope, "main", hash(c.total - 1), `r${c.signatureVersion}`].join("\0");
   (c.snapshotOptions ??= []).push({ known: options?.known ?? null, count: options?.count ?? null });
   // Same as the real module: a matching signature answers without a page.
   if (typeof options?.known === "string" && options.known === signature) {
-    return { unchanged: true, head: hash(c.total - 1), branch: "main", signature };
+    return { unchanged: true, head: hash(c.total - 1), branch: "main", signature, worktrees };
   }
   const count = Math.floor(Number(options?.count));
   const first = count > c.pageSize ? Math.min(2000, count) : c.pageSize;
   const commits = commitsBetween(0, Math.min(first, c.total));
   return {
     scope, root: repo.root, commonDir: repo.commonDir,
-    head: hash(c.total - 1), branch: "main", refs: [], tips: [hash(c.total - 1)],
+    head: hash(c.total - 1), branch: "main", refs: [], tips: [hash(c.total - 1)], worktrees,
     // The reference signature is what the controller uses to decide whether a
     // refresh is the same fixed view.
     signature,

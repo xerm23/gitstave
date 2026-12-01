@@ -25,12 +25,12 @@
 //     main: Git's first entry. current: the checkout containing `root`.
 //
 //   historySnapshot(repo, scope, options?) -> Promise<snapshot>
-//     scope: "all" (local branches, tags, remote branches, HEAD) or
+//     scope: "all" (local branches, tags, remotes, HEAD, detached worktree tips) or
 //     "current" (HEAD only). options.pageSize (default 100, max 1000).
 //     Never null: an unborn repository returns an empty snapshot.
-//     options.known: a signature. Once refs and HEAD are read (2 processes),
-//     a matching signature returns { unchanged: true, head, branch, signature }
-//     with no tips and no log.
+//     options.known: a v2 signature. Refs, HEAD and the worktree list are read
+//     in parallel. A match returns { unchanged: true, head, branch, signature,
+//     worktrees } with no tips and no log.
 //     options.count: commits for the first log call only, clamped to
 //     [pageSize, 2000]; hasMore/nextOffset/nextLanes describe that many, and
 //     later pages use pageSize again. A snapshot read with a longer first page
@@ -39,16 +39,19 @@
 //     persists instead of the whole list.
 //     options.tipArgBytes: test hook, replaces MAX_TIP_ARG_BYTES.
 //     Scope "all" tips are HEAD plus every ref that is not an ancestor of it
-//     (one for-each-ref --no-merged=<head sha>), so a tip may be an ancestor
-//     of another tip. independentTips is the fallback when HEAD is unborn, the
-//     command fails or the list would not fit the command line.
+//     (one for-each-ref --no-merged=<head sha>), plus detached worktree heads.
+//     independentTips is the fallback when HEAD is unborn, the command fails
+//     or the list would not fit the command line. It omits prunable worktree
+//     tips; the log itself tolerates missing detached worktree objects.
 //     Commands given only full object ids carry core.warnAmbiguousRefs=false.
 //
 //     snapshot = {
 //       scope, root, commonDir, head, branch,    // HEAD at snapshot time
-//       refs: [{ name, kind, sha, head }],       // kind: branch|tag|remote|detached
+//       refs: Ref[],                             // branch|tag|remote|detached|worktree
+//       worktrees: worktree[],                   // as in listWorktrees
 //       tips: [sha],                             // fixed starting tips
-//       signature,                               // cache key for refs+scope+HEAD
+//       ignoreMissing,                          // pass --ignore-missing on every page
+//       signature,                              // refs+scope+HEAD+worktree identity
 //       pageSize, empty,
 //       commits, rows, width,                    // first page + its lanes
 //       nextLanes, nextOffset, hasMore           // pass these to historyPage
@@ -61,7 +64,11 @@
 //     page = { commits, rows, width, nextLanes, nextOffset, hasMore }
 //
 //     commit = { hash, short, parents: [sha], author, email, time,
-//                subject, refs: [{ name, kind, head }], head }
+//                subject, refs: Ref[], head }
+//     Ref = { name, kind, sha, head } (ordinary commit labels omit sha),
+//       or { kind: "worktree", name, path, sha, branch, locked, prunable }.
+//     Worktree labels are present in repositories with linked checkouts.
+//     The view decides which worktree label is current.
 //     row    = { lane, segments: [[fromLane, fromY, toLane, toY,
 //                                  colorLane, dashed], ...] }
 //     width is the lane count; y is 0 at the row's top, 0.5 at its dot, 1 at
@@ -196,9 +203,9 @@ export function parseRefs(text) {
 }
 
 // The order the table and the search results draw ref chips in: HEAD first,
-// then branches, tags and remotes by name. Exported for search.js.
+// then worktrees, branches, tags and remotes by name. Exported for search.js.
 export function sortRefs(refs) {
-  const order = { detached: 0, branch: 0, tag: 1, remote: 2 };
+  const order = { detached: 0, worktree: 1, branch: 2, tag: 3, remote: 4 };
   return refs.slice().sort((a, b) => Number(Boolean(b.head)) - Number(Boolean(a.head))
     || order[a.kind] - order[b.kind] || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 }
@@ -310,7 +317,8 @@ function decorate(commits, refs) {
     else bySha.set(ref.sha, [ref]);
   }
   return commits.map((commit) => {
-    const labels = sortRefs(bySha.get(commit.hash) ?? []).map(({ name, kind, head }) => ({ name, kind, head: Boolean(head) }));
+    const labels = sortRefs(bySha.get(commit.hash) ?? []).map((ref) => ref.kind === "worktree"
+      ? ref : { name: ref.name, kind: ref.kind, head: Boolean(ref.head) });
     return { ...commit, refs: labels, head: labels.some((label) => label.head) };
   });
 }
@@ -341,8 +349,9 @@ async function readHead(root) {
 // ancestor of another unmerged tip stays, which git log handles. Falls back to
 // independentTips when head is unknown, the command fails or the list would
 // not fit the command line.
-async function chooseTips(root, refs, head, limit) {
-  const all = () => [...refs.map((ref) => ref.sha), ...(head ? [head] : [])];
+async function chooseTips(root, refs, head, detached, limit) {
+  const all = () => [...refs.map((ref) => ref.sha), ...(head ? [head] : []),
+    ...detached.filter((wt) => wt.prunable === null).map((wt) => wt.head)];
   if (!head) return independentTips(root, all());
   const result = await git(root, [...READ, "for-each-ref", "--format=%(refname)", `--no-merged=${head}`,
     "refs/heads", "refs/tags", "refs/remotes"]);
@@ -356,6 +365,7 @@ async function chooseTips(root, refs, head, limit) {
     if (sha) tips.add(sha);
   }
   tips.add(head);
+  for (const wt of detached) tips.add(wt.head);
   const list = [...tips];
   if (list.reduce((n, sha) => n + sha.length + 1, 0) > limit) return independentTips(root, all());
   return list;
@@ -367,29 +377,40 @@ export async function historySnapshot(repo, scope, options = {}) {
   if (scope !== "all" && scope !== "current") throw new Error('history scope must be "all" or "current"');
   const root = repo?.root;
   if (!root) throw new Error("historySnapshot needs a resolved repository");
-  const [refs, headInfo] = await Promise.all([readRefs(root), readHead(root)]);
+  const [refs, headInfo, worktrees] = await Promise.all([readRefs(root), readHead(root), listWorktrees(root)]);
   const { head, branch } = headInfo;
   for (const ref of refs) if (ref.kind === "branch" && ref.name === branch) ref.head = true;
   if (!branch && head) refs.push({ name: "HEAD", kind: "detached", sha: head, head: true });
 
   const refKey = refs.map((ref) => `${ref.kind}\0${ref.name}\0${ref.sha}\0${ref.head ? 1 : 0}`).sort().join("\n");
-  const signature = ["v1", scope, branch ?? "", head ?? "", refKey].join("\0");
+  const worktreeKey = JSON.stringify(worktrees.map((wt) => [wt.path, wt.head, wt.branch, wt.locked, wt.prunable, wt.detached, wt.bare]));
+  const signature = ["v2", scope, branch ?? "", head ?? "", refKey, worktreeKey].join("\0");
   if (typeof options?.known === "string" && options.known === signature) {
-    return { unchanged: true, head, branch, signature };
+    return { unchanged: true, head, branch, signature, worktrees };
   }
 
+  const detached = scope === "all" ? worktrees.filter((wt) => wt.detached && wt.head) : [];
   const limit = options?.tipArgBytes ?? MAX_TIP_ARG_BYTES;
-  const fixedTips = scope === "current" ? (head ? [head] : []) : await chooseTips(root, refs, head, limit);
+  const fixedTips = scope === "current" ? (head ? [head] : []) : await chooseTips(root, refs, head, detached, limit);
   const argBytes = fixedTips.reduce((n, sha) => n + sha.length + 1, 0);
   if (argBytes > limit) {
     throw new Error(`This repository has too many independent ref tips to page safely (${fixedTips.length}).`);
   }
 
+  if (worktrees.some((wt) => !wt.main)) {
+    for (const wt of worktrees) {
+      if (!wt.head || wt.bare) continue;
+      refs.push({ kind: "worktree", name: wt.branch || wt.path.split("/").at(-1), path: wt.path,
+        sha: wt.head, branch: wt.branch, locked: wt.locked, prunable: wt.prunable });
+    }
+  }
+  const detachedHeads = new Set(detached.map((wt) => wt.head));
   const snapshot = {
     scope, root: asPath(root), commonDir: asPath(repo.commonDir),
-    head, branch, refs,
+    head, branch, refs, worktrees,
     tips: fixedTips,
-    signature: ["v1", scope, branch ?? "", head ?? "", refKey].join("\0"),
+    ignoreMissing: fixedTips.some((tip) => detachedHeads.has(tip)),
+    signature,
     pageSize: Math.min(MAX_PAGE_SIZE, Math.max(1, Math.floor(Number(options?.pageSize) || PAGE_SIZE))),
     empty: fixedTips.length === 0,
   };
@@ -420,7 +441,8 @@ async function readPage(repo, snapshot, offset, priorLanes, size, split = 0) {
     return { commits: [], rows: [], width: lanes.width ?? 1, nextLanes: lanes, nextOffset: start, hasMore: false };
   }
   const limit = size ?? pageSizeOf(snapshot);
-  const args = ["log", "-z", "--date-order", `--format=${FORMAT}`, `--skip=${start}`, `-n${limit + 1}`, ...snapshot.tips, "--"];
+  const args = ["log", "-z", "--date-order", `--format=${FORMAT}`, `--skip=${start}`, `-n${limit + 1}`,
+    ...(snapshot.ignoreMissing ? ["--ignore-missing"] : []), ...snapshot.tips, "--"];
   const result = await git(root, [...READ, ...FULL_IDS, ...args]);
   if (result.code !== 0) throw new Error(gitError(result, "git log failed"));
   const parsed = parseLog(result.stdout);

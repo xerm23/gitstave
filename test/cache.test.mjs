@@ -37,8 +37,9 @@ function hash(text) {
 // Two different signatures that hash to the same short key (found once by
 // brute force; the assertion above keeps the pair honest).
 const NUL = "\x00";
-const SIG_A = `v1${NUL}all${NUL}main${NUL}${"0".repeat(37)}dce${NUL}r3534`;
-const SIG_B = `v1${NUL}all${NUL}main${NUL}${"0".repeat(36)}4ccc${NUL}r19660`;
+const collisionFixture = (n) => ["v2", "all", "main", n.toString(16).padStart(40, "0"), `r${n}`].join(NUL);
+const SIG_A = collisionFixture(39192);
+const SIG_B = collisionFixture(39453);
 
 function fresh() {
   delete globalThis.__herdrGitstaveCacheV2;
@@ -48,7 +49,7 @@ function fresh() {
 
 // A small bootstrappable history state for one signature: ten commits, so the
 // first-page blob is persisted under its short key.
-const sig = (tag) => `v1${NUL}all${NUL}main${NUL}${"0".repeat(39)}1${NUL}${tag}`;
+const sig = (tag) => `v2${NUL}all${NUL}main${NUL}${"0".repeat(39)}1${NUL}${tag}`;
 function historyState(signature) {
   const sha = (n) => (n + 1).toString(16).padStart(40, "0");
   const commits = Array.from({ length: 10 }, (_x, i) => ({ hash: sha(i), subject: `c${i}`, parents: [] }));
@@ -150,6 +151,24 @@ test("everything the v2 prefix saved is ignored: hydrate reads only v3 keys", ()
   delete globalThis.__herdrGitstaveCacheV2;
   cache.hydrate();
   assert.equal(cache.sharedHistory("D:/x/.git", "all")?.snapshot.signature, sig("z"));
+});
+
+test("v1 history signatures cannot prime a frame, even beside a v2 entry", () => {
+  fresh();
+  const old = `v1${NUL}all${NUL}main${NUL}old`;
+  const current = `v2${NUL}all${NUL}main${NUL}new`;
+  const base = "d:/x/.git|all";
+  const oldKey = `${base}|${hash(old)}`;
+  LS.set(`gitstave.v3.history.${hash(oldKey)}`, JSON.stringify({
+    key: oldKey, commonDir: "D:/x/.git", scope: "all", state: historyState(old),
+  }));
+  LS.set("gitstave.v3.latest", JSON.stringify({ [base]: hash(old) }));
+  delete globalThis.__herdrGitstaveCacheV2;
+  assert.equal(cache.sharedHistory("D:/x/.git", "all"), null);
+  cache.putHistory("D:/x/.git", "D:/x", "all", historyState(current));
+  delete globalThis.__herdrGitstaveCacheV2;
+  assert.equal(cache.sharedHistory("D:/x/.git", "all")?.snapshot.signature, current);
+  assert.equal(cache.sharedHistory("D:/x/.git", "all", old), null);
 });
 
 test("putChanges skips the blob past the entry cap, keeps the selection, and drops a stale blob", () => {

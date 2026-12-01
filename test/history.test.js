@@ -2,10 +2,31 @@
 // Run: node --import ./test/stubs/hooks.mjs --test test/history.test.js
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { commitDiff, fileHistory, historyPage, historySnapshot, resolveRepo } from "../history.js";
 import { cleanup, commit, historyRepo, initRepo, sh, temp } from "./helpers.js";
 
 after(cleanup);
+
+test("All refs pages include a detached worktree's private commit and Current branch leaves it out", async () => {
+  const dir = initRepo(temp("gitstave-detached-"));
+  commit(dir, "base", { day: 1, files: { "base.txt": "base" } });
+  const wt = join(temp(), "private checkout");
+  sh(dir, ["worktree", "add", "--detach", wt]);
+  const privateTip = commit(wt, "private", { day: 2, files: { "try.txt": "try" } });
+  commit(dir, "main tip", { day: 3, files: { "main.txt": "main" } });
+  const repo = await resolveRepo(dir);
+  const all = await historySnapshot(repo, "all", { pageSize: 1 });
+  assert.ok(all.tips.includes(privateTip));
+  assert.notEqual(all.commits[0].hash, privateTip);
+  const { commits } = await readAll(repo, all);
+  assert.deepEqual(commits.find((c) => c.hash === privateTip)?.refs, [{
+    kind: "worktree", name: "private checkout", path: wt.replaceAll("\\", "/"),
+    sha: privateTip, branch: null, locked: null, prunable: null,
+  }]);
+  const current = await historySnapshot(repo, "current");
+  assert.ok(!current.commits.some((c) => c.hash === privateTip));
+});
 
 let base, baseRepo;
 before(async () => {

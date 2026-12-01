@@ -42,6 +42,8 @@ export async function run({ quick }) {
     const snap = await h.historySnapshot(repo, "all");
     add(n("historySnapshot all"), () => h.historySnapshot(repo, "all"));
     add(n("historySnapshot current"), () => h.historySnapshot(repo, "current"));
+    add(n("history refresh (unchanged)"), () => h.historySnapshot(repo, "all", { known: snap.signature }));
+    add(n("history refresh (changed)"), () => h.historySnapshot(repo, "all", { known: "", count: snap.commits.length }));
     const refsOnly = raw(dir, "for-each-ref", REFS, "refs/heads", "refs/tags", "refs/remotes");
     const headOnly = raw(dir, "rev-parse", "HEAD", "--symbolic-full-name", "HEAD");
     add(n("raw: refs + HEAD only (the signature)"), () => Promise.all([refsOnly(), headOnly()]));

@@ -52,7 +52,7 @@ herdr-app check .
 
 **Git layer (root files, no UI imports).** All Git work goes through `git.js`, which hands argv arrays to Herdr's `exec`, never a shell line.
 
-- `history.js`: read-only paged log with graph lanes, commit details, comparisons, file history.
+- `history.js`: read-only paged log with graph lanes, worktree labels and detached tips, commit details, comparisons, file history.
 - `changes.js`: status, previews, index and working-tree writes, and queued commit actions.
 - `search.js`: flat paged commit searches over Git history, optionally scoped to selected branches.
 - `commit-extras.js`: commit permalinks, patch export and detached worktree creation.
@@ -67,7 +67,7 @@ The header comments of `history.js`, `changes.js` and `stashes.js` are the contr
 
 **The held graph.** A switch empties `history` but not the screen: call `holdHistory` first, and `body` draws that frame, inert, through `ui/held.js` until the replacement has loaded or failed (`settleHeld`). A sibling worktree in "All refs" adopts the held graph, drawer included, instead of its remembered selection (`replaceHistory`). Clear `heldHistory` wherever nothing will load.
 
-**Reads.** Every async read captures `this.gen`, the root and usually a sequence number, and drops its result if they moved (`current(gen, root)`). Switching repositories bumps `gen`. Refreshes keep one read in flight and one queued; a 20 s poll (`poll`, Changes only, plus the showing tab while the watch is unhealthy) covers dropped watch events, and entering a tab reads it at once. Watch-driven reads back off under load (`paceDelay`); `housekeeping` runs no Git.
+**Reads.** Every async read captures `this.gen`, the root and usually a sequence number, and drops its result if they moved (`current(gen, root)`). Switching repositories bumps `gen`. Refreshes keep one read in flight and one queued; a 20 s poll (`poll`, Changes only, plus the showing tab while the watch is unhealthy) covers dropped watch events, and entering a tab reads it at once. History reads refs, HEAD and worktrees in one parallel round and shares the worktree list with the picker. Its v2 signature includes worktree identity, while History draws the active chip from the displayed root. Watch-driven reads back off under load (`paceDelay`); `housekeeping` runs no Git.
 
 **Writes.** A write carries what the user was looking at: the `review` token from `readChanges`, or the state captured when a menu or dialog opened. It runs on a queue keyed by Git directory, re-reads the repository inside the queue, and refuses as `stale` if HEAD, the index or the picked rows moved. `isCurrent` is checked again right before the mutating command. Commands that can run hooks (commit, the commit actions, push) pass `HOOK_TIMEOUT_MS` from `git.js`, the host's maximum; a host rejection there is never a plain failure — the fresh state decides between `ok` and the `unknown` code, whose wording says Git may still be running, and no caller retries it by itself. Stash writes take the common-directory queue first, then the worktree's. Write functions return `{ ok, code, message, changes }`; reads throw. New write actions should follow this path.
 

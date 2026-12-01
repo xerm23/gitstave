@@ -5,10 +5,40 @@ import assert from "node:assert/strict";
 import { chmodSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { git, resolveRepo, listWorktrees, runRemote } from "../git.js";
+import { historySnapshot } from "../history.js";
 import { readChanges } from "../changes.js";
 import { cleanup, commit, initRepo, normalized, sh, temp } from "./helpers.js";
 
 after(cleanup);
+
+test("a linked checkout sees worktree identity changes even when branch tips stay fixed", async () => {
+  const dir = initRepo(temp("gitstave-tree-identity-"));
+  commit(dir, "base", { files: { "base.txt": "base" } });
+  for (const branch of ["first", "second", "observer"]) sh(dir, ["branch", branch]);
+  const parent = temp(), observer = join(parent, "observer"), sibling = join(parent, "sibling");
+  const moved = join(parent, "moved");
+  sh(dir, ["worktree", "add", observer, "observer"]);
+  const repo = await resolveRepo(observer);
+  let previous = await historySnapshot(repo, "all");
+  assert.match(previous.signature, /^v2\0/);
+  const steps = [
+    [() => sh(dir, ["worktree", "add", sibling, "first"]), "first", sibling, null],
+    [() => sh(sibling, ["switch", "second"]), "second", sibling, null],
+    [() => sh(dir, ["worktree", "lock", sibling]), "second", sibling, ""],
+    [() => sh(dir, ["worktree", "unlock", sibling]), "second", sibling, null],
+    [() => sh(dir, ["worktree", "move", sibling, moved]), "second", moved, null],
+    [() => sh(dir, ["worktree", "remove", moved]), null, moved, null],
+  ];
+  for (const [change, branch, path, locked] of steps) {
+    change();
+    const next = await historySnapshot(repo, "all", { known: previous.signature });
+    assert.notEqual(next.signature, previous.signature);
+    const ref = next.commits[0].refs.find((ref) => ref.kind === "worktree" && ref.path === normalized(path));
+    if (branch) assert.deepEqual([ref?.name, ref?.branch, ref?.locked], [branch, branch, locked]);
+    else assert.equal(ref, undefined);
+    previous = next;
+  }
+});
 
 test("git() returns Herdr's raw exec result", async () => {
   const dir = initRepo(temp("gitstave-raw-"));

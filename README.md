@@ -12,6 +12,8 @@ If you have the local PowerShell deploy script, run `./deploy.ps1` from this che
 
 Gitstave follows the terminal you work in. When it moves to another worktree, space or scope, the graph on screen stays until the next one has been read, and is then replaced at once. Between worktrees of one repository the selected commit, its drawer and the scroll position stay.
 
+In repositories with linked worktrees, a folder icon marks checked-out branches, and detached worktrees have their own labels. **All refs** includes commits reachable only from a detached worktree. The current worktree's label is bold, locked or missing worktrees are dimmed, and the commit drawer shows their paths and states. Right-click a labeled commit to switch worktrees in Gitstave or open one in a new Herdr space.
+
 ## File icons
 
 The Local Changes rows show each file's icon on the left of its name. With the Better Icons mod installed, they are its Material Icon Theme pictures, in their light or dark set to match Gitstave's palette; without it, each row falls back to Gitstave's own tinted glyph. Installing, updating or removing Better Icons takes effect without restarting Gitstave.
@@ -58,7 +60,7 @@ The History graph draws at most about 40 lanes. A commit on a lane beyond that s
 
 A repository with linked worktrees watches each checkout's administrative folder for what matters to the whole repository — a checkout appearing, disappearing or switching branches. A sibling worktree staging its own files no longer wakes a refresh here.
 
-Snapshots cached between sessions remember the last history table and the last Changes list, keyed by a short hash of the ref list, and a repository with more than a couple of thousand changed files keeps its cache in memory for the session instead of writing the whole file list out.
+Snapshots cached between sessions remember the last history table and the last Changes list. History uses a short hash of the ref, HEAD and worktree snapshot. A repository with more than a couple of thousand changed files keeps its Changes cache in memory for the session.
 
 ## Keyboard
 

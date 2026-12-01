@@ -20,6 +20,7 @@ const LIVE = [
 export function heldView(app) {
   const held = app.heldHistory, view = Object.create(app);
   view.history = held.history;
+  view.historyRoot = held.root;
   view.pane = held.pane;
   view.rowMenu = null;
   view.loading = { ...app.loading, history: true };

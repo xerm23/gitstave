@@ -461,6 +461,60 @@ test("the menu shows Merge only for another branch's tip, never the current one"
   }
 });
 
+test("worktree chips replace matching branch chips, sort first, and show their path and state in the drawer", async () => {
+  const { client, host } = newClient();
+  try {
+    assert.equal(await host.settle(), true);
+    const row = client.history.commits[7], path = "D:/fixture/topic";
+    row.refs = [
+      { name: "aaa", kind: "branch" }, { name: "bbb", kind: "branch" },
+      { name: "main", kind: "branch", head: true }, { name: "patch", kind: "branch" },
+      { name: "patch", kind: "worktree", path, branch: "patch", locked: "", prunable: null },
+    ];
+    const rowView = () => findById(bodyOf(client, host), `hc-${row.hash}`);
+    const collectChips = (node) => {
+      if (!node?._children) return [];
+      if (node._children[0]?.tag === "svg") return [node];
+      return node._children.flatMap(collectChips);
+    };
+    const refs = () => collectChips(rowView()).filter((node) => node._children[0]?.attrs.path?.endsWith(".svg"));
+    const label = (node) => node._children.at(-1)._children[0];
+    const worktreeChip = () => refs().find((node) => label(node) === "patch");
+    assert.deepEqual(refs().map(label).slice(0, 2), ["main", "patch"]);
+    assert.equal(refs().filter((node) => label(node) === "patch").length, 1);
+    assert.match(worktreeChip()._children[0].attrs.path, /folder\.svg$/);
+    assert.ok(worktreeChip().calls.includes("opacity"));
+    assert.equal(worktreeChip().calls.includes("font_semibold"), false);
+    client.repo = { ...client.repo, root: "//?/d:/FIXTURE/TOPIC" };
+    assert.ok(worktreeChip().calls.includes("font_semibold"), "the painted root decides the active chip");
+    clickRow(client, host, 7);
+    assert.ok(findByText(bodyOf(client, host), path));
+    assert.ok(findByText(bodyOf(client, host), "Locked"));
+  } finally { host.shutdown(); }
+});
+
+test("the row menu opens a detached worktree in Gitstave or in a new Herdr space", async () => {
+  const { client, host, bench } = newClient();
+  try {
+    assert.equal(await host.settle(), true);
+    const path = "D:/fixture/try";
+    client.history.commits[7].refs = [{ name: "try", kind: "worktree", path, branch: null, locked: null, prunable: null }];
+    const openMenu = () => secondaryClick(client, host, hash(7), menuEvent(100, 0, 200, 174));
+    openMenu();
+    const menu = bodyOf(client, host);
+    assert.equal(findById(menu, "gch-menu-merge"), null);
+    assert.ok(findByText(menu, "Open in new Herdr space"));
+    const spaceItem = findById(menu, "gch-menu-worktree-space-0");
+    assert.ok(spaceItem);
+    spaceItem.attrs.on_click({}, host.cx);
+    assert.deepEqual(bench.runs, [["space.new", { folder: path, name: "try", machine: "" }]]);
+    openMenu();
+    findById(bodyOf(client, host), "gch-menu-worktree-open-0").attrs.on_click({}, host.cx);
+    assert.equal(await host.settle(), true);
+    assert.equal(client.repo.root, path);
+  } finally { host.shutdown(); }
+});
+
 test("New branch, New tag and Checkout run through the dialog with the captured state", async () => {
   const { client, host, bench, backend } = newClient();
   const writes = () => backend.actionWrites ?? [];

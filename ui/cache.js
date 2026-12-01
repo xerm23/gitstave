@@ -36,6 +36,8 @@ const slash = (p) => String(p ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
 const keyOf = (p) => slash(p).toLowerCase();
 const scopeKey = (common, scope) => `${keyOf(common)}|${scope}`;
 const historyKey = (base, signature) => `${base}|${hash(signature)}`;
+// A v1 graph lacks worktree labels and can omit detached worktree commits.
+const validHistory = (state) => typeof state?.snapshot?.signature === "string" && state.snapshot.signature.startsWith("v2\0");
 
 function hash(text) {
   let h = 2166136261;
@@ -106,7 +108,7 @@ export function hydrate() {
       const entry = lsGet(`history.${hash(entryKey)}`);
       // The stored entry must name its own key: a blob saved under this hash
       // by anything else is not this signature's snapshot.
-      if (entry?.state && entry.key === entryKey) {
+      if (validHistory(entry?.state) && entry.key === entryKey) {
         s.history.set(entryKey, entry.state);
         const signature = entry.state?.snapshot?.signature;
         if (signature) s.latest.set(k, { signature, short });
@@ -121,7 +123,7 @@ export function hydrate() {
       const rawKey = localStorage.key(i);
       if (!rawKey?.startsWith(`${LS}history.`)) continue;
       const entry = lsGet(rawKey.slice(LS.length));
-      if (!entry?.state || !wanted.has(keyOf(entry.commonDir))) continue;
+      if (!validHistory(entry?.state) || !wanted.has(keyOf(entry.commonDir))) continue;
       if (!s.history.has(entry.key)) s.history.set(entry.key, entry.state);
     }
   } catch {}
@@ -212,7 +214,7 @@ export function sharedHistory(commonDir, scope, signature = null) {
   const state = s.history.get(signature ? historyKey(base, sign) : `${base}|${latest.short}`);
   // A short key may be claimed by a different signature — a hash collision,
   // or a newer snapshot that replaced the entry. Trust only a full match.
-  return state?.snapshot?.signature === sign ? state : null;
+  return validHistory(state) && state.snapshot.signature === sign ? state : null;
 }
 
 export function sharedHistoryFor(commonDir, scope, head = null, branch = null) {
@@ -221,7 +223,7 @@ export function sharedHistoryFor(commonDir, scope, head = null, branch = null) {
   const base = scopeKey(commonDir, scope);
   let found = null;
   for (const [key, state] of s.history) {
-    if (!key.startsWith(`${base}|`)) continue;
+    if (!key.startsWith(`${base}|`) || !validHistory(state)) continue;
     if (head && state.snapshot?.head !== head) continue;
     if (branch !== null && branch !== undefined && state.snapshot?.branch !== branch) continue;
     found = state;
@@ -237,7 +239,7 @@ export function historySelection(root, scope) {
 export function putHistory(commonDir, root, scope, state) {
   const s = hydrate();
   const signature = state?.snapshot?.signature;
-  if (!commonDir || !signature) return;
+  if (!commonDir || !validHistory(state)) return;
   const base = scopeKey(commonDir, scope);
   // The short key is derived once per snapshot; the latest index remembers
   // it beside the signature so lookups hash nothing.

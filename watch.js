@@ -144,7 +144,7 @@ export class WatchManager {
     if (token !== this.token) return;
     if (working || index) this.handlers.changes?.(cx);
     if (refs) this.handlers.refs?.(cx);
-    if (meta) this.handlers.meta?.(cx);
+    if (meta) this.handlers.meta?.(cx, refs);
     if (stash) this.handlers.stash?.(cx);
   }
 

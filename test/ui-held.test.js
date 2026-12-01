@@ -360,7 +360,7 @@ test("a failed read, a hung read and a space without a folder end the held graph
 // ------------------------------------------------- the copies a start paints
 
 const state = (version) => ({
-  snapshot: { signature: `v1\0all\0main\0${hash(1)}\0r${version}`, head: hash(1), branch: "main", commonDir: COMMON },
+  snapshot: { signature: `v2\0all\0main\0${hash(1)}\0r${version}`, head: hash(1), branch: "main", commonDir: COMMON },
   commits: [{ hash: hash(version), refs: [] }], rows: [{ lane: 0, segments: [] }], width: 1, nextOffset: 1, hasMore: false,
 });
 const saved = () => Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i));

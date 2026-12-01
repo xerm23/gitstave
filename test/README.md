@@ -65,13 +65,15 @@ node --test test/diff-rows.test.mjs test/cache.test.mjs
   files; commitAncestor() in both directions; and rebaseRange() replaying
   oldest-first with merge topology marked.
 - `history.test.js`: all-refs and current-branch snapshots, ref decorations,
-  page boundaries against a one-shot lane layout, and refs moving mid-scroll.
+  detached worktree-only commits across pages, page boundaries against a
+  one-shot lane layout, and refs moving mid-scroll.
 - `history-reads.test.js`: the cheap refresh, counting real processes: the
-  `known` unchanged answer (2 processes, no log), every ref/HEAD change giving
+  `known` unchanged answer (3 processes, no log), every ref/HEAD change giving
   a full snapshot, HEAD in one process (unborn, detached, branch named like a
   tag), tips from one `for-each-ref` against the old `independentTips` pages
   (300 branches, annotated and blob tags, ancestor tips, the argument-length
-  fallback), the full-id flag with ref names spelled like ids, and `count`.
+  fallback), prunable detached worktrees with or without a surviving tip,
+  the full-id flag with ref names spelled like ids, and `count`.
 - `opening.test.js`: the Phase 4 reads against the old algorithms kept in the
   file as references: resolveRepo in one process (subfolder, linked, detached,
   submodule, separate git dir, tag-named branch, unborn, bare, inside .git,
@@ -80,7 +82,8 @@ node --test test/diff-rows.test.mjs test/cache.test.mjs
   `--raw --numstat` over many shapes, commitDiff with known parents (and
   wrong ones ignored), and no patch fetched for a blob over 2 MiB.
 - `worktrees.test.js`: raw `git()`, `resolveRepo()` for main/linked/detached/
-  unborn checkouts, and `listWorktrees()` including locked and prunable ones.
+  unborn checkouts, `listWorktrees()` including locked and prunable ones, and
+  graph invalidation when a worktree is added, switched, locked, moved or removed.
   Its remote actions cover fetch, fast-forward pull and push through a linked
   worktree, and a push under a slow hook: the host's rejection (a hook
   sleeping past a lowered exec cap) carries the maximum timeout, is fetched
@@ -132,7 +135,9 @@ node --test test/diff-rows.test.mjs test/cache.test.mjs
   by the ordered pair, stale compare and file reads that cannot land, the
   pair surviving pagination and ref-move refreshes but clearing on a scope
   switch, and the one-pane rules (first pick keeps the graph, Back retains
-  the selection, Escape steps back to the single To).
+  the selection, Escape steps back to the single To). It covers worktree
+  label priority, folder glyphs, dimming, active styling, paths and states in
+  the drawer, and opening a worktree in Gitstave or a new Herdr space.
 - `ui-recovery.test.js`: a read the host never finished (history, changes,
   worktrees, stashes) is freed by `recoverStuckReads` once it is older than the
   limit, with a stubbed clock; the next refresh runs, a late result or
@@ -183,14 +188,14 @@ node --test test/diff-rows.test.mjs test/cache.test.mjs
   it dotted at the edge with a mark that more exist, collinear halves of one
   lane merged into a single line), and a sibling worktree's watch events
   through the real controller: its `git add` runs no Git, its HEAD change
-  wakes the refs, Changes and worktree reads.
+  wakes History and Changes, and History supplies the worktree list.
 - `cache.test.mjs`: the snapshot cache as a pure module, with a Map standing
   in for localStorage. History entries keyed by a short hash of the full ref
   signature with the persisted index holding only that hash, a hash collision
   refused as a miss (the stored entry's full signature must match), hydration
   reading only the v3 storage prefix while a complete v2-era entry is
-  ignored, and `putChanges` skipping the blob past the entry cap while
-  keeping the in-memory copy and the selection.
+  ignored, rejection of v1 graph signatures, and `putChanges` skipping the
+  blob past the entry cap while keeping the in-memory copy and the selection.
 
 Fixtures live in the system temp folder and are removed when each file ends.
 

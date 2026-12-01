@@ -44,7 +44,7 @@ const logText = (list) => list.map((c) => [c.hash, c.short, c.parents.join(" "),
 const snapshot = (all) => {
   const key = all.map((r) => `${r.kind}\0${r.name}\0${r.sha}\0${r.head ? 1 : 0}`).sort().join("\n");
   return { scope: "all", root: "D:/x", commonDir: "D:/x/.git", head: hex(0), branch: "main", refs: all, tips: [hex(0)],
-    signature: ["v1", "all", "main", hex(0), key].join("\0"), pageSize: 100, empty: false };
+    signature: ["v2", "all", "main", hex(0), key, "[]"].join("\0"), pageSize: 100, empty: false };
 };
 const historyState = (n, refCount, lanes = 1) => {
   const list = commits(n);

@@ -76,7 +76,7 @@ const FLAGS = {
   worktrees: {
     busy: (c) => c.worktreesBusy,
     gate: "worktreesGate",
-    start: (c, cx) => c.loadWorktrees(cx, true),
+    start: (c, cx) => c.loadWorktrees(cx),
     mark: (b, n) => { b.worktreeName = `wt${n}`; },
     seen: (c) => c.worktrees[0].name,
     label: (n) => `wt${n}`,

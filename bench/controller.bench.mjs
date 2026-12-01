@@ -43,7 +43,7 @@ export async function run({ quick }) {
   // `done`; processes and redraws are for everything the action caused.
   async function scenario(name, s, act, done, opts = {}) {
     const times = [], settled = [];
-    let procs = 0, notifies = 0;
+    let procs = 0, rounds = 0, notifies = 0;
     for (let i = 0; i < (opts.reps ?? reps); i++) {
       if (opts.before) { await opts.before(i); await quiet(s); }
       resetSpawned();
@@ -53,9 +53,9 @@ export async function run({ quick }) {
       times.push(now() - t);
       await quiet(s);
       settled.push(Math.max(0, spawned.last - t));
-      procs = spawned.count; notifies = s.bench.notifies - n0;
+      procs = spawned.count; rounds = spawned.rounds; notifies = s.bench.notifies - n0;
     }
-    results.push({ name, ...stats(times), settled: stats(settled).median, procs, notifies, log: [...spawned.log] });
+    results.push({ name, ...stats(times), settled: stats(settled).median, procs, rounds, notifies, log: [...spawned.log] });
     process.stderr.write(".");
   }
   // A poll has no visible end: it is over when the reads it queued have run.

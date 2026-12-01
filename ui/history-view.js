@@ -4,6 +4,7 @@
 // toolbar swaps the graph for a flat, paged result list.
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, Scrollbar, v_virtual_list, Input } from "gpui-base";
+import { samePath } from "../git.js";
 import { icon } from "./icons.js";
 import { graphCell, laneColor, laneWidth } from "./lanes.js";
 import { actionButton, iconButton, emptyState, chip, metricText, separator } from "./chrome.js";
@@ -40,13 +41,29 @@ function ago(seconds) {
 const refColor = (kind, t, lane) => kind === "tag" ? t.ansi3 : kind === "detached" ? t.blocked : laneColor(t, lane);
 const statusColor = (status, t) => status === "A" ? t.ansi2 : status === "D" ? t.ansi1 : status === "R" ? t.ansi5 : status === "T" ? t.ansi3 : t.blocked;
 
-function refsCell(refs, t, lane, max = 4, maxWidth = null) {
-  const list = (refs ?? []).slice(0, max);
+function worktreeUnavailable(ref) {
+  return ref.locked !== null || ref.prunable !== null;
+}
+
+function refsCell(refs = [], root, t, lane, max = 4, maxWidth = null) {
+  if (refs.some((ref) => ref.kind === "worktree")) {
+    const worktrees = refs.filter((ref) => ref.kind === "worktree");
+    const branches = new Set(worktrees.map((ref) => ref.branch));
+    const ordinary = refs.filter((ref) => ref.kind !== "worktree" && !(ref.kind === "branch" && branches.has(ref.name)));
+    const current = worktrees.find((ref) => samePath(ref.path, root));
+    refs = [...ordinary.filter((ref) => ref.head), ...(current ? [current] : []),
+      ...worktrees.filter((ref) => ref !== current), ...ordinary.filter((ref) => !ref.head)];
+  }
+  const list = refs.slice(0, max);
   return h_flex().flex_none().gap(3).items_center().overflow_hidden()
-    .children(list.map((ref) => chip(ref.name, refColor(ref.kind, t, lane), t,
-      { active: ref.head, colored: ref.kind === "branch" || ref.kind === "remote",
-        glyph: ref.kind === "tag" ? "tag" : ref.kind === "remote" ? "cloud" : "branch", maxWidth })))
-    .when((refs?.length ?? 0) > max, (e) => e.child(div().text_size(9.5).text_color(t.dim).child(`+${refs.length - max}`)));
+    .children(list.map((ref) => {
+      const worktree = ref.kind === "worktree";
+      return chip(ref.name, refColor(ref.kind, t, lane), t,
+        { active: worktree ? samePath(ref.path, root) : ref.head, colored: worktree || ref.kind === "branch" || ref.kind === "remote",
+          glyph: worktree ? "folder" : ref.kind === "tag" ? "tag" : ref.kind === "remote" ? "cloud" : "branch", maxWidth })
+        .when(worktree && worktreeUnavailable(ref), (e) => e.opacity(0.55));
+    }))
+    .when(refs.length > max, (e) => e.child(div().text_size(9.5).text_color(t.dim).child(`+${refs.length - max}`)));
 }
 
 function commitRow(app, commit, row, width, t, mono) {
@@ -70,7 +87,7 @@ function commitRow(app, commit, row, width, t, mono) {
     .child(h_flex().flex_1().min_w(0).h_full().gap(4).items_center().overflow_hidden()
       // Below NO_COMMIT the hash column is gone; keep the hash as a prefix.
       .when(app.noCommit, (e) => e.child(div().flex_none().font_family(mono).text_size(9.5).text_color(t.dim).child(short)))
-      .child(refsCell(commit.refs, t, row?.lane, app.noCommit ? 1 : app.narrow ? 2 : 4, app.noCommit ? 88 : app.narrow ? 118 : null))
+      .child(refsCell(commit.refs, app.historyRoot ?? app.repo?.root, t, row?.lane, app.noCommit ? 1 : app.narrow ? 2 : 4, app.noCommit ? 88 : app.narrow ? 118 : null))
       .child(div().flex_1().min_w(0).truncate().text_color(fg).when(commit.head, (e) => e.font_semibold()).child(commit.subject)))
     .when(app.wide, (e) => e.child(div().w(112).flex_none().truncate().text_color(t.muted).text_size(11.5).child(commit.author ?? "")))
     .when(!app.noCommit, (e) => e.child(div().w(64).flex_none().font_family(mono).text_size(10.5).text_color(commit.head ? t.accent : t.dim).child(short)))
@@ -230,7 +247,7 @@ function searchRow(app, commit, t, mono) {
     .when(!selected && commit.head, (e) => e.bg(t.accent + "10"))
     .when(!selected && !commit.head, (e) => e.hover((s) => s.bg(t.hover)))
     .child(div().w(64).flex_none().font_family(mono).text_size(10.5).text_color(commit.head ? t.accent : t.dim).child(short))
-    .child(refsCell(commit.refs, t, 0, app.narrow ? 2 : 4, app.narrow ? 118 : null))
+    .child(refsCell(commit.refs, app.historyRoot ?? app.repo?.root, t, 0, app.narrow ? 2 : 4, app.narrow ? 118 : null))
     .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(commit.subject))
     .when(app.wide, (e) => e.child(div().w(112).flex_none().truncate().text_color(t.muted).text_size(11.5).child(commit.author ?? "")))
     .when(!app.noDate, (e) => e.child(div().w(100).flex_none().text_right().truncate().text_size(10.5).text_color(t.dim).child(stamp(commit.time))));
@@ -587,12 +604,26 @@ function renderCompare(app, t, mono, cx, full) {
 function detailCommit(app) {
   const h = app.history, d = h.details;
   return app.commitOf(h.selected)
-    ?? (d ? { hash: d.sha, short: d.short, subject: d.subject, author: d.author, time: d.time, refs: d.refs } : null);
+    ?? (d ? { hash: d.sha, short: d.short, subject: d.subject, author: d.author, time: d.time,
+      refs: [...(d.refs ?? []), ...(h.snapshot?.refs ?? []).filter((ref) => ref.kind === "worktree" && ref.sha === d.sha)] } : null);
+}
+
+function detailWorktrees(worktrees, root, t) {
+  return v_flex().id("gch-detail-worktrees").flex_none().max_h(54).overflow_scroll().px(12).py(3)
+    .children(worktrees.map((ref) => h_flex().flex_none().gap(6).items_center().text_size(10.5).text_color(t.muted)
+      .child(svg(icon("folder")).size(10).flex_none())
+      .child(div().flex_none().whitespace_nowrap().child(ref.path))
+      .when(samePath(ref.path, root), (e) => e.child(div().flex_none().text_color(t.accent).child("Current")))
+      .when(ref.locked !== null, (e) => e.child(div().flex_none().text_color(t.blocked).child(ref.locked ? `Locked · ${ref.locked}` : "Locked")))
+      .when(ref.prunable !== null, (e) => e.child(div().flex_none().text_color(t.ansi1).child(ref.prunable ? `Missing · ${ref.prunable}` : "Missing")))
+      .when(!worktreeUnavailable(ref) && !samePath(ref.path, root), (e) => e.child(div().flex_none().child(ref.branch ?? "Detached")))));
 }
 
 export function renderDetail(app, t, mono, cx, full) {
   const h = app.history, commit = detailCommit(app);
+  const root = app.historyRoot ?? app.repo?.root;
   const refs = commit?.refs ?? [];
+  const worktrees = refs.filter((ref) => ref.kind === "worktree");
   // Details of another commit draw as "not found", with nothing in the header.
   const shown = Boolean(commit) && (!h.details || h.details.sha === h.selected || h.detailsLoading);
   return v_flex().min_h(0)
@@ -608,7 +639,7 @@ export function renderDetail(app, t, mono, cx, full) {
           .when(Boolean(commit), (e) => e.child(h_flex().min_w(0).gap(8).items_center()
             .child(div().flex_none().font_family(mono).text_size(10.5).text_color(t.accent).child(commit.hash))
             .when(refs.length > 0, (e2) => e2.child(h_flex().flex_1().min_w(0).overflow_hidden()
-              .child(refsCell(refs, t, h.rows[app.historyIndex()]?.lane, 4)))))))
+              .child(refsCell(refs, root, t, h.rows[app.historyIndex()]?.lane, 4)))))))
         // The drawer's one-click actions: copy the id or the message, open the
         // commit on its remote host, save it as a patch, create a worktree at
         // it. The row menu carries the same commands with their words.
@@ -624,7 +655,8 @@ export function renderDetail(app, t, mono, cx, full) {
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .on_click((_e, cx) => { app.closeDetails(); cx.notify(); }).child("×")))
-      .when(shown, (e) => e.child(detailMeta(app, t))))
+      .when(shown, (e) => e.child(detailMeta(app, t)))
+      .when(shown && worktrees.length > 0, (e) => e.child(detailWorktrees(worktrees, root, t))))
     .when(Boolean(h.details?.files?.length), (e) => e.child(h_flex().px(8).h(24).flex_none().gap(8).items_center()
       .child(iconButton("gch-detail-restore", "rotate-cw", h.restoreFrom ? "Cancel restore" : "Restore a file",
         (cx) => app.toggleRestoreFiles(cx), t, { compact: true }))
