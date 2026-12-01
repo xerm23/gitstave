@@ -1,0 +1,303 @@
+// Remote actions use the same result and worktree queue as Changes writes.
+// A pull owns the queue through integration. Fetch and push check on the
+// queue, then release it before running Git. Pushes name one destination.
+import { git, gitError, HOOK_TIMEOUT_MS, READ, resolveRepo, samePath } from "./git.js";
+import { enqueueGit, gitQueueKey, readChanges, staleReason } from "./changes.js";
+
+const HEADS = "refs/heads/";
+const oid = (value) => typeof value === "string"
+  && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value) && !/^0+$/.test(value);
+const reply = (code, message, changes = null, extra = {}) => ({ ok: code === "ok", code, message, changes, ...extra });
+const cancelled = () => reply("cancelled", "The worktree is no longer selected.");
+const stale = () => reply("stale", "The branch or remote destination changed. Review it again.");
+const label = (target) => `${target.remote}/${target.ref.slice(HEADS.length)}`;
+
+async function read(repo, args) {
+  const result = await git(repo.root, [...READ, ...args]);
+  if (result.code !== 0) throw new Error(gitError(result));
+  return result.stdout;
+}
+
+async function remoteConfig(repo) {
+  const result = await git(repo.root, [...READ, "config", "--null", "--get-regexp", "^(branch|push|remote)\\."]);
+  if (result.code !== 0 && result.code !== 1) throw new Error(gitError(result));
+  const config = new Map();
+  for (const entry of result.stdout.split("\0").filter(Boolean)) {
+    const i = entry.indexOf("\n");
+    const key = i < 0 ? entry : entry.slice(0, i);
+    const values = config.get(key) ?? [];
+    values.push(i < 0 ? "true" : entry.slice(i + 1).replace(/\r$/, ""));
+    config.set(key, values);
+  }
+  return config;
+}
+
+const last = (config, key) => config.get(key)?.at(-1);
+const upstream = (config, branch) => {
+  const remote = last(config, `branch.${branch}.remote`);
+  const refs = config.get(`branch.${branch}.merge`);
+  return remote && refs?.length === 1 && refs[0].startsWith(HEADS) ? { remote, ref: refs[0] } : null;
+};
+
+function mappedRef(spec, branch, source, checkedOut) {
+  const [from, to] = spec.replace(/^\+/, "").split(":");
+  if (from === source || from === branch || (checkedOut && from === "HEAD")) {
+    return to ? (to.startsWith("refs/") ? to : HEADS + to) : source;
+  }
+  const star = from.indexOf("*");
+  if (star < 0 || !to?.includes("*")) return null;
+  const [prefix, suffix] = from.split("*");
+  const match = prefix.startsWith("refs/") ? source : branch;
+  if (!match.startsWith(prefix) || !match.endsWith(suffix) || match.length < prefix.length + suffix.length) return null;
+  const ref = to.replace("*", match.slice(prefix.length, match.length - suffix.length));
+  return ref.startsWith("refs/") ? ref : HEADS + ref;
+}
+
+/**
+ * Resolves the configured push destination for one branch, or null when Git
+ * cannot infer a single branch target. The result describes the destination
+ * only. It grants no permission to push or to honor a force refspec.
+ */
+export async function resolvePushTarget(repo, branch = repo.branch, config) {
+  if (!branch) return null;
+  config ??= await remoteConfig(repo);
+  const source = HEADS + branch;
+  const track = upstream(config, branch);
+  const configured = [...config.keys()].filter((key) => /^remote\..+\.(url|pushurl)$/.test(key));
+  const remotes = [...new Set(configured.map((key) => key.slice(7, key.lastIndexOf("."))))];
+  const remote = last(config, `branch.${branch}.pushremote`) ?? last(config, "remote.pushdefault")
+    ?? last(config, `branch.${branch}.remote`) ?? (remotes.length === 1 ? remotes[0] : "origin");
+  if (remote === "." || !remotes.includes(remote)) return null;
+  const specs = config.get(`remote.${remote}.push`);
+  let ref;
+  if (specs?.length) {
+    const matches = [...new Set(specs.map((spec) => mappedRef(spec, branch, source, branch === repo.branch)).filter(Boolean))];
+    ref = matches.length === 1 ? matches[0] : null;
+  } else {
+    const mode = last(config, "push.default") ?? "simple";
+    if (mode === "current" || (mode === "simple" && remote !== track?.remote)) ref = source;
+    else if (mode === "upstream" && remote === track?.remote) ref = track.ref;
+    else if (mode === "simple" && track?.ref === source) ref = source;
+  }
+  return ref?.startsWith(HEADS) ? { remote, ref } : null;
+}
+
+async function destination(repo, target) {
+  const [urls] = await Promise.all([
+    read(repo, ["remote", "get-url", "--push", "--all", "--", target.remote]),
+    read(repo, ["check-ref-format", target.ref]),
+  ]);
+  return { ...target, urls: urls.trimEnd().split(/\r?\n/) };
+}
+
+const sameTarget = (a, b) => a && b && a.remote === b.remote && a.ref === b.ref;
+const sameDestination = (a, b) => sameTarget(a, b) && JSON.stringify(a.urls) === JSON.stringify(b.urls);
+
+async function pushPlan(repo, action, plan, config) {
+  const source = HEADS + repo.branch;
+  const track = upstream(config, repo.branch);
+  const publishing = !track || track.remote === "." || track.ref !== source;
+  const remotes = (await read(repo, ["remote"])).trim().split(/\r?\n/).filter((name) => name && name !== ".");
+  if (!remotes.length) return reply("invalid", "No Git remote is configured.");
+  const other = track && track.remote !== "." && track.ref !== source && remotes.includes(track.remote) ? track : null;
+  const push = await resolvePushTarget(repo, repo.branch, config);
+  if (action === "push" && publishing && (remotes.length > 1 || other)) {
+    return reply("choose-publish", "", null, {
+      branch: repo.branch,
+      destinations: await Promise.all(remotes.map((remote) => destination(repo, { remote, ref: source }))),
+      other: other ? await destination(repo, other) : null,
+    });
+  }
+  if (publishing && (action === "push" || action === "publish" || plan.publish)) {
+    const remote = plan.remote ?? (remotes.length === 1 ? remotes[0] : null);
+    if (!remotes.includes(remote)) return reply("invalid", "Choose a remote to publish this branch.");
+    const target = await destination(repo, { remote, ref: source });
+    if (plan.target && !sameDestination(plan.target, target)) return stale();
+    return { target, publish: true };
+  }
+  if (action === "publish" || plan.publish) return stale();
+  if (["push-target", "push-upstream"].includes(action) && !plan.target) return stale();
+  const target = action === "push-upstream" ? other
+    : plan.upstream ? (track?.remote !== "." && remotes.includes(track?.remote) ? track : null)
+    : push;
+  if (!target) return reply("invalid", "Git's configuration does not select a single branch to push.");
+  const resolved = await destination(repo, target);
+  if (plan.target && !sameDestination(plan.target, resolved)) return stale();
+  if (action === "push" && resolved.ref !== source) {
+    return reply("confirm-push", "", null, { target: resolved });
+  }
+  return { target: resolved, publish: false };
+}
+
+async function remoteTip(repo, url, ref) {
+  const stdout = await read(repo, ["ls-remote", "--refs", "--", url, ref]);
+  const match = stdout.split(/\r?\n/).map((line) => line.split("\t")).find(([, name]) => name === ref);
+  return oid(match?.[0]) ? match[0] : null;
+}
+
+async function reviewForce(repo, target, plan) {
+  if (target.urls.length !== 1) return reply("invalid", "Force push requires a remote with one push URL.");
+  const expected = await remoteTip(repo, target.urls[0], target.ref);
+  if (!expected) return reply("invalid", "The destination branch no longer exists.");
+  const log = await git(repo.root, [...READ, "log", "--format=%H%x00%s", `${repo.head}..${expected}`, "--"]);
+  if (log.code !== 0) return reply("invalid", `Fetch ${target.remote} before reviewing the commits a force push would remove.`);
+  const commits = log.stdout.trimEnd().split(/\r?\n/).filter(Boolean).map((line) => {
+    const [hash, subject] = line.split("\0");
+    return { hash, subject };
+  });
+  if (!commits.length) return reply("invalid", "A regular push can update this destination.");
+  return reply("confirm-force", "", null, {
+    target, expected, commits, upstream: Boolean(plan.upstream), publish: Boolean(plan.publish), remote: target.remote,
+  });
+}
+
+const freshChanges = (repo) => repo.bare ? null : readChanges(repo).catch(() => null);
+const unknown = (action, changes) => reply("unknown", `Git may still be running. The ${action} result is unknown.`, changes);
+
+async function executePush(repo, action, plan, prepared, current) {
+  const { target, publish } = prepared;
+  if (!current()) return cancelled();
+  if (action === "review-force") return reviewForce(repo, target, plan);
+  const force = action === "force-push";
+  if (force && (!oid(plan.expected) || !plan.target || target.urls.length !== 1)) {
+    return reply("invalid", "Review the remote commits before force pushing.");
+  }
+  const args = ["push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no"];
+  if (publish) args.push("--set-upstream");
+  if (force) args.push(`--force-with-lease=${target.ref}:${plan.expected}`);
+  args.push("--", target.remote, `${publish ? "HEAD" : repo.head}:${target.ref}`);
+  const verb = force ? "force push" : publish ? "publish" : "push";
+  let result;
+  try {
+    result = await git(repo.root, args, { timeout: HOOK_TIMEOUT_MS });
+  } catch {
+    try {
+      await git(repo.root, ["fetch", "--", target.remote]);
+      const tips = await Promise.all(target.urls.map((url) => remoteTip(repo, url, target.ref)));
+      const tracked = !publish || sameTarget(upstream(await remoteConfig(repo), repo.branch), target);
+      if (tracked && tips.length && tips.every((tip) => tip === repo.head)) {
+        return reply("ok", `Updated ${label(target)}.`, await freshChanges(repo));
+      }
+    } catch { /* The landed update could not be verified. */ }
+    return unknown(verb, await freshChanges(repo));
+  }
+  const changes = await freshChanges(repo);
+  if (result.code === 0) return reply("ok", `${publish ? "Published to" : "Pushed to"} ${label(target)}.`, changes);
+  const rejected = /^!\t[^\r\n]*\t\[rejected\] \((?:non-fast-forward|fetch first)\)/m.test(result.stdout);
+  const brokenLease = force && /^!\t[^\r\n]*\t\[rejected\] \(stale info\)/m.test(result.stdout);
+  if (brokenLease) return reply("stale", "The remote branch changed since the force push was reviewed.", changes);
+  return reply(rejected && !force ? "rejected" : "git-error", gitError(result, "Push failed"), changes,
+    rejected && !force ? { target, upstream: action === "push-upstream", publish, remote: target.remote } : {});
+}
+
+async function trackedTip(repo, track) {
+  const rev = track.remote === "." ? track.ref : "@{upstream}";
+  const result = await git(repo.root, [...READ, "rev-parse", "--verify", rev + "^{commit}"]);
+  return result.code === 0 && oid(result.stdout.trim()) ? result.stdout.trim() : null;
+}
+
+async function ancestor(repo, older, newer) {
+  if (older === newer) return true;
+  const result = await git(repo.root, [...READ, "merge-base", "--is-ancestor", older, newer]);
+  if (result.code !== 0 && result.code !== 1) throw new Error(gitError(result));
+  return result.code === 0;
+}
+
+async function pull(repo, plan, config, current) {
+  const before = await readChanges(repo);
+  if (before.head !== repo.head || before.branch !== repo.branch) return stale();
+  if (before.operation || before.conflictCount) return reply("operation", "Finish the current operation before pulling.", before);
+  const track = upstream(config, repo.branch);
+  if (!track) return reply("invalid", "This branch has no upstream to pull.", before);
+  if (plan.strategy) {
+    const reason = staleReason(repo, plan.review, before, []);
+    if (reason) return reply("stale", reason, before);
+    if (!sameTarget(track, plan.track) || !oid(plan.tip)) return stale();
+  } else if (track.remote !== ".") {
+    if (!current()) return cancelled();
+    let fetched;
+    try {
+      // Let Git update the configured tracking ref, and integrate that exact
+      // commit. The worktree queue stays held between fetch and integration.
+      fetched = await git(repo.root, ["fetch", "--", track.remote, track.ref], { timeout: HOOK_TIMEOUT_MS });
+    } catch {
+      return unknown("pull", await freshChanges(repo));
+    }
+    if (fetched.code !== 0) return reply("git-error", gitError(fetched, "Fetch failed"), await freshChanges(repo));
+  }
+  const tip = await trackedTip(repo, track);
+  if (!tip) return reply("invalid", "The upstream commit could not be resolved.", await freshChanges(repo));
+  if (plan.strategy && tip !== plan.tip) return stale();
+  const [fastForward, upToDate] = await Promise.all([ancestor(repo, repo.head, tip), ancestor(repo, tip, repo.head)]);
+  const [fresh, latestConfig] = await Promise.all([readChanges(repo), remoteConfig(repo)]);
+  const reason = staleReason(repo, before.review, fresh, []);
+  if (reason || fresh.branch !== repo.branch || fresh.operation || fresh.conflictCount
+      || !sameTarget(track, upstream(latestConfig, repo.branch))) return stale();
+  if (!current()) return cancelled();
+  if (upToDate) return reply("ok", "Already up to date.", fresh);
+  if (!fastForward && !plan.strategy) {
+    return reply("choose-pull", "", fresh, { track, tip, review: fresh.review });
+  }
+  const args = plan.strategy === "rebase"
+    ? ["rebase", "--no-autostash", "--no-autosquash", "--no-update-refs", "--no-fork-point", tip]
+    : ["merge", "--no-edit", "--no-autostash", "--no-squash", fastForward ? "--ff-only" : "--no-ff", tip];
+  let result;
+  try {
+    result = await git(repo.root, args, { timeout: HOOK_TIMEOUT_MS });
+  } catch {
+    const changes = await freshChanges(repo);
+    if (changes?.branch === repo.branch && changes.head !== repo.head && !changes.operation && !changes.conflictCount
+        && await ancestor(repo, tip, changes.head).catch(() => false)) {
+      return reply("ok", "Pull complete.", changes);
+    }
+    return unknown("pull", changes);
+  }
+  const changes = await freshChanges(repo);
+  if (result.code === 0) return reply("ok", "Pull complete.", changes);
+  return reply(changes?.conflictCount ? "conflict" : "git-error", gitError(result, "Pull failed"), changes);
+}
+
+/** Writes against the worktree/branch/HEAD the caller reviewed. A choice
+ * result carries the exact inputs for the subsequent, explicitly chosen write. */
+export async function writeRemote(repo, action, plan = {}, isCurrent = () => true) {
+  try {
+    const current = () => isCurrent() !== false;
+    if (!["fetch", "pull", "push", "publish", "push-upstream", "push-target", "review-force", "force-push"].includes(action)
+        || (plan.strategy && !["merge", "rebase"].includes(plan.strategy))) {
+      return reply("invalid", "Choose a Git remote action.");
+    }
+    const checked = await enqueueGit(gitQueueKey(repo), async () => {
+      if (!current()) return cancelled();
+      const live = await resolveRepo(repo.root);
+      if (!live || !samePath(live.root, repo.root) || !samePath(live.gitDir, repo.gitDir)) return stale();
+      if (action === "fetch") {
+        if (!(await read(live, ["remote"])).trim()) return reply("invalid", "No Git remote is configured.");
+        return { fetch: true };
+      }
+      if (!live.head || !live.branch || live.branch !== repo.branch || live.head !== repo.head) return stale();
+      const config = await remoteConfig(live);
+      if (action === "pull") {
+        if (live.bare) return reply("invalid", "Pull needs a working tree.");
+        return pull(live, plan, config, current);
+      }
+      const prepared = await pushPlan(live, action, plan, config);
+      if (prepared.code) return prepared;
+      const latest = await resolveRepo(repo.root);
+      return latest?.head === repo.head && latest.branch === repo.branch && samePath(latest.gitDir, repo.gitDir)
+        ? prepared : stale();
+    });
+    if (checked.code) return checked;
+    if (!checked.fetch) return await executePush(repo, action, plan, checked, current);
+    if (!current()) return cancelled();
+    let result;
+    try {
+      result = await git(repo.root, ["fetch"], { timeout: HOOK_TIMEOUT_MS });
+    } catch {
+      return unknown("fetch", await freshChanges(repo));
+    }
+    return result.code === 0 ? reply("ok", "Fetch complete.", await freshChanges(repo))
+      : reply("git-error", gitError(result, "Fetch failed"), await freshChanges(repo));
+  } catch (error) {
+    return reply("git-error", String(error?.message ?? error));
+  }
+}

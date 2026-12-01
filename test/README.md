@@ -6,9 +6,9 @@ mod's `herdr` import to a small host that runs `git` with `execFile`.
 From the repository root:
 
 ```sh
-node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs test/search.test.mjs test/commit-extras.test.js test/operations.test.js
-node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-refresh.test.js test/ui-cache.test.js test/ui-held.test.js test/ui-search.test.js test/ui-operations.test.js test/ui-commit.test.js
-node --test test/diff-rows.test.mjs test/cache.test.mjs
+node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs test/search.test.mjs test/commit-extras.test.js test/operations.test.js test/conflicts.test.mjs test/remote.test.js
+node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-refresh.test.js test/ui-cache.test.js test/ui-held.test.js test/ui-search.test.js test/ui-operations.test.js test/ui-commit.test.js test/ui-conflicts.test.js test/ui-remote.test.js
+node --test test/diff-rows.test.mjs test/cache.test.mjs test/conflict-blocks.test.mjs
 ```
 
 - `changes.test.mjs`: status grouping and review tokens, staged/unstaged
@@ -49,6 +49,14 @@ node --test test/diff-rows.test.mjs test/cache.test.mjs
   disabled Continue, confirmation dialogs, empty results and Skip, stale
   refusal, edit wording, independent bisect and merge controls, and stash
   attribution for conflicts without an operation.
+- `remote.test.js` uses local bare remotes to verify publish and tracking,
+  remote choice and stale branches, configured push targets, force-push
+  review and broken leases, staging during a pre-push hook, and conflicts
+  after a divergent pull.
+- `ui-remote.test.js` drives the header and dialogs through the real Git layer.
+  It covers Publish and explicit destination names, narrow-menu Fetch and
+  counts, rejected pushes and force-push review, Pull cancellation and
+  remembered choice, conflicts, and visible progress and timeout warnings.
 - `ui-held.test.js` draws every frame of a worktree, space or scope switch with delayed reads: the old graph stays until the new one has loaded, with its selection, drawer and scroll position. Also the eviction and sweep of saved graphs.
 - `ui-refresh.test.js` covers the refresh policy: event backoff, the 20 s Changes poll, tab entry, hidden windows, unhealthy and failed watches, and the rested wait before commit details.
 - `ui-file-actions.test.js` covers Changes selection, filtering, file menus,
@@ -176,10 +184,7 @@ node --test test/diff-rows.test.mjs test/cache.test.mjs
   pill is de-duplicated — staging or discarding exactly its lines, the
   discard confirmation, a dragged selection aiming the buttons at its range,
   the pills clamped a row below the header, and a leaked press-on-button not
-  swallowing the action. It also covers the header's remote actions (a failed
-  push and fetch refreshing upstream counts, and a push the host rejects
-  reported as unknown — never failed — with the conservative wording and a
-  warning toast) and following the active space: switches
+  swallowing the action. It also covers following the active space: switches
   between spaces, a file tab or other mod in focus keeping the terminal's
   repository, and a space first seen on a file tab. No Git is spawned; the
   suite runs in seconds.

@@ -4,12 +4,19 @@ import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { chmodSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { git, resolveRepo, listWorktrees, runRemote } from "../git.js";
+import { git, resolveRepo, listWorktrees } from "../git.js";
+import { writeRemote } from "../remote.js";
 import { historySnapshot } from "../history.js";
 import { readChanges } from "../changes.js";
 import { cleanup, commit, initRepo, normalized, sh, temp } from "./helpers.js";
 
 after(cleanup);
+
+async function remoteOk(root, action, plan) {
+  const result = await writeRemote(await resolveRepo(root), action, plan);
+  assert.equal(result.code, "ok", result.message);
+  return result;
+}
 
 test("a linked checkout sees worktree identity changes even when branch tips stay fixed", async () => {
   const dir = initRepo(temp("gitstave-tree-identity-"));
@@ -55,7 +62,9 @@ test("remote actions fetch, fast-forward and push using a linked worktree", asyn
   sh(origin, ["init", "-q", "--bare", "-b", "main"]);
   const source = initRepo(temp("gitstave-source-"));
   commit(source, "base", { files: { "base.txt": "base\n" } });
-  await assert.rejects(runRemote(await resolveRepo(source), "fetch"), /No Git remote/);
+  const unavailable = await writeRemote(await resolveRepo(source), "fetch");
+  assert.equal(unavailable.code, "invalid");
+  assert.match(unavailable.message, /No Git remote/);
   sh(source, ["remote", "add", "origin", origin]);
   sh(source, ["push", "-qu", "origin", "main"]);
 
@@ -76,24 +85,27 @@ test("remote actions fetch, fast-forward and push using a linked worktree", asyn
   };
 
   const incoming = commit(source, "incoming", { files: { "incoming.txt": "incoming\n" } });
-  await runRemote(await resolveRepo(source), "push");
-  await runRemote(repo, "fetch");
+  await remoteOk(source, "push");
+  await remoteOk(linked, "fetch");
   assert.deepEqual(await counts(), [0, 1]);
   assert.notEqual(sh(linked, ["rev-parse", "HEAD"]).trim(), incoming);
 
-  await runRemote(repo, "pull");
+  await remoteOk(linked, "pull");
   assert.equal(sh(linked, ["rev-parse", "HEAD"]).trim(), incoming);
   const outgoing = commit(linked, "outgoing", { files: { "outgoing.txt": "outgoing\n" } });
   assert.deepEqual(await counts(), [1, 0]);
-  await runRemote(repo, "push");
+  const publish = await writeRemote(await resolveRepo(linked), "push");
+  assert.equal(publish.code, "choose-publish");
+  await remoteOk(linked, "push-upstream", { target: publish.other });
   assert.equal(sh(origin, ["rev-parse", "main"]).trim(), outgoing);
   assert.deepEqual(await counts(), [0, 0]);
 
   sh(source, ["pull", "-q", "--ff-only"]);
   commit(source, "remote diverges", { files: { "remote.txt": "remote\n" } });
-  await runRemote(await resolveRepo(source), "push");
+  await remoteOk(source, "push");
   const local = commit(linked, "local diverges", { files: { "local.txt": "local\n" } });
-  await assert.rejects(runRemote(repo, "pull"), /fast-forward/i);
+  const pull = await writeRemote(await resolveRepo(linked), "pull");
+  assert.equal(pull.code, "choose-pull");
   assert.equal(sh(linked, ["rev-parse", "HEAD"]).trim(), local);
   assert.deepEqual(await counts(), [1, 1]);
 });
@@ -129,11 +141,9 @@ test("a slow pre-push hook gets the maximum timeout, and an unlabeled push is un
   globalThis.__gcExecCalls = [];
   globalThis.__gcExecTimeoutCap = 2_500;
   try {
-    await assert.rejects(() => runRemote(repo, "push"), (error) => {
-      assert.equal(error.code, "unknown");
-      assert.match(error.message, /may still be running/);
-      return true;
-    });
+    const result = await writeRemote(repo, "push");
+    assert.equal(result.code, "unknown");
+    assert.match(result.message, /may still be running/);
     const pushCall = globalThis.__gcExecCalls.find((call) => call.args[0] === "push");
     assert.equal(pushCall?.options?.timeout, 600_000, "the push passes the host's maximum");
     assert.notEqual(sh(origin, ["rev-parse", "main"]).trim(), sh(dir, ["rev-parse", "HEAD"]).trim(),
@@ -161,7 +171,8 @@ test("a push the host rejected that landed is reported as complete", async () =>
   const repo = await resolveRepo(dir);
   globalThis.__gcExecTimeoutCap = 8_000;
   try {
-    await runRemote(repo, "push");
+    const result = await writeRemote(repo, "push");
+    assert.equal(result.code, "ok", result.message);
     assert.equal(sh(origin, ["rev-parse", "main"]).trim(), outgoing);
     await waitHook(4000);
   } finally {

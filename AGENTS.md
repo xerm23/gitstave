@@ -18,10 +18,10 @@ Run from the repository root. The suites need different import hooks, so a bare 
 
 ```sh
 # Git-backed suites, real git in temp repositories (about 60 s)
-node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs test/search.test.mjs test/commit-extras.test.js test/operations.test.js test/conflicts.test.mjs
+node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs test/search.test.mjs test/commit-extras.test.js test/operations.test.js test/conflicts.test.mjs test/remote.test.js
 
 # UI suites, real controller and views on a stub host (about 20 s)
-node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-refresh.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-cache.test.js test/ui-held.test.js test/ui-search.test.js test/ui-operations.test.js test/ui-commit.test.js test/ui-conflicts.test.js
+node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-refresh.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-cache.test.js test/ui-held.test.js test/ui-search.test.js test/ui-operations.test.js test/ui-commit.test.js test/ui-conflicts.test.js test/ui-remote.test.js
 
 # Pure modules, no hooks
 node --test test/diff-rows.test.mjs test/cache.test.mjs test/conflict-blocks.test.mjs
@@ -58,7 +58,9 @@ herdr-app check .
 - `search.js`: flat paged commit searches over Git history, optionally scoped to selected branches.
 - `commit-extras.js`: commit permalinks, patch export and detached worktree creation.
 - `stashes.js`: the stash stack, built on `changes.js` queues and checks.
+- `remote.js` handles fetch, pull, push, publish and force push. Pull owns the Git-directory queue. Fetch and push release it after their checks. Push target resolution is shared with other callers, and a force push uses the one ref and OID in its review.
 - `watch.js`: turns folder events into changes, refs, meta and stash invalidations, sorting `worktrees/` paths so a sibling checkout's own writes wake nothing. Directory reports — a bare entry name, a bare `refs/heads` — wake nothing either: a real change always reports the file itself, and Windows flushes directory mtimes late.
+  Git configuration edits wake History and Changes so the remote header picks up changes to upstream tracking.
 
 The header comments of `history.js`, `changes.js` and `stashes.js` are the contracts for their data shapes and guarantees. Read them first and keep them in step with the code.
 

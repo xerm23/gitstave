@@ -92,7 +92,15 @@ The arrow beside **Commit** opens commit options, even when the main button is d
 
 Choosing a mode updates the main button. Press it to commit, or use the chip's **×** to clear that mode. **Skip hooks** uses Git's `--no-verify` for the commit. Modes and Skip hooks reset after a successful commit or a worktree switch. **Sign off** adds Git's `Signed-off-by` trailer and is remembered across the repository's worktrees. **Recent messages** shows up to eight messages from the current branch's first-parent history and asks before replacing a draft.
 
-Commit, the History row-menu actions and Push all wait for Git as long as the host allows — ten minutes, the maximum — because your hooks may legitimately take that long. If the host cuts one off anyway (a pre-commit or pre-push hook still running at the limit), the result is not reported as a failure: Gitstave re-reads the repository and reports what actually happened. A commit, merge or checkout that completed behind the cutoff is confirmed as done; anything it cannot prove is reported as *unknown*, worded so it stays clear that Git may still be running, with nothing retried on its own. A cut-off push is fetched and compared against the remote first, so a push that landed behind the cutoff is reported as complete rather than unknown.
+**Publish** creates or updates a branch of the same name on a remote and sets it as the upstream. If several remotes are configured, Gitstave asks which to use. A branch that tracks a differently named remote branch also offers a separate action naming that destination. A local upstream is eligible for Publish to a configured remote.
+
+If a push is rejected because the remote has commits the local branch lacks, or if the branch and upstream have diverged, **Force push…** opens a review showing the remote tip and the commits that would leave the destination branch. Git verifies that exact tip before accepting the force push.
+
+**Pull** fast-forwards when possible. For divergent branches, choose **Merge**, **Rebase** or **Cancel**. Gitstave highlights the last choice for that repository. If Git stops on conflicts, Changes shows what to resolve.
+
+Remote actions show a spinner and elapsed time. Fetch and push allow staging to continue in the same worktree. Pull holds the worktree's write queue through integration.
+
+Commit, the History row-menu actions and remote actions wait for Git as long as the host allows, up to ten minutes, so hooks have time to finish. After a host timeout, Gitstave re-reads the repository and confirms the results it can verify. For a push, it fetches and checks the exact destination. Other outcomes are marked *unknown* because Git may still be running. Gitstave leaves any retry to you.
 
 ## Theme
 

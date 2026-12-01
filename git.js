@@ -10,7 +10,7 @@ export const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", 
 
 // The host's exec timeout maximum (10 minutes), shared by every Git command
 // that can run the person's hooks: commit and the commit actions (changes.js),
-// and push through its pre-push hook (runRemote below). A hook may take
+// and push through its pre-push hook (remote.js). A hook may take
 // minutes by design, so the default 30 s would cut a healthy command in half;
 // what a rejection at this cap means is decided by the caller that owns the
 // write, never reported as a plain failure.
@@ -34,53 +34,6 @@ export function gitError(result, fallback = "git failed") {
   const lines = (result?.stderr || result?.stdout || "").split(/\r?\n/)
     .map((line) => line.trimEnd()).filter((line) => line && !line.startsWith("hint:"));
   return lines.slice(-6).join("\n") || `${fallback} (exit ${result?.code ?? "?"})`;
-}
-
-/** Runs a remote action using the active worktree's Git configuration.
- *   Throws on failure. A command the host rejects — a timeout, most likely a
- *  slow pre-push hook — is not a failure: a push is fetched and compared
- *  first, and what cannot be shown to have landed is thrown as an Error with
- *  code "unknown", its message worded for the possibility that Git may still
- *  be running, so no caller retries it by itself. */
-export async function runRemote(repo, action) {
-  if (action !== "fetch" && action !== "pull" && action !== "push") {
-    throw new Error("Unknown Git remote action.");
-  }
-  if (action === "fetch") {
-    const remotes = await git(repo.root, ["remote"]);
-    if (remotes.code !== 0) throw new Error(gitError(remotes));
-    if (!remotes.stdout.trim()) throw new Error("No Git remote is configured.");
-  }
-  const args = action === "pull" ? ["pull", "--ff-only", "--no-rebase", "--no-autostash"] : [action];
-  let result;
-  try {
-    // Push runs pre-push hooks, so the host's maximum timeout applies.
-    result = await git(repo.root, args, { timeout: HOOK_TIMEOUT_MS });
-  } catch {
-    return remoteUnknown(repo, action);
-  }
-  if (result.code !== 0) throw new Error(gitError(result, `git ${action} failed`));
-}
-
-// A remote action the host rejected: the command may have completed behind
-// the rejection and Git may still be running, so the repository decides what
-// is reported. A push is fetched and compared against its upstream — landed
-// is landed — and everything else, including a fetch or pull that was cut
-// off and a comparison that could not be made, is thrown as "unknown".
-async function remoteUnknown(repo, action) {
-  if (action === "push") {
-    try {
-      const fetch = await git(repo.root, ["fetch"]);
-      if (fetch.code === 0) {
-        const compare = await git(repo.root, ["rev-parse", "HEAD", "@{upstream}"]);
-        const ids = compare.stdout.trim().split(/\r?\n/);
-        if (compare.code === 0 && ids.length === 2 && ids[0] === ids[1]) return;
-      }
-    } catch { /* the comparison could not be made */ }
-  }
-  const unknown = new Error(`Git may still be running; the ${action} result is unknown.`);
-  unknown.code = "unknown";
-  throw unknown;
 }
 
 const objectId = (s) => typeof s === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(s) && !/^0+$/.test(s);

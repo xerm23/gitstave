@@ -35,7 +35,8 @@ const GIT_NOISE = /^(objects|lfs|logs|hooks|modules)(\/|$)/i;
 const REF = /^(HEAD|packed-refs|refs\/.+)/i;
 const REF_FOLDER = /^refs\/(heads|remotes|tags)$/i;
 const OPERATION = /^(MERGE_HEAD|CHERRY_PICK_HEAD|REVERT_HEAD|BISECT_LOG|sequencer\/|rebase-merge\/|rebase-apply\/)/i;
-const META = /^(config$|HEAD$|packed-refs$)/i;
+const META = /^(HEAD|packed-refs)$/i;
+const CONFIG = /^config(?:\.worktree)?(?:\.lock)?$/i;
 // Another checkout's administrative folder below the common directory. Its
 // identity files (gitdir, locked) and its HEAD are this repository's refs and
 // meta; the rest inside — an index write, its logs, an operation file — is
@@ -136,6 +137,9 @@ export class WatchManager {
         continue;
       }
       if (GIT_NOISE.test(rel)) continue;
+      // Upstream and push configuration can change with no ref movement.
+      // The refs refresh reads the header's tracking data and the worktree list.
+      if (CONFIG.test(rel)) { refs = meta = true; continue; }
       if (rel === "index" || rel === "info/exclude" || OPERATION.test(rel)) { index = true; continue; }
       if (REF_FOLDER.test(rel)) continue;
       if (REF.test(rel)) { refs = true; meta = meta || META.test(rel); continue; }

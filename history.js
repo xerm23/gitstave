@@ -29,7 +29,8 @@
 //     "current" (HEAD only). options.pageSize (default 100, max 1000).
 //     Never null: an unborn repository returns an empty snapshot.
 //     options.known: a v2 signature. Refs, HEAD and the worktree list are read
-//     in parallel. A match returns { unchanged: true, head, branch, signature,
+//     in parallel. The ref read also reports the current branch's upstream
+//     { short, remote, ref } if configured. A match returns { unchanged: true, head, branch, signature,
 //     worktrees } with no tips and no log.
 //     options.count: commits for the first log call only, clamped to
 //     [pageSize, 2000]; hasMore/nextOffset/nextLanes describe that many, and
@@ -211,13 +212,15 @@ export function sortRefs(refs) {
 }
 
 async function readRefs(root) {
-  const format = "%(refname)%00%(objectname)%00%(objecttype)%00%(*objectname)%00%(*objecttype)%00%(symref)";
+  const format = "%(refname)%00%(objectname)%00%(objecttype)%00%(*objectname)%00%(*objecttype)%00%(symref)"
+    + "%00%(upstream:short)%00%(upstream:remotename)%00%(upstream:remoteref)";
   const result = await git(root, [...READ, "for-each-ref", `--format=${format}`, "refs/heads", "refs/tags", "refs/remotes"]);
   if (result.code !== 0) throw new Error(gitError(result, "git for-each-ref failed"));
   const refs = [];
+  const tracking = new Map();
   for (const line of result.stdout.split(/\r?\n/)) {
     if (!line) continue;
-    const [name, sha, type, peeled, peeledType, symref] = line.split("\0");
+    const [name, sha, type, peeled, peeledType, symref, short, remote, ref] = line.split("\0");
     if (!name || symref) continue; // refs/remotes/<remote>/HEAD is a symbolic alias
     let kind, label;
     if (name.startsWith("refs/heads/")) { kind = "branch"; label = name.slice(11); }
@@ -229,8 +232,9 @@ async function readRefs(root) {
     const commitType = peeled ? peeledType : type;
     if (commitType !== "commit" || !objectId(commit)) continue;
     refs.push({ name: label, kind, sha: commit, head: false });
+    if (kind === "branch" && short) tracking.set(label, { short, remote, ref });
   }
-  return refs;
+  return { refs, tracking };
 }
 
 // Passing thousands of tag tips would overflow the command line. All tags on a
@@ -377,8 +381,9 @@ export async function historySnapshot(repo, scope, options = {}) {
   if (scope !== "all" && scope !== "current") throw new Error('history scope must be "all" or "current"');
   const root = repo?.root;
   if (!root) throw new Error("historySnapshot needs a resolved repository");
-  const [refs, headInfo, worktrees] = await Promise.all([readRefs(root), readHead(root), listWorktrees(root)]);
+  const [{ refs, tracking }, headInfo, worktrees] = await Promise.all([readRefs(root), readHead(root), listWorktrees(root)]);
   const { head, branch } = headInfo;
+  const upstream = tracking.get(branch);
   for (const ref of refs) if (ref.kind === "branch" && ref.name === branch) ref.head = true;
   if (!branch && head) refs.push({ name: "HEAD", kind: "detached", sha: head, head: true });
 
@@ -386,7 +391,7 @@ export async function historySnapshot(repo, scope, options = {}) {
   const worktreeKey = JSON.stringify(worktrees.map((wt) => [wt.path, wt.head, wt.branch, wt.locked, wt.prunable, wt.detached, wt.bare]));
   const signature = ["v2", scope, branch ?? "", head ?? "", refKey, worktreeKey].join("\0");
   if (typeof options?.known === "string" && options.known === signature) {
-    return { unchanged: true, head, branch, signature, worktrees };
+    return { unchanged: true, head, branch, signature, worktrees, ...(upstream && { upstream }) };
   }
 
   const detached = scope === "all" ? worktrees.filter((wt) => wt.detached && wt.head) : [];
@@ -407,7 +412,7 @@ export async function historySnapshot(repo, scope, options = {}) {
   const detachedHeads = new Set(detached.map((wt) => wt.head));
   const snapshot = {
     scope, root: asPath(root), commonDir: asPath(repo.commonDir),
-    head, branch, refs, worktrees,
+    head, branch, refs, worktrees, ...(upstream && { upstream }),
     tips: fixedTips,
     ignoreMissing: fixedTips.some((tip) => detachedHeads.has(tip)),
     signature,

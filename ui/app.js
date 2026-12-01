@@ -13,7 +13,8 @@ import {
 } from "../history.js";
 import { readChanges, changeDiff, writeChanges, writeDiffLines, writeCommitAction, writeOperation, writeRestoreFile, worktreeState, headCommitMessage, recentCommitMessages, restoreFileState } from "../changes.js";
 import { listStashes, createStash, applyStash, dropStash, stashRestriction, stashFiles, stashFileDiff } from "../stashes.js";
-import { runRemote, samePath as sameWorktreePath } from "../git.js";
+import { samePath as sameWorktreePath } from "../git.js";
+import { writeRemote } from "../remote.js";
 import { searchCommits } from "../search.js";
 import { remoteCommitUrl, saveCommitPatch, createWorktreeAt } from "../commit-extras.js";
 import { openWithDefault, openWebUrl, revealPaths, externalDiff } from "./outside.js";
@@ -33,6 +34,7 @@ import { renderChanges, DIFF_ROW, DIFF_BUTTON_RIGHT, DIFF_BUTTON_GAP, DIFF_BUTTO
 import { canSkipOperation, operationDialog } from "./operations-view.js";
 import { ConflictWorkspace, conflictLockReason } from "./conflict-workspace.js";
 import { conflictConfirmation, conflictPrompt, conflictView } from "./conflict-view.js";
+import { pullPreference, remoteDialog, remoteProgress } from "./remote-view.js";
 import { amendBlock, commitBlock, commitButtonState, commitSignOff, FOOTER_HEIGHT, rememberCommitSignOff, renderCommitMenu, renderRecentAsk } from "./commit-menu.js";
 import { renderStashes } from "./stashes-view.js";
 import { renderFileHistory } from "./file-history-view.js";
@@ -360,6 +362,9 @@ export default class Gitstave extends View {
     this.diffSelect = null;
     this.discardAsk = null;
     this.operationAsk = null;
+    this.remoteAsk = null;
+    this.remoteRejected = null;
+    this.remoteTracking = null;
     this.operationEmpty = false;
     this.stashConflict = null;
     this.diffScrollSeen = null;
@@ -516,6 +521,7 @@ export default class Gitstave extends View {
       this.conflict.sync(cx);
       this.pumpDeco(cx);
       this.watchVisibility(cx);
+      this.tickRemote(cx);
       this.poll(cx);
       sweepStorage();
     });
@@ -578,6 +584,9 @@ export default class Gitstave extends View {
     this.historyBusy = false; this.historyAgain = false; this.historyAgainNow = false; this.historySeq++;
     this.changesBusy = false; this.changesAgain = false; this.changesAgainDirty = false; this.changesAgainNow = false; this.changesSeq++;
     this.operationAsk = null;
+    this.remoteAsk = null;
+    this.remoteRejected = null;
+    this.remoteTracking = null;
     this.operationEmpty = false;
     this.stashConflict = null;
     this.moreBusy = false; this.loadingMore = false; this.moreAsked = null; this.moreWanted = false; this.moreFailedAt = 0;
@@ -1016,6 +1025,11 @@ export default class Gitstave extends View {
           : this.heldFrom(repo) ? { count: held.history.commits.length } : undefined);
       if (this.historySeq !== seq || !this.current(gen, root) || this.scope !== scope) return;
       if (this.worktreesSeq === worktreesSeq) changed = this.loadWorktrees(cx, snapshot.worktrees);
+      const tracking = { branch: snapshot.branch, upstream: snapshot.upstream };
+      if (JSON.stringify(this.remoteTracking) !== JSON.stringify(tracking)) {
+        this.remoteTracking = tracking;
+        changed = true;
+      }
       if (this.repo && (this.repo.head !== snapshot.head || this.repo.branch !== snapshot.branch)) {
         this.repo = { ...this.repo, head: snapshot.head, branch: snapshot.branch, detached: Boolean(snapshot.head && !snapshot.branch) };
         rememberRepo(root, this.repo);
@@ -4912,56 +4926,101 @@ export default class Gitstave extends View {
   remoteDisabled(action) {
     if (this.conflict.locked()) return true;
     const repo = this.repo;
-    if (!repo || this.closed || !this.validated || this.remoteBusy || this.writing) return true;
+    if (!repo || this.closed || !this.validated || this.remoteBusy || this.remoteAsk || this.writing) return true;
     if (action === "fetch") return false;
-    if (!repo.branch) return true;
-    if (action === "push") return !repo.head;
-    return repo.bare || Boolean(this.changes.operation || this.changes.conflictCount);
+    if (!repo.branch || !repo.head) return true;
+    return action === "pull" && (repo.bare || Boolean(this.changes.operation || this.changes.conflictCount));
   }
 
-  performRemote(cx, action) {
+  publishShown() {
+    const branch = this.repo?.branch;
+    const { upstream } = this.changes.branch === branch ? this.changes : {};
+    const tracking = this.remoteTracking?.branch === branch ? this.remoteTracking?.upstream : null;
+    if (tracking && (!upstream || upstream === tracking.short)) {
+      return !tracking.remote || tracking.remote === "." || tracking.ref !== `refs/heads/${branch}`;
+    }
+    return !upstream || upstream.indexOf("/") < 0 || upstream.slice(upstream.indexOf("/") + 1) !== branch;
+  }
+
+  rejectedRemote() {
+    const rejected = this.remoteRejected;
+    return rejected && this.current(rejected.gen, rejected.repo.root)
+      && rejected.repo.head === this.repo.head && rejected.repo.branch === this.repo.branch ? rejected : null;
+  }
+
+  forceShown() {
+    const branch = this.repo?.branch;
+    const tracking = this.remoteTracking?.branch === branch ? this.remoteTracking?.upstream : null;
+    const remote = tracking ? tracking.remote && tracking.remote !== "." : this.changes.upstream?.includes("/");
+    return Boolean(this.rejectedRemote() || (remote && this.changes.branch === branch
+      && this.changes.ahead > 0 && this.changes.behind > 0));
+  }
+
+  tickRemote(cx) {
+    const busy = this.remoteBusy;
+    if (!busy || this.hidden() || !this.current(busy.gen, busy.repo.root)) return;
+    const pane = props()?.pane;
+    if (pane) {
+      const tab = panes().find((item) => item.pane === pane)?.tab;
+      const active = spaces().find((space) => space.active)?.tabs?.find((item) => item.active)?.id;
+      if (active && tab && active !== tab) return;
+    }
+    const now = Date.now();
+    if (now - busy.lastTick < 1000) return;
+    busy.lastTick = now;
+    cx.notify();
+  }
+
+  chooseRemote(cx, ask, action, plan) {
+    if (this.remoteAsk !== ask) return;
+    this.remoteAsk = null;
+    this.handle.focus();
+    if (action && this.current(ask.gen, ask.repo.root)) {
+      if (plan.strategy && !this.writing) pullPreference(ask.repo, plan.strategy);
+      this.performRemote(cx, action, plan, ask.repo);
+    }
+    cx.notify();
+  }
+
+  performRemote(cx, action, plan = {}, reviewed = this.repo) {
     if (this.remoteDisabled(action) || this.syncSpace(cx)) return;
-    const repo = this.repo, gen = this.gen;
-    const { label } = REMOTE_ACTIONS[action];
+    const repo = reviewed, gen = this.gen;
+    const label = action === "review-force" ? "Reviewing force push"
+      : action === "force-push" ? "Force pushing"
+      : action === "publish" || (action === "push" && this.publishShown()) ? "Publishing"
+      : action === "fetch" ? "Fetching" : action === "pull" ? "Pulling" : "Pushing";
+    const started = Date.now();
+    const busy = { action, label, repo, gen, started, lastTick: started };
+    const current = () => this.current(gen, repo.root);
     this.remoteOpen = false;
-    this.remoteBusy = action;
+    this.worktreesOpen = false;
+    this.remoteBusy = busy;
     this.lastMessage = null;
     cx.notify();
 
-    // Preserve the order of remote actions and edits to this worktree.
-    const prior = this.writeQueues.get(repo.root) ?? Promise.resolve();
-    const task = prior.then(() => {
-      if (this.canWriteWorktree(gen, repo.root)) return runRemote(repo, action);
-    });
-    const tail = task.catch(() => {});
-    this.writeQueues.set(repo.root, tail);
     cx.spawn(async (cx) => {
-      let error = null;
-      let unknown = false;
-      try { await task; }
-      catch (e) {
-        error = String(e?.message ?? e);
-        unknown = e?.code === "unknown";
-      }
-      if (this.writeQueues.get(repo.root) === tail) this.writeQueues.delete(repo.root);
-      this.remoteBusy = null;
+      const result = await writeRemote(repo, action, plan, () => this.canWriteWorktree(gen, repo.root));
+      if (this.remoteBusy === busy) this.remoteBusy = null;
       if (this.closed) return;
-      if (this.current(gen, repo.root)) {
-        if (unknown) {
-          // The command was cut off by the host, not refused by Git: it may
-          // have completed and Git may still be running, so nothing is said
-          // about failure and the wording is left conservative.
-          this.lastMessage = error;
-          notify({ title: `Gitstave · ${label} result unknown`, body: error, level: "warning" });
-        } else if (error) {
-          this.lastMessage = `${label} failed. ${error}`;
-          notify({ title: `Gitstave · ${label} failed`, body: error, level: "error" });
+      if (current()) {
+        if (result.code.startsWith("choose-") || result.code.startsWith("confirm-")) {
+          this.remoteAsk = { ...result, repo, gen };
+          this.handle.focus();
         } else {
-          this.lastMessage = `${label} complete.`;
+          if (result.code === "rejected") this.remoteRejected = { ...result, repo, gen };
+          else if (result.ok && !["pull", "fetch"].includes(action)) this.remoteRejected = null;
+          this.lastMessage = result.message;
+          if (result.code === "conflict" && result.changes) {
+            this.setView("changes", cx);
+            this.applyConflictResult(result.changes, cx);
+          } else if (!result.ok && result.code !== "cancelled") {
+            notify({ title: result.code === "unknown" ? "Gitstave · Remote result unknown" : "Gitstave · Remote action",
+              body: result.message, level: result.code === "unknown" ? "warning" : "error" });
+          }
         }
       }
-      // Fetch and push can also update refs shared with a sibling worktree.
-      if (this.validated && this.repo &&
+      // A fetch or push can move refs shared with a sibling checkout.
+      if (action !== "review-force" && this.validated && this.repo &&
         (samePath(this.repo.root, repo.root) || (repo.commonDir && samePath(this.repo.commonDir, repo.commonDir)))) {
         this.refreshAll(cx);
       }
@@ -5171,6 +5230,7 @@ export default class Gitstave extends View {
       .when(Boolean(this.restoreAsk), (e) => e.child(this.restoreAskDialog(t)))
       .when(Boolean(this.worktreeAsk), (e) => e.child(this.worktreeAskDialog(t)))
       .when(Boolean(this.recentCommitAsk), (e) => e.child(renderRecentAsk(this, t)))
+      .when(Boolean(this.remoteAsk), (e) => e.child(remoteDialog(this, t)))
       .when(Boolean(this.operationAsk), (e) => e.child(operationDialog(this, t)))
       .when(Boolean(this.conflict.ask), (e) => e.child(conflictConfirmation(this, t)))
       .when(Boolean(this.conflict.prompt), (e) => e.child(conflictPrompt(this, t)));
@@ -5396,9 +5456,16 @@ export default class Gitstave extends View {
   remoteButtons(t) {
     return h_flex().gap(4).flex_none().items_center()
       .children(Object.entries(REMOTE_ACTIONS).map(([action, { label, glyph }]) =>
-        actionButton(`gc-${action}`, label, (cx) => this.performRemote(cx, action), t, {
-          glyph, compact: this.narrow, disabled: this.remoteDisabled(action), active: this.remoteBusy === action,
-        })));
+        actionButton(`gc-${action}`, action === "push" && this.publishShown() ? "Publish" : label,
+          (cx) => this.performRemote(cx, action), t, {
+            glyph, compact: this.narrow, disabled: this.remoteDisabled(action), active: this.remoteBusy?.action === action,
+          })))
+      .when(this.forceShown(), (e) => e.child(actionButton("gc-force-push", "Force push…", (cx) => {
+        const rejected = this.rejectedRemote();
+        this.performRemote(cx, "review-force", rejected ? {
+          target: rejected.target, upstream: rejected.upstream, publish: rejected.publish, remote: rejected.remote,
+        } : { upstream: true });
+      }, t, { compact: this.narrow, disabled: this.remoteDisabled("review-force") })));
   }
 
   worktreeMenu(t, cx) {
@@ -5467,7 +5534,8 @@ export default class Gitstave extends View {
       .when(staged > 0, (e) => e.child(div().text_color(t.ansi2).child(`${staged} staged`)))
       .when(!this.validated, (e) => e.child(div().text_color(t.blocked).child(this.metrics.firstCached !== null ? "cached · validating" : "validating")))
       .when(this.writing, (e) => e.child(div().text_color(t.accent).child("writing…")))
-      .when(Boolean(this.remoteBusy), (e) => e.child(div().text_color(t.accent).child(`${REMOTE_ACTIONS[this.remoteBusy].label}ing…`)))
+      .when(Boolean(this.remoteBusy && this.current(this.remoteBusy.gen, this.remoteBusy.repo.root)),
+        (e) => e.child(remoteProgress(this.remoteBusy, t)))
       .when(Boolean(this.lastMessage), (e) => e.child(div().max_w(this.narrow ? 140 : 300).truncate().text_color(t.muted)
         .cursor_pointer().hover((s) => s.bg(t.hover))
         .on_click((_e, cx) => {
@@ -5492,6 +5560,11 @@ export default class Gitstave extends View {
         if (this.conflict.prompt) this.conflict.choose("later", cx);
         else this.conflict.confirm(false, cx);
       }
+      cx.stop_propagation();
+      return;
+    }
+    if (this.remoteAsk) {
+      if (key === "escape") this.chooseRemote(cx, this.remoteAsk);
       cx.stop_propagation();
       return;
     }
