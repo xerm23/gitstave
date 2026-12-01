@@ -7,7 +7,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import {
-  cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync,
+  chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -46,7 +46,7 @@ export function run(command, args, options = {}) {
 }
 `);
 
-const { readChanges, writeChanges, worktreeState, headCommitMessage, ignoreRule } =
+const { readChanges, writeChanges, worktreeState, headCommitMessage, recentCommitMessages, ignoreRule } =
   await import(pathToFileURL(join(harness, "changes.js")).href);
 
 const fixtures = mkdtempSync(join(tmpdir(), "gc-actions-fixtures-"));
@@ -386,4 +386,125 @@ test("worktreeState digests the working copies, with null for a missing file", a
   assert.equal(state["a.txt"], run(dir, "hash-object", "--no-filters", "--", "a.txt").trim());
   assert.equal(state["b.txt"], run(dir, "hash-object", "--no-filters", "--", "b.txt").trim());
   assert.equal(state["missing.txt"], null);
+});
+
+test("Commit all stages the reviewed tracked and untracked paths and leaves later paths alone", async () => {
+  const dir = newRepo("commit-all");
+  write(dir, "base.txt", "partly staged\n");
+  run(dir, "add", "--", "base.txt");
+  write(dir, "base.txt", "final content\n");
+  write(dir, "new[1].txt", "untracked\n");
+  const repo = repoOf(dir);
+  const before = await readChanges(repo);
+  write(dir, "later.txt", "later\n");
+  const later = await readChanges(repo);
+  const [result, competing] = await Promise.all([
+    writeChanges(repo, before.review, "commit", before.groups.unstaged, "all reviewed", null, { all: true }),
+    writeChanges(repo, later.review, "stage", ["unstaged:later.txt"]),
+  ]);
+  assert.equal(result.ok, true, result.message);
+  assert.equal(competing.code, "stale");
+  assert.equal(run(dir, "show", "HEAD:base.txt").trim(), "final content");
+  assert.equal(run(dir, "show", "HEAD:new[1].txt").trim(), "untracked");
+  assert.equal(run(dir, "status", "--porcelain").trim(), "?? later.txt");
+});
+
+test("a failing hook on Commit all leaves the captured files staged and reports it", async () => {
+  const dir = newRepo("commit-all-hook");
+  write(dir, "base.txt", "changed\n");
+  write(dir, "new.txt", "new\n");
+  write(dir, ".git/hooks/pre-commit", "#!/bin/sh\necho rejected >&2\nexit 1\n");
+  chmodSync(join(dir, ".git/hooks/pre-commit"), 0o755);
+  const repo = repoOf(dir);
+  const before = await readChanges(repo);
+  const result = await writeChanges(repo, before.review, "commit", before.groups.unstaged, "hook fails", null, { all: true });
+  assert.equal(result.code, "commit-failed");
+  assert.match(result.message, /rejected/);
+  assert.match(result.message, /files remain staged/i);
+  assert.equal(result.changes.stagedCount, 2);
+  assert.equal(run(dir, "rev-parse", "HEAD").trim(), repo.head);
+});
+
+test("Commit all refuses when a reviewed unstaged row has gone away", async () => {
+  const dir = newRepo("commit-all-stale");
+  write(dir, "one.txt", "one\n");
+  write(dir, "two.txt", "two\n");
+  const repo = repoOf(dir);
+  const before = await readChanges(repo);
+  rmSync(join(dir, "one.txt"));
+  const result = await writeChanges(repo, before.review, "commit", before.groups.unstaged, "stale", null, { all: true });
+  assert.equal(result.code, "stale");
+  assert.equal(run(dir, "status", "--porcelain").trim(), "?? two.txt");
+});
+
+test("Commit all refuses when a reviewed path would stage a new directory's contents", async () => {
+  const dir = newRepo("commit-all-directory");
+  rmSync(join(dir, "base.txt"));
+  const repo = repoOf(dir);
+  const before = await readChanges(repo);
+  write(dir, "base.txt/new.txt", "new\n");
+  const result = await writeChanges(repo, before.review, "commit", before.groups.unstaged, "stale", null, { all: true });
+  assert.equal(result.code, "stale");
+  assert.equal(run(dir, "diff", "--cached", "--name-only"), "");
+  const reviewed = await readChanges(repo);
+  const retried = await writeChanges(repo, reviewed.review, "commit", reviewed.groups.unstaged, "directory replacement", null, { all: true });
+  assert.equal(retried.ok, true, retried.message);
+  assert.equal(run(dir, "show", "HEAD:base.txt/new.txt").trim(), "new");
+});
+
+test("Commit all writes a literal path list for a large set of reviewed files", async () => {
+  const dir = newRepo("commit-all-large");
+  const paths = Array.from({ length: 100 }, (_, i) => `${i}[${"x".repeat(70)}].txt`);
+  for (const path of paths) write(dir, path, "new\n");
+  const repo = repoOf(dir);
+  const before = await readChanges(repo);
+  const result = await writeChanges(repo, before.review, "commit", before.groups.unstaged, "large commit", null, { all: true });
+  assert.equal(result.ok, true, result.message);
+  assert.equal(run(dir, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").trim().split(/\r?\n/).length, paths.length);
+  assert.equal(run(dir, "status", "--porcelain"), "");
+});
+
+test("Skip hooks bypasses the pre-commit hook for one write", async () => {
+  const dir = newRepo("skip-hooks");
+  write(dir, ".git/hooks/pre-commit", "#!/bin/sh\necho rejected >&2\nexit 1\n");
+  chmodSync(join(dir, ".git/hooks/pre-commit"), 0o755);
+  const repo = repoOf(dir);
+  write(dir, "one.txt", "one\n");
+  run(dir, "add", "--", "one.txt");
+  let before = await readChanges(repo);
+  const skipped = await writeChanges(repo, before.review, "commit", [], "skip once", null, { skipHooks: true });
+  assert.equal(skipped.ok, true, skipped.message);
+  write(dir, "two.txt", "two\n");
+  run(dir, "add", "--", "two.txt");
+  before = await readChanges(repo);
+  const normal = await writeChanges(repo, before.review, "commit", [], "run hooks");
+  assert.equal(normal.code, "commit-failed");
+  assert.match(normal.message, /rejected/);
+});
+
+test("Sign off adds Git's Signed-off-by trailer", async () => {
+  const dir = newRepo("signoff");
+  write(dir, "one.txt", "one\n");
+  run(dir, "add", "--", "one.txt");
+  const repo = repoOf(dir);
+  const before = await readChanges(repo);
+  const result = await writeChanges(repo, before.review, "commit", [], "signed message", null, { signOff: true });
+  assert.equal(result.ok, true, result.message);
+  assert.match(run(dir, "log", "-1", "--format=%B"), /Signed-off-by: Actions Test <actions@example.com>/);
+});
+
+test("Recent messages reads subjects and bodies from the captured first-parent history", async () => {
+  const dir = newRepo("recent-messages");
+  run(dir, "switch", "-qc", "side");
+  run(dir, "commit", "--allow-empty", "-qm", "side message");
+  run(dir, "switch", "-q", "main");
+  run(dir, "commit", "--allow-empty", "-qm", "main message", "-m", "main body");
+  run(dir, "merge", "-q", "--no-ff", "-m", "merge subject", "side");
+  const captured = repoOf(dir);
+  run(dir, "commit", "--allow-empty", "-qm", "later message");
+  assert.deepEqual(await recentCommitMessages(captured), [
+    { subject: "merge subject", body: "" },
+    { subject: "main message", body: "main body" },
+    { subject: "base", body: "" },
+  ]);
 });

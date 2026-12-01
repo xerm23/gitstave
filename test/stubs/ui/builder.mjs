@@ -27,6 +27,7 @@ export class El {
   w(value) { return this.set("w", value); }
   min_w(value) { return this.set("min_w", value); }
   h(value) { return this.set("h", value); }
+  opacity(value) { return this.set("opacity", value); }
   max_h(value) { return this.set("max_h", value); }
   size(...args) { return this.set("size", args); }
   child(c) { if (c !== undefined && c !== null) this._children.push(c); return this.self(); }

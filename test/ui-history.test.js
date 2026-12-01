@@ -483,7 +483,7 @@ test("worktree chips replace matching branch chips, sort first, and show their p
     assert.deepEqual(refs().map(label).slice(0, 2), ["main", "patch"]);
     assert.equal(refs().filter((node) => label(node) === "patch").length, 1);
     assert.match(worktreeChip()._children[0].attrs.path, /folder\.svg$/);
-    assert.ok(worktreeChip().calls.includes("opacity"));
+    assert.equal(worktreeChip().attrs.opacity, 0.55);
     assert.equal(worktreeChip().calls.includes("font_semibold"), false);
     client.repo = { ...client.repo, root: "//?/d:/FIXTURE/TOPIC" };
     assert.ok(worktreeChip().calls.includes("font_semibold"), "the painted root decides the active chip");

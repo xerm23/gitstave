@@ -7,7 +7,7 @@ From the repository root:
 
 ```sh
 node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs test/search.test.mjs test/commit-extras.test.js test/operations.test.js
-node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-refresh.test.js test/ui-cache.test.js test/ui-held.test.js test/ui-search.test.js test/ui-operations.test.js
+node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-refresh.test.js test/ui-cache.test.js test/ui-held.test.js test/ui-search.test.js test/ui-operations.test.js test/ui-commit.test.js
 node --test test/diff-rows.test.mjs test/cache.test.mjs
 ```
 
@@ -34,7 +34,9 @@ node --test test/diff-rows.test.mjs test/cache.test.mjs
   and its first command names the operation, an unreadable one still blocking
   commits as "a cherry-pick or revert".
 - `actions.test.mjs` and `stashes.test.mjs` exercise Changes actions and stash
-  operations in disposable Git repositories.
+  operations in disposable Git repositories. The Changes checks include
+  Amend, Skip hooks, Sign off, and Commit all's reviewed paths, queue, and
+  staged files after hook failure.
 - `operations.test.js` drives Continue, Skip and Abort with a failing inherited
   editor across merge, both rebase backends, cherry-pick, revert and am. It also
   covers later rebase conflicts, aborting during a replayed merge, empty picks
@@ -51,6 +53,11 @@ node --test test/diff-rows.test.mjs test/cache.test.mjs
 - `ui-refresh.test.js` covers the refresh policy: event backoff, the 20 s Changes poll, tab entry, hidden windows, unhealthy and failed watches, and the rested wait before commit details.
 - `ui-file-actions.test.js` covers Changes selection, filtering, file menus,
   amend, and the Stashes tab.
+- `ui-commit.test.js` runs the split commit menu through the real controller,
+  views and disposable Git repositories. It covers the disabled main
+  button, Amend prefill and upstream warning, Commit all's visible scope
+  and untracked count, removable chips, mode resets, repository-local
+  Sign off, and Recent messages with confirmation for draft replacement.
 - `commit-actions.test.js`: the History row menu's writes through
   writeCommitAction(), each in its own disposable repository: branch and tag
   creation (with Git's duplicate-name error and ref-name validation), merge

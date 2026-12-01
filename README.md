@@ -82,6 +82,10 @@ Press and drag over the rows to select a range instead: the buttons then act on 
 
 ## Commits, hooks and remote actions
 
+The arrow beside **Commit** opens commit options, even when the main button is disabled. **Amend last commit** fills an empty form from HEAD and warns when HEAD is already on the upstream. **Commit all changes** stages the unstaged rows shown in Changes and commits them together with the index. The menu counts the included files and shows how many are untracked. If a hook rejects the commit, the files remain staged.
+
+Choosing a mode updates the main button. Press it to commit, or use the chip's **×** to clear that mode. **Skip hooks** uses Git's `--no-verify` for the commit. Modes and Skip hooks reset after a successful commit or a worktree switch. **Sign off** adds Git's `Signed-off-by` trailer and is remembered across the repository's worktrees. **Recent messages** shows up to eight messages from the current branch's first-parent history and asks before replacing a draft.
+
 Commit, the History row-menu actions and Push all wait for Git as long as the host allows — ten minutes, the maximum — because your hooks may legitimately take that long. If the host cuts one off anyway (a pre-commit or pre-push hook still running at the limit), the result is not reported as a failure: Gitstave re-reads the repository and reports what actually happened. A commit, merge or checkout that completed behind the cutoff is confirmed as done; anything it cannot prove is reported as *unknown*, worded so it stays clear that Git may still be running, with nothing retried on its own. A cut-off push is fetched and compared against the remote first, so a push that landed behind the cutoff is reported as complete rather than unknown.
 
 ## Theme

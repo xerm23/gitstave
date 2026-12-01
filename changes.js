@@ -18,6 +18,7 @@
 //     detached: boolean,
 //     unborn: boolean,              // no commit yet
 //     upstream: string | null,
+//     upstreamKnown: boolean,      // Git could compare HEAD with the upstream
 //     ahead: number, behind: number,
 //     entries: Entry[],             // every row, in Git's status order
 //     groups: { unstaged: Entry[], staged: Entry[], conflicts: Entry[] },
@@ -136,8 +137,10 @@
 //   uses `git reset HEAD -- <paths>` (index only) or, before the first commit,
 //   `git rm --cached` so the working file survives.
 // - Commit refuses while a merge/rebase/cherry-pick/revert/am is in progress or
-//   while conflicts remain, and runs plain `git commit -m`, leaving hooks and
-//   signing exactly as configured. It and the commit actions below pass the
+//   while conflicts remain. Commit all stages the reviewed unstaged paths
+//   on the same queue, then commits the index. A failed commit leaves the
+//   files staged. Commit can pass --no-verify and --signoff on request.
+//   It and the commit actions below pass the
 //   host's maximum timeout (HOOK_TIMEOUT_MS in git.js), since a hook may take
 //   minutes by design. With opts.amend it appends `--amend`
 //   instead: the message always comes from the form (no editor), the tree is
@@ -154,12 +157,10 @@
 //   paths a nested ignore file keeps visible after the write.
 import { git, HOOK_TIMEOUT_MS } from "./git.js";
 import { appHome, readTextFile } from "herdr";
-// The one filesystem touch in this layer: the rebuilt patch has to reach
-// `git apply` as a file, since Herdr's exec takes no stdin. The host's
-// filesystem sandbox grants exactly one write root for it — the mod's own
-// `.patches` directory, `capabilities.fs.write` in gpui-shell.json — so the
-// file is written there under a unique name and unlinked right after the
-// apply, in a finally so a failed Git call leaves nothing behind.
+// Hunk patches and large Commit all path lists reach Git as files since
+// Herdr's exec takes no stdin. The host grants one write root for them,
+// the mod's `.patches` directory (`capabilities.fs.write` in gpui-shell.json).
+// Each file has a unique name and is unlinked in a finally after Git runs.
 import { mkdir, writeFile, unlink } from "fs/promises";
 
 // The granted directory: the installed mod's own `.patches`. Herdr's host
@@ -289,7 +290,7 @@ export function parseStatus(text) {
   if (typeof text !== "string") throw new Error("Invalid git status output.");
   const result = {
     head: null, branch: null, detached: false, unborn: true,
-    upstream: null, ahead: 0, behind: 0, entries: [],
+    upstream: null, upstreamKnown: false, ahead: 0, behind: 0, entries: [],
     index: [], // the index side of staged and unmerged records, for stagedFingerprint
   };
   const fields = text.split("\0");
@@ -312,6 +313,7 @@ export function parseStatus(text) {
       } else if (name === "branch.ab") {
         const match = /^\+(\d+) -(\d+)$/.exec(value);
         if (match) {
+          result.upstreamKnown = true;
           result.ahead = Number(match[1]);
           result.behind = Number(match[2]);
         }
@@ -696,6 +698,7 @@ export async function readChanges(repo) {
     detached: parsed.detached,
     unborn: parsed.unborn,
     upstream: parsed.upstream,
+    upstreamKnown: parsed.upstreamKnown,
     ahead: parsed.ahead,
     behind: parsed.behind,
     entries: parsed.entries,
@@ -1175,18 +1178,28 @@ export function validPath(path) {
 
 // ---- amend prefill ----------------------------------------------------------
 
+function splitCommitMessage(raw) {
+  const [first, ...rest] = raw.replace(/\r\n/g, "\n").split("\n");
+  const body = rest.join("\n").replace(/^\n+|\n+$/g, "");
+  return { subject: first.trim(), body: body.trim() ? body : "" };
+}
+
 /** HEAD's commit message, split the way the commit form draws it, or null in
  *  an unborn repository. One read, cached by the caller until HEAD moves. */
 export async function headCommitMessage(repo, { raw = false } = {}) {
   const root = rootOf(repo);
   const result = await git(root, [...READ, "-c", "core.warnAmbiguousRefs=false", "log", "-1", "--format=%B", repo.head || "HEAD", "--"]);
   if (result.code !== 0) return null;
-  const text = result.stdout.replace(/\r\n/g, "\n").replace(/\n+$/, "");
-  if (raw) return text;
-  const lines = text.split("\n");
-  const subject = (lines[0] ?? "").trim();
-  const body = lines.slice(1).join("\n").replace(/^\n+|\n+$/g, "");
-  return { subject, body: body.trim() ? body : "" };
+  if (raw) return result.stdout.replace(/\r\n/g, "\n").replace(/\n+$/, "");
+  return splitCommitMessage(result.stdout);
+}
+
+/** Up to eight recent messages from the captured HEAD's first-parent history. */
+export async function recentCommitMessages(repo) {
+  if (!repo.head) return [];
+  const result = await git(rootOf(repo), [...READ, "-c", "core.warnAmbiguousRefs=false", "log", "--first-parent", "-8", "-z", "--format=%B", repo.head, "--"]);
+  if (result.code !== 0) throw new Error(gitMessage(result));
+  return result.stdout.split("\0").map(splitCommitMessage).filter(({ subject, body }) => subject || body);
 }
 
 // ---- working-copy fingerprints ---------------------------------------------
@@ -1239,6 +1252,24 @@ export function ignoreRule(path) {
   return `/${rule}`;
 }
 
+// Keep bulk staging to one index write even when the paths cannot fit in
+// a Windows command line. The path list uses the same grant as hunk files.
+async function stageCommitPaths(root, paths, current) {
+  const args = [...READ, LITERAL, "add", "-A"];
+  const bytes = paths.reduce((size, path) => size + path.length * 4 + 3, 0);
+  if (bytes < 24_000) return current() ? git(root, [...args, "--", ...paths]) : null;
+  if (!PATCH_DIR) throw new Error("The app home could not be resolved for the staging path list.");
+  const name = `gitstave-paths-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  const file = `${PATCH_DIR}/${name}`;
+  try {
+    await mkdir(PATCH_DIR, { recursive: true });
+    await writeFile(file, paths.join("\0") + "\0", "utf8");
+    return current() ? await git(root, [...args, `--pathspec-from-file=${file}`, "--pathspec-file-nul"]) : null;
+  } finally {
+    try { await unlink(file); } catch {}
+  }
+}
+
 /**
  * Stages, unstages, discards, ignores or commits. Serialized per worktree;
  * guards against a changed HEAD/index/content or a worktree switch; refuses
@@ -1250,9 +1281,9 @@ export function ignoreRule(path) {
  * @param {Array<object|string>} entries selected rows (or their keys)
  * @param {string} message commit message
  * @param {boolean|(() => boolean)} [isCurrent] false once the worktree is no longer shown
- * @param {{amend?: boolean, expected?: object|null}} [opts] amend rewrites
- *   HEAD through the same guarded write; expected carries the working-copy
- *   digests a discard confirmation captured.
+ * @param {{amend?: boolean, all?: boolean, skipHooks?: boolean, signOff?: boolean, expected?: object|null}} [opts]
+ *   all stages the supplied unstaged rows before committing. expected carries
+ *   the working-copy digests a discard confirmation captured.
  * @returns {Promise<object>} WriteResult, as documented above.
  */
 export async function writeChanges(repo, reviewed, action, entries, message, isCurrent, opts = {}) {
@@ -1262,6 +1293,8 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
   const current = currentCheck(isCurrent);
   const keys = entryKeys(entries);
   const amend = Boolean(opts.amend);
+  const all = Boolean(opts.all);
+  const flags = [amend && "--amend", opts.skipHooks && "--no-verify", opts.signOff && "--signoff"].filter(Boolean);
   const expected = opts.expected ?? null;
 
   return enqueue(queueKey(repo), async () => {
@@ -1279,7 +1312,7 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
       return writeResult(act, "git-error", error?.message ?? "Could not read the repository.", null);
     }
 
-    const stale = staleReason(repo, reviewed, before, act === "commit" ? [] : keys);
+    const stale = staleReason(repo, reviewed, before, act === "commit" && !all ? [] : keys);
     if (stale) return writeResult(act, "stale", stale, before);
 
     if (act === "commit") {
@@ -1291,11 +1324,13 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
         return writeResult(act, "conflict", `${count} unresolved conflict${count === 1 ? "" : "s"} must be resolved before committing.`, before);
       }
       if (amend && before.head === null) {
-        // An unborn worktree has no HEAD commit to rewrite; the form's box is
-        // disabled for one, and a write that arrives anyway is refused here.
         return writeResult(act, "unborn", "An unborn worktree has no commit to amend.", before);
       }
-      if (before.stagedCount === 0 && !amend) {
+      if (all && amend) return writeResult(act, "invalid", "Choose one commit mode.", before);
+      if (all && !Array.isArray(reviewed?.keys)) {
+        return writeResult(act, "invalid", "Commit all needs reviewed changes.", before);
+      }
+      if (before.stagedCount === 0 && !amend && !(all && keys.length)) {
         return writeResult(act, "nothing", "There are no staged files to commit.", before);
       }
       const text = typeof message === "string" ? message : "";
@@ -1304,13 +1339,47 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
       if (!current()) {
         return writeResult(act, "cancelled", "The worktree is no longer the selected one.", before);
       }
+      const stagedMessage = all ? " The files remain staged." : "";
+      if (all && keys.length) {
+        const selected = new Set(keys);
+        const paths = before.groups.unstaged.filter((entry) => selected.has(entry.key)).map((entry) => entry.path);
+        const reviewedKeys = new Set(reviewed?.keys ?? []);
+        if (paths.length !== selected.size || keys.some((key) => !reviewedKeys.has(key))
+          || paths.some((path) => !validPath(path))) {
+          return writeResult(act, "invalid", "Commit all needs reviewed unstaged files.", before);
+        }
+        // Literal Git pathspecs still recurse into directories. Refuse if
+        // a reviewed file was replaced by a folder with unreviewed changes.
+        const targets = new Set(paths);
+        for (const { path } of before.groups.unstaged) {
+          if (targets.has(path)) continue;
+          for (let slash = path.indexOf("/"); slash !== -1; slash = path.indexOf("/", slash + 1)) {
+            if (targets.has(path.slice(0, slash))) {
+              return writeResult(act, "stale", "A reviewed file is now a folder. Review the changes again.", before);
+            }
+          }
+        }
+        let staged;
+        try {
+          staged = await stageCommitPaths(root, paths, current);
+        } catch (error) {
+          return writeResult(act, "git-error", error?.message ?? "Could not stage the reviewed files.", await refresh(repo));
+        }
+        if (!staged) return writeResult(act, "cancelled", "The worktree is no longer the selected one.", before);
+        if (staged.code !== 0) {
+          return writeResult(act, "git-error", gitMessage(staged), await refresh(repo), staged.stderr);
+        }
+        if (!current()) {
+          return writeResult(act, "cancelled", "The worktree is no longer the selected one." + stagedMessage, await refresh(repo));
+        }
+      }
       // `--amend` with an empty index rewrites only the message: the tree
       // comes back identical, so no staged files are required for it.
       // Hooks run here (pre-commit, commit-msg, post-commit, signing), so the
       // host's maximum timeout applies.
       let commit;
       try {
-        commit = await git(root, ["--no-pager", "commit", ...(amend ? ["--amend"] : []), "-m", text],
+        commit = await git(root, ["--no-pager", "commit", ...flags, "-m", text],
           { timeout: HOOK_TIMEOUT_MS });
       } catch {
         // The host rejected the command — a timeout while a hook still runs,
@@ -1323,12 +1392,13 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
           return writeResult(act, "ok", amend ? "Amended HEAD." : "", changes);
         }
         return writeResult(act, "unknown",
-          "The commit result is unknown. Git may still be running — check the repository before trying again.",
+          "The commit result is unknown. Git may still be running — check the repository before trying again."
+            + (all && changes?.stagedCount ? stagedMessage : ""),
           changes);
       }
       const changes = await refresh(repo);
       if (commit.code === 0) return writeResult(act, "ok", amend ? "Amended HEAD." : "", changes);
-      return writeResult(act, "commit-failed", gitMessage(commit), changes, commit.stderr);
+      return writeResult(act, "commit-failed", gitMessage(commit) + (!changes || changes.stagedCount ? stagedMessage : ""), changes, commit.stderr);
     }
 
     if (act === "discard") {

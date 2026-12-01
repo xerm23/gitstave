@@ -4,7 +4,7 @@
 // right-click on a row opens the menu the controller fills in. Narrow panes
 // show one of the two views at a time.
 import { div, svg, image } from "gpui-kit";
-import { Checkbox, h_flex, v_flex, Scrollbar, v_virtual_list, Input, Textarea } from "gpui-base";
+import { h_flex, v_flex, Scrollbar, v_virtual_list, Input, Textarea } from "gpui-base";
 import { settings } from "herdr";
 import { icon } from "./icons.js";
 import { fileIcon, isLight } from "./file-icons.js";
@@ -13,6 +13,7 @@ import { decorateDiffRows, diffWidth, wordBand, sidePairs } from "./diff-rows.js
 import { DIFF_ROW, diffText, diffToggles, findStrip, sideRow } from "./diff-chrome.js";
 import { syntaxColors } from "./syntax.js";
 import { operationBar } from "./operations-view.js";
+import { amendWarning, commitControls, COMMIT_FORM_PAD } from "./commit-menu.js";
 
 const FILE_ROW = 24;
 // One diff row's height, shared with the controller, whose pointer handlers
@@ -338,18 +339,9 @@ function diffPane(app, t, mono, cx) {
 
 function commitForm(app, t, mono, cx) {
   const c = app.changes;
-  const staged = c.stagedCount ?? 0;
-  const amendOn = Boolean(app.amend);
-  // While Amend is checked, an empty index is allowed: `git commit --amend`
-  // with nothing staged rewrites only the message. The box itself is
-  // disabled in an unborn worktree — there is no HEAD commit to rewrite.
-  const amendDisabled = Boolean(c.unborn) || app.writing;
-  const blocked = !app.validated ? "Validating this worktree before writing…"
-    : amendOn && c.unborn ? "An unborn worktree has no commit to amend."
-    : c.commitBlock || (c.operation ? `Finish ${c.operation.label ?? c.operation.name} first.` : null)
-    || (c.conflicts.length ? "Resolve conflicts before committing." : null)
-    || (!staged && !amendOn ? "Stage files to commit." : null);
-  return v_flex().flex_none().border_t(1).border_color(t.border).bg(t.surface).p(8).gap(5)
+  const button = app.commitButton();
+  const warning = button.mode === "amend" ? amendWarning(c) : null;
+  return v_flex().flex_none().border_t(1).border_color(t.border).bg(t.surface).p(COMMIT_FORM_PAD).gap(5)
     // The native fields handle their own focus. Keep the view's background press off the form.
     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
     .child(Input.new(app.commitSubject).id("gcc-subject").h(28).w_full().text_size(11.5).text_color(t.foreground)
@@ -365,27 +357,9 @@ function commitForm(app, t, mono, cx) {
           cx.notify();
         })
         .child(app.commitError)))
-      .when(!app.commitError, (e) => e.child(div().flex_1().min_w(0).text_size(9.5).text_color(t.dim)
-        .child(amendOn ? "Amend rewrites HEAD; its message comes from this form." : blocked ?? "Commits run your configured hooks and signing.")))
-      // The one-shot Amend box, immediately left of the commit button: the
-      // host's controlled Checkbox carries activation, focus, disabled and
-      // checked state with no styling, so the box and its label are drawn
-      // here with Gitstave's own palette, the way the toolbar buttons are.
-      .child(Checkbox.new("gcc-amend")
-        .checked(amendOn)
-        .disabled(amendDisabled)
-        .on_change((checked, cx) => app.setAmend(checked, cx))
-        .w(13).h(13).flex_none().rounded(3)
-        .when(!amendDisabled, (e) => e.cursor_pointer())
-        .border_1().border_color(amendOn ? t.accent : t.border)
-        .bg(amendOn ? t.accent : t.input)
-        .child(div().text_size(9).flex().items_center().justify_center()
-          .text_color(amendOn ? t.solid_foreground : t.dim).child(amendOn ? "✓" : "")))
-      .child(div().text_size(11).text_color(amendDisabled ? t.dim : amendOn ? t.accent : t.muted).cursor_pointer()
-        .on_click((_e, cx) => { if (!amendDisabled) app.setAmend(!amendOn, cx); })
-        .child("Amend"))
-      .child(actionButton("gcc-commit", amendOn ? "Amend commit" : `Commit ${staged} file${staged === 1 ? "" : "s"}`, (cx) => app.commit(cx), t,
-        { primary: true, disabled: Boolean(blocked) || app.writing || !c.canCommit })));
+      .when(!app.commitError, (e) => e.child(div().flex_1().min_w(0).text_size(9.5).text_color(warning ? t.blocked : t.dim)
+        .child(button.blocked || warning || (button.mode === "amend" ? "Amend rewrites HEAD." : ""))))
+      .child(commitControls(app, t, button)));
 }
 
 // The draggable edge between the file list and its diff — six pixels wide so

@@ -71,7 +71,7 @@ test("rebase bar shows progress, disables Continue, and asks before Skip and Abo
   const start = startOperation(fixture, "rebase");
   const ui = await open(t, fixture);
   assert.match(content(id(ui.tree(), "gcc-operation")), /Rebase in progress.*step 1 of 2.*1 conflict/);
-  assert.ok(id(ui.tree(), "gcc-operation-continue")?.calls.includes("opacity"));
+  assert.equal(id(ui.tree(), "gcc-operation-continue")?.attrs.opacity, 0.45);
   click(ui, "gcc-operation-continue");
   assert.equal(id(ui.tree(), "gc-operation-ask"), null);
   click(ui, "gcc-operation-skip");
@@ -149,7 +149,7 @@ test("a bisect and a merge get separate controls and Reset ends the bisect", asy
   const ui = await open(t, fixture);
   assert.match(content(id(ui.tree(), "gcc-operation")), /Merge in progress/);
   assert.match(content(id(ui.tree(), "gcc-bisect")), /Bisect in progress/);
-  assert.ok(id(ui.tree(), "gcc-bisect-reset")?.calls.includes("opacity"));
+  assert.equal(id(ui.tree(), "gcc-bisect-reset")?.attrs.opacity, 0.45);
   click(ui, "gcc-operation-abort");
   click(ui, "gc-operation-confirm");
   await settled(ui.host);

@@ -1,7 +1,7 @@
 // UI-layer tests for the Changes file actions: the row menu (right-press on
 // selected, unselected and folder rows; the narrow pane; the capture and its
 // recheck), Shift-arrow ranges, the search filter over the file list, the
-// one-shot Amend box, the discard confirmation and the Stashes tab. The real
+// one-shot Amend mode, the discard confirmation and the Stashes tab. The real
 // controller and views run under the stub host; Git is a scripted table.
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -479,40 +479,40 @@ test("`/` focuses the search field and Escape in it clears the query first", asy
 
 // ---- amend -----------------------------------------------------------------
 
-test("the Amend box is one-shot, allows an empty index, and stays off in an unborn worktree", async () => {
+test("Amend mode is one-shot, allows an empty index, and stays off in an unborn worktree", async () => {
   const { client, host, backend } = newClient({ changeGroups: { staged: [row("staged:a.txt", "a.txt", { group: "staged", side: "staged" })] } });
   try {
     assert.equal(await host.settle(), true);
     client.setView("changes", host.cx);
     assert.equal(await host.settle(), true);
 
-    const checkbox = (view) => findById(view, "gcc-amend");
-    let box = checkbox(client.render(host.cx));
-    assert.notEqual(box, null);
-    box.attrs.on_change(true, host.cx);
-    assert.equal(client.amend, true);
+    const openAmend = () => {
+      findById(client.render(host.cx), "gcc-commit-arrow").attrs.on_click({}, host.cx);
+      return findById(client.render(host.cx), "gcc-commit-amend");
+    };
+    openAmend().attrs.on_click({}, host.cx);
+    assert.equal(client.commitMode, "amend");
 
     // The button says what it will rewrite.
     const commit = findById(client.render(host.cx), "gcc-commit");
     assert.deepEqual(commit._children, ["Amend commit"]);
 
-    // A successful commit — plain or amend — unchecks the box.
+    // A successful commit — plain or amend — resets the mode.
     client.commitSubject.set_value("amended message");
     client.commit(host.cx);
     assert.equal(await host.settle(), true);
-    assert.equal(client.amend, false);
+    assert.equal(client.commitMode, "commit");
     assert.equal(client.commitSubject.value(), "");
     assert.deepEqual(findById(client.render(host.cx), "gcc-commit")._children, ["Commit 1 file"]);
 
-    // While checked, an empty index is allowed: the write runs and unchecks.
-    box = checkbox(client.render(host.cx));
-    box.attrs.on_change(true, host.cx);
+    // While checked, an empty index is allowed: the write runs and resets.
+    openAmend().attrs.on_click({}, host.cx);
     backend.changeGroups = {};
     await client.refreshChanges(host.cx, { refresh: true });
     client.commitSubject.set_value("message-only amend");
     client.commit(host.cx);
     assert.equal(await host.settle(), true);
-    assert.equal(client.amend, false);
+    assert.equal(client.commitMode, "commit");
 
     // Unchecked, the empty index keeps its block.
     client.commitSubject.set_value("plain");
@@ -526,9 +526,10 @@ test("the Amend box is one-shot, allows an empty index, and stays off in an unbo
     backend.changeGroups = {};
     await client.refreshChanges(host.cx, { refresh: true });
     assert.equal(client.changes.unborn, true);
-    assert.equal(checkbox(client.render(host.cx)).attrs.disabled, true);
-    client.setAmend(true, host.cx);
-    assert.equal(client.amend, false);
+    assert.match(findText(openAmend(), "An unborn worktree"), /no commit to amend/);
+    assert.equal(findById(client.render(host.cx), "gcc-commit-amend").attrs.on_click, undefined);
+    client.setCommitMode("amend", host.cx);
+    assert.equal(client.commitMode, "commit");
     client.commitSubject.set_value("plain in unborn");
     client.commit(host.cx);
     assert.equal(client.commitError, "Stage files to commit.");

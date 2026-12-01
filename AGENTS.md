@@ -21,7 +21,7 @@ Run from the repository root. The suites need different import hooks, so a bare 
 node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs test/search.test.mjs test/commit-extras.test.js test/operations.test.js
 
 # UI suites, real controller and views on a stub host (about 20 s)
-node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-refresh.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-cache.test.js test/ui-held.test.js test/ui-search.test.js test/ui-operations.test.js
+node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-refresh.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-cache.test.js test/ui-held.test.js test/ui-search.test.js test/ui-operations.test.js test/ui-commit.test.js
 
 # Pure modules, no hooks
 node --test test/diff-rows.test.mjs test/cache.test.mjs
@@ -72,6 +72,8 @@ The header comments of `history.js`, `changes.js` and `stashes.js` are the contr
 **Writes.** A write carries what the user was looking at: the `review` token from `readChanges`, or the state captured when a menu or dialog opened. It runs on a queue keyed by Git directory, re-reads the repository inside the queue, and refuses as `stale` if HEAD, the index or the picked rows moved. `isCurrent` is checked again right before the mutating command. Commands that can run hooks (commit, the commit actions, push) pass `HOOK_TIMEOUT_MS` from `git.js`, the host's maximum; a host rejection there is never a plain failure — the fresh state decides between `ok` and the `unknown` code, whose wording says Git may still be running, and no caller retries it by itself. Stash writes take the common-directory queue first, then the worktree's. Write functions return `{ ok, code, message, changes }`; reads throw. New write actions should follow this path.
 
 **Two kinds of menu.** History's row menu is drawn inside the view (`rowMenu`). The Changes row menu is a popup overlay, which is a separate instance of this mod running with `mode: "menu"`. It gets plain-data props and sends its command back through `shared("gitstave.menu.<token>")`; the owner rechecks everything before acting. Anything in `init`, `render` or `close` has to handle `menuMode`.
+
+**Commit menu.** `ui/commit-menu.js` derives the split button's mode and label and draws the menu after the body. The controller captures the visible unstaged rows when Commit all is selected, and `writeChanges` stages and commits in one queue entry. Sign off is stored by common Git directory. Recent messages are read only when requested.
 
 **Theme.** Views take colors from the palette `t` in `ui/theme.js`, not from Herdr's `theme()`. Both built-in palettes must have the same keys, so a new color goes into both.
 

@@ -11,7 +11,7 @@ import {
   resolveRepo, listWorktrees, historySnapshot, historyPage, commitDetails, commitDiff,
   compareDetails, compareDiff, commitAncestor, commitAvailable, rebaseRange, fileHistory,
 } from "../history.js";
-import { readChanges, changeDiff, writeChanges, writeDiffLines, writeCommitAction, writeOperation, writeRestoreFile, worktreeState, headCommitMessage, restoreFileState } from "../changes.js";
+import { readChanges, changeDiff, writeChanges, writeDiffLines, writeCommitAction, writeOperation, writeRestoreFile, worktreeState, headCommitMessage, recentCommitMessages, restoreFileState } from "../changes.js";
 import { listStashes, createStash, applyStash, dropStash, stashRestriction, stashFiles, stashFileDiff } from "../stashes.js";
 import { runRemote, samePath as sameWorktreePath } from "../git.js";
 import { searchCommits } from "../search.js";
@@ -31,6 +31,7 @@ import { heldView } from "./held.js";
 import { ROW, DETAIL_DIVIDER_H, DETAIL_MIN_H, GRAPH_MIN_ROWS, HISTORY_CHROME_H } from "./history-view.js";
 import { renderChanges, DIFF_ROW, DIFF_BUTTON_RIGHT, DIFF_BUTTON_GAP, DIFF_BUTTON_H, DIFF_BUTTON_TOP_PAD } from "./changes-view.js";
 import { canSkipOperation, operationDialog } from "./operations-view.js";
+import { amendBlock, commitBlock, commitButtonState, commitSignOff, FOOTER_HEIGHT, rememberCommitSignOff, renderCommitMenu, renderRecentAsk } from "./commit-menu.js";
 import { renderStashes } from "./stashes-view.js";
 import { renderFileHistory } from "./file-history-view.js";
 import { parseDiffRows, diffWidth, decorateDiffRows, decoPending, sidePairIndex } from "./diff-rows.js";
@@ -146,7 +147,7 @@ function freshChanges() {
     selected: new Set(), primary: null, diff: null, diffKey: null, diffSignature: null, diffLoading: false,
     error: null, loaded: false, fileCount: 0, stagedCount: 0, unstagedCount: 0, untrackedCount: 0, conflictCount: 0,
     operation: null, bisect: false, canCommit: false, commitBlock: null, review: null, detached: false, unborn: false,
-    branch: null, head: null, upstream: null, ahead: 0, behind: 0,
+    branch: null, head: null, upstream: null, upstreamKnown: false, ahead: 0, behind: 0,
   };
 }
 
@@ -221,7 +222,7 @@ function normalizeChanges(raw) {
 
 function changesFingerprint(raw) {
   const parts = [
-    raw?.head ?? "", raw?.branch ?? "", raw?.upstream ?? "", raw?.ahead ?? 0, raw?.behind ?? 0,
+    raw?.head ?? "", raw?.branch ?? "", raw?.upstream ?? "", Boolean(raw?.upstreamKnown), raw?.ahead ?? 0, raw?.behind ?? 0,
     JSON.stringify(raw?.operation ?? null), Boolean(raw?.bisect), raw?.review?.staged ?? "",
   ];
   const groups = raw?.groups ?? {};
@@ -325,11 +326,9 @@ export default class Gitstave extends View {
     // and untouched by refreshes while the selected worktree stays put.
     this.filesQuery = "";
     this.searchFocused = false;
-    // The Amend box: one-shot state, never persisted, cleared on worktree and
-    // repository switches. `amendMessage` caches HEAD's message until HEAD
-    // moves, so the prefill is one read per HEAD.
-    this.amend = false;
-    this.amendMessage = null;
+    this.resetCommitOptions();
+    this.commitMenu = null;
+    this.recentCommitAsk = null;
     // The rows container's size (logical pixels, from its on_size_change) and
     // the pill a press is currently on — see diffButtonAt and diffPressed.
     this.diffViewport = null;
@@ -532,14 +531,13 @@ export default class Gitstave extends View {
   }
 
   // The per-view state a repository or worktree switch discards: the search
-  // query, the one-shot Amend box, the file-history view, and the dialogs.
+  // query, the one-shot commit options, the file-history view, and the dialogs.
   // None of it is persisted in the snapshot.
   resetViewLocalState() {
     this.filesQuery = "";
     this.searchField.set_value("");
     this.searchFocused = false;
-    this.amend = false;
-    this.amendMessage = null;
+    this.resetCommitOptions();
     this.stashMessage.set_value("");
     this.commitSearch.set_value("");
     this.commitSearchFocused = false;
@@ -566,6 +564,8 @@ export default class Gitstave extends View {
   resetLoads() {
     this.rowMenu = null;
     this.rowMenuItem = null;
+    this.commitMenu = null;
+    this.recentCommitAsk = null;
     this.dismissCommitDialog();
     this.historyDrag = false;
     this.stashBusy = false; this.stashActionBusy = null; this.stashSeq++;
@@ -3262,67 +3262,160 @@ export default class Gitstave extends View {
     this.performWrite(cx, "unstage", entries);
   }
 
-  // ---- amend -----------------------------------------------------------
+  // ---- commit form ------------------------------------------------------
 
-  // The one-shot Amend box. Checking it with an empty form prefills HEAD's
-  // message — one read, cached until HEAD moves — and never overwrites text
-  // the person already typed. A successful commit, plain or amend, unchecks
-  // the box so a later commit cannot silently rewrite HEAD again.
-  setAmend(checked, cx) {
-    this.amend = Boolean(checked) && !this.changes.unborn;
-    this.amendHead = this.amend ? this.changes.review?.head : null;
+  resetCommitOptions() {
+    this.commitMode = "commit";
+    this.commitAll = null;
+    this.amendHead = null;
+    this.amendMessage = null;
+    this.skipCommitHooks = false;
+  }
+
+  commitAllPlan() {
+    // The index is part of every commit. Only the unstaged file rows
+    // currently shown in Changes can be added by this mode.
+    const visible = this.changeRows().filter((row) => row.type === "file" && row.entry.group === "unstaged");
+    const entries = visible.map((row) => row.entry);
+    const paths = new Set(this.changes.groups.staged.map((entry) => entry.path));
+    for (const entry of entries) paths.add(entry.path);
+    return { entries, count: paths.size, untracked: entries.filter((entry) => entry.untracked).length, review: this.changes.review };
+  }
+
+  commitButton() {
+    return commitButtonState({
+      changes: this.changes, mode: this.commitMode, all: this.commitAll,
+      validated: this.validated, writing: this.writing,
+    });
+  }
+
+  toggleCommitMenu(cx) {
+    if (this.commitMenu) { this.dismissCommitMenu(cx); return; }
+    this.commitMenu = {};
+    this.handle.focus();
     cx.notify();
-    if (!this.amend) return;
-    const subject = String(this.commitSubject.value() ?? "");
-    const body = String(this.commitBody.value() ?? "");
-    if (subject.trim() || body.trim()) return;
-    const repo = this.repo;
-    const head = this.amendHead, gen = this.gen;
-    if (!repo || !head) return;
+  }
+
+  dismissCommitMenu(cx) {
+    this.commitMenu = null;
+    cx.notify();
+  }
+
+  setCommitMode(mode, cx, all = null) {
+    if (mode !== "commit" && commitBlock(this.changes, this.validated, this.writing)) return;
+    if (mode === "amend" && amendBlock(this.changes)) return;
+    if (mode === "all" && !all?.count) return;
+
+    this.commitMode = mode;
+    this.commitAll = all;
+    this.amendHead = mode === "amend" ? this.changes.head : null;
+    this.commitError = null;
+    this.dismissCommitMenu(cx);
+    if (this.amendHead && this.repo && !this.hasCommitDraft()) this.prefillAmend(cx);
+  }
+
+  prefillAmend(cx) {
+    const repo = this.repo, head = this.amendHead, gen = this.gen;
     cx.spawn(async (cx) => {
       if (this.amendMessage?.head !== head) {
         const message = await headCommitMessage({ ...repo, head }).catch(() => null);
-        if (!message || !this.current(gen, repo.root) || this.amendHead !== head) return;
-        this.amendMessage = { head, subject: message.subject, body: message.body };
+        if (!message || !this.current(gen, repo.root) || this.amendHead !== head || this.changes.head !== head) return;
+        this.amendMessage = { head, ...message };
       }
-      // Never overwrite typed text: only an empty form is prefilled.
-      if (!this.closed && this.amend
-        && !String(this.commitSubject.value() ?? "").trim() && !String(this.commitBody.value() ?? "").trim()) {
-        this.commitSubject.set_value(this.amendMessage.subject);
-        this.commitBody.set_value(this.amendMessage.body);
+      if (this.amendHead === head && !this.hasCommitDraft()) {
+        this.fillCommitMessage(this.amendMessage);
         cx.notify();
       }
     });
   }
 
+  setSkipCommitHooks(enabled, cx) {
+    if (enabled && commitBlock(this.changes, this.validated, this.writing)) return;
+    this.skipCommitHooks = enabled;
+    this.dismissCommitMenu(cx);
+  }
+
+  commitSignOff() { return commitSignOff(this.repo, hostWindow()?.platform); }
+
+  toggleCommitSignOff(cx) {
+    if (!this.validated) return;
+    rememberCommitSignOff(this.repo, hostWindow()?.platform, !this.commitSignOff());
+    this.dismissCommitMenu(cx);
+  }
+
+  showCommitOptions(cx) {
+    this.commitMenu = {};
+    cx.notify();
+  }
+
+  openRecentMessages(cx) {
+    const repo = this.repo, head = this.changes.head, gen = this.gen;
+    if (!repo || !head) return;
+    const menu = { recent: true, head };
+    this.commitMenu = menu;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try { menu.messages = await recentCommitMessages({ ...repo, head }); }
+      catch (error) { menu.error = error?.message || "Could not read recent messages."; }
+      if (this.current(gen, repo.root) && this.commitMenu === menu) cx.notify();
+    });
+  }
+
+  hasCommitDraft() {
+    return Boolean(this.commitSubject.value() || this.commitBody.value());
+  }
+
+  fillCommitMessage(message) {
+    this.commitSubject.set_value(message.subject);
+    this.commitBody.set_value(message.body);
+    this.commitError = null;
+  }
+
+  chooseRecentMessage(menu, message, cx) {
+    if (this.commitMenu !== menu) return;
+    if (this.changes.head !== menu.head) {
+      this.commitError = "HEAD changed. Open Recent messages again.";
+    } else if (this.hasCommitDraft()) {
+      this.recentCommitAsk = { message };
+    } else {
+      this.fillCommitMessage(message);
+    }
+    this.dismissCommitMenu(cx);
+  }
+
+  finishRecentMessage(ask, replace, cx) {
+    if (this.recentCommitAsk !== ask) return;
+    this.recentCommitAsk = null;
+    if (replace) this.fillCommitMessage(ask.message);
+    cx.notify();
+  }
+
   commit(cx) {
-    if (!this.validated) { this.commitError = "Validating the worktree before writing…"; cx.notify(); return; }
+    const button = this.commitButton();
+    if (button.blocked) { this.commitError = button.blocked; cx.notify(); return; }
     const subject = String(this.commitSubject.value() ?? "").trim();
     const body = String(this.commitBody.value() ?? "").trim();
     if (!subject && !body) { this.commitError = "Write a commit message first."; cx.notify(); return; }
-    if (this.changes.operation) { this.commitError = `Finish the ${this.changes.operation.label ?? this.changes.operation.name} first.`; cx.notify(); return; }
-    if (this.changes.conflictCount) { this.commitError = "Resolve conflicts before committing."; cx.notify(); return; }
-    // While Amend is checked an empty index is allowed: `--amend` with
-    // nothing staged rewrites only the message and leaves the tree alone.
-    if (!this.changes.stagedCount && !this.amend) { this.commitError = "Stage files to commit."; cx.notify(); return; }
-    if (this.amend && this.changes.unborn) { this.commitError = "An unborn worktree has no commit to amend."; cx.notify(); return; }
-    if (this.amend && this.amendHead !== this.changes.review?.head) {
+    const amend = button.mode === "amend";
+    if (amend && this.amendHead !== this.changes.head) {
+      this.setCommitMode("commit", cx);
       this.commitError = "HEAD changed. Review the new commit and select Amend again.";
-      this.amend = false;
       cx.notify();
       return;
     }
-    this.commitError = null;
-    this.performWrite(cx, "commit", [], body ? `${subject}\n\n${body}` : subject, { amend: this.amend });
+    const all = button.mode === "all" ? this.commitAll : null;
+    this.commitMenu = null;
+    this.performWrite(cx, "commit", all?.entries ?? [], body ? `${subject}\n\n${body}` : subject,
+      { amend, all: Boolean(all), skipHooks: this.skipCommitHooks, signOff: this.commitSignOff() },
+      all ? all.review : this.changes.review);
   }
 
-  performWrite(cx, action, entries, message = "", opts = {}) {
+  performWrite(cx, action, entries, message = "", opts = {}, review = this.changes.review) {
     const repo = this.repo;
     if (!repo) return;
     if (!this.validated) { this.lastMessage = "Validating the worktree before writing…"; cx.notify(); return; }
     if (this.syncSpace(cx)) return;
     const root = repo.root, gen = this.gen;
-    const review = this.changes.review ?? null;
     const commitMessage = action === "commit" ? message : null;
     const amend = Boolean(opts.amend);
     this.pendingWrites++;
@@ -3348,10 +3441,7 @@ export default class Gitstave extends View {
       if (action === "commit") {
         if (ok) {
           this.commitSubject.set_value(""); this.commitBody.set_value(""); this.commitError = null;
-          // One-shot: a successful commit — plain or amend — unchecks the
-          // Amend box, so a later commit cannot rewrite HEAD unasked.
-          this.amend = false;
-          this.amendMessage = null;
+          this.resetCommitOptions();
         }
         else this.commitError = result?.message ?? "Commit failed.";
       }
@@ -4961,6 +5051,7 @@ export default class Gitstave extends View {
     this.lastChangeClick = null;
     this.diffSelect = null; this.diffDrag = null; this.diffHover = null;
     this.historyDrag = false; this.rowMenu = null;
+    this.commitMenu = null; this.recentCommitAsk = null;
     this.view = view; this.pane = "list"; this.worktreesOpen = false; this.remoteOpen = false;
     this.fileHistory = null;
     cx.notify();
@@ -5025,6 +5116,7 @@ export default class Gitstave extends View {
       .when(this.worktreesOpen, (e) => e.child(this.worktreeMenu(t, cx)))
       .child(this.body(t, mono, cx))
       .child(this.footer(t))
+      .when(Boolean(this.commitMenu), (e) => e.child(renderCommitMenu(this, t)))
       // The confirmations paint last of all: children paint in order, and a
       // dialog added before the body is painted over by it — present in the
       // tree, freezing the pane's handlers, and invisible.
@@ -5035,6 +5127,7 @@ export default class Gitstave extends View {
       .when(Boolean(this.dropAsk), (e) => e.child(this.dropAskDialog(t)))
       .when(Boolean(this.restoreAsk), (e) => e.child(this.restoreAskDialog(t)))
       .when(Boolean(this.worktreeAsk), (e) => e.child(this.worktreeAskDialog(t)))
+      .when(Boolean(this.recentCommitAsk), (e) => e.child(renderRecentAsk(this, t)))
       .when(Boolean(this.operationAsk), (e) => e.child(operationDialog(this, t)));
   }
 
@@ -5321,7 +5414,7 @@ export default class Gitstave extends View {
     if (this.metrics.diffRead) parts.push(`diff ${this.metrics.diffRead}ms`);
     if (this.metrics.refreshes) parts.push(`${this.metrics.refreshes} refresh${this.metrics.refreshes === 1 ? "" : "es"}`);
     const staged = this.changes.stagedCount ?? 0;
-    return h_flex().h(24).flex_none().px(9).gap(8).items_center().border_t(1).border_color(t.border).text_size(9.5).text_color(t.dim)
+    return h_flex().h(FOOTER_HEIGHT).flex_none().px(9).gap(8).items_center().border_t(1).border_color(t.border).text_size(9.5).text_color(t.dim)
       .when(Boolean(repo?.branch), (e) => e.child(div().truncate().text_color(t.muted).child(repo.branch)))
       .when(Boolean(repo && !repo.branch && repo.head), (e) => e.child(div().truncate().text_color(t.muted).child(`detached ${shortSha(repo.head)}`)))
       .when(Boolean(repo && !repo.head), (e) => e.child(div().text_color(t.muted).child("unborn")))
@@ -5351,6 +5444,14 @@ export default class Gitstave extends View {
     if (this.operationAsk) {
       if (key === "escape") this.cancelOperation(cx);
       cx.stop_propagation();
+      return;
+    }
+    if (this.recentCommitAsk || this.commitMenu) {
+      if (key === "escape") {
+        if (this.recentCommitAsk) this.finishRecentMessage(this.recentCommitAsk, false, cx);
+        else this.dismissCommitMenu(cx);
+        cx.stop_propagation();
+      }
       return;
     }
     if (this.rowAsk) {

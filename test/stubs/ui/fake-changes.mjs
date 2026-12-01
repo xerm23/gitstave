@@ -71,6 +71,8 @@ export function writeRestoreFile(_repo, _reviewed, sha, path, _isCurrent, opts =
   return Promise.resolve(c.restoreResult ?? { ok: true, action: "restore", code: "ok", message: `Restored ${path}.`, changes: null });
 }
 
+export function recentCommitMessages() { return Promise.resolve([]); }
+
 export function writeDiffLines(_repo, _reviewed, entry, action, patch, picked) {
   const c = ctl();
   c.lineWrites ??= [];
