@@ -37,6 +37,8 @@ import { conflictConfirmation, conflictPrompt, conflictView } from "./conflict-v
 import { pullPreference, remoteDialog, remoteProgress } from "./remote-view.js";
 import { Branches } from "./branches.js";
 import { branchBackdrop, renderBranches, renderBranchAsk } from "./branches-view.js";
+import { AgentJob } from "./agent-job.js";
+import { agentCard, agentConfirmation, agentIndicator, agentResult } from "./agent-job-view.js";
 import { amendBlock, commitBlock, commitButtonState, commitSignOff, FOOTER_HEIGHT, rememberCommitSignOff, renderCommitMenu, renderRecentAsk } from "./commit-menu.js";
 import { renderStashes } from "./stashes-view.js";
 import { renderFileHistory } from "./file-history-view.js";
@@ -323,6 +325,7 @@ export default class Gitstave extends View {
     this.loading = { history: false, changes: false };
     this.writing = false; this.pendingWrites = 0; this.writeQueues = new Map();
     this.conflict = new ConflictWorkspace(this);
+    this.agentJob = new AgentJob(this);
     this.lastMessage = null; this.commitError = null;
     this.changePress = null; this.lastChangeClick = null;
     this.changeFilesCollapsed = false;
@@ -521,6 +524,7 @@ export default class Gitstave extends View {
         if (colors) { this.colors = colors; cx.notify(); }
       }
       if (!this.syncSpace(cx)) { this.pumpMore(cx); this.receiveMenuCommand(cx); }
+      this.agentJob.sync(cx);
       this.conflict.sync(cx);
       this.pumpDeco(cx);
       this.watchVisibility(cx);
@@ -549,6 +553,7 @@ export default class Gitstave extends View {
   // None of it is persisted in the snapshot.
   resetViewLocalState() {
     this.conflict.reset();
+    this.agentJob.reset();
     this.filesQuery = "";
     this.searchField.set_value("");
     this.searchFocused = false;
@@ -896,8 +901,12 @@ export default class Gitstave extends View {
     return !this.closed && !this.checkingMode && Boolean(this.repo) && this.validated && !this.resolving;
   }
 
+  worktreeLocked() {
+    return this.agentJob.locked() || this.conflict.locked();
+  }
+
   canWriteWorktree(gen, root) {
-    return this.current(gen, root) && !this.conflict.locked();
+    return this.current(gen, root) && !this.worktreeLocked();
   }
 
   // Runs in every tab and runs no Git: frees stuck read flags, restarts a
@@ -1908,7 +1917,7 @@ export default class Gitstave extends View {
   }
 
   toggleRestoreFiles(cx) {
-    if (this.conflict.locked()) return;
+    if (this.worktreeLocked()) return;
     const h = this.history;
     h.restoreFrom = h.restoreFrom === h.selected ? null : h.selected;
     cx.notify();
@@ -2217,7 +2226,7 @@ export default class Gitstave extends View {
         id: `branch-checkout-${i}`,
         label: m.worktrees?.some((wt) => wt.branch === ref.name && wt.prunable === null && !sameWorktreePath(wt.path, m.root))
           ? `Open that worktree · ${ref.name}` : `Checkout branch ${ref.name}`,
-        glyph: "branch", disabled: this.repo?.bare || this.conflict.locked() || Boolean(marked > 1),
+        glyph: "branch", disabled: this.repo?.bare || this.worktreeLocked() || Boolean(marked > 1),
       })),
     ]);
     if (m.branch && m.sources.length && m.hash !== m.head) {
@@ -2268,7 +2277,7 @@ export default class Gitstave extends View {
       { id: "patch", label: "Save as patch", glyph: "file" },
       { id: "worktree", label: "Create worktree here…", glyph: "folder" },
     ]);
-    if (this.conflict.locked()) {
+    if (this.worktreeLocked()) {
       return groups.map((group) => group.map((item) => CONFLICT_LOCKED_ACTIONS.has(item.id)
         ? { ...item, disabled: true, hint: conflictLockReason } : item));
     }
@@ -2306,7 +2315,7 @@ export default class Gitstave extends View {
   }
 
   menuAction(id, cx) {
-    if (CONFLICT_LOCKED_ACTIONS.has(id) && this.conflict.locked()) return;
+    if (CONFLICT_LOCKED_ACTIONS.has(id) && this.worktreeLocked()) return;
     const m = this.rowMenu;
     if (!m) return;
     this.rowMenu = null;
@@ -2409,7 +2418,7 @@ export default class Gitstave extends View {
   // before anything runs; the write rides the same per-worktree queue as
   // stage/unstage/commit, so Changes edits and row actions cannot interleave.
   commitAskExec(cx) {
-    if (this.conflict.locked()) return;
+    if (this.worktreeLocked()) return;
     const ask = this.rowAsk;
     if (!ask || ask.busy || ask.conflicted) return;
     if (ask.kind === "reset" && ask.mode === "hard" && !ask.hardAsk) return;
@@ -2586,7 +2595,7 @@ export default class Gitstave extends View {
   // The worktree dialog: a folder path prefilled beside the checkout, its
   // input owned by the dialog and released with it.
   openWorktreeAsk(m, cx) {
-    if (this.conflict.locked()) return;
+    if (this.worktreeLocked()) return;
     if (!this.repo?.root) return;
     if (!this.current(m.gen, m.root)) {
       this.lastMessage = "The worktree changed under the menu. Open the row again.";
@@ -2620,7 +2629,7 @@ export default class Gitstave extends View {
   }
 
   confirmWorktreeAsk(cx) {
-    if (this.conflict.locked()) return;
+    if (this.worktreeLocked()) return;
     const ask = this.worktreeAsk;
     if (!ask || ask.busy) return;
     const repo = this.repo;
@@ -2664,7 +2673,7 @@ export default class Gitstave extends View {
   // this through a right-click. A path with local changes is named as such,
   // and the write refuses as "dirty" unless the person confirmed here.
   openRestoreFileAsk(file, cx) {
-    if (this.conflict.locked()) return;
+    if (this.worktreeLocked()) return;
     const repo = this.repo;
     const h = this.history;
     if (!repo || !file || h.pair?.to || !h.selected) return;
@@ -2699,7 +2708,7 @@ export default class Gitstave extends View {
   }
 
   confirmRestoreAsk(cx) {
-    if (this.conflict.locked()) return;
+    if (this.worktreeLocked()) return;
     const ask = this.restoreAsk;
     if (!ask?.state || ask.busy || ask.status === "D") return;
     this.restoreAsk = null;
@@ -2998,12 +3007,18 @@ export default class Gitstave extends View {
       diffKey, diff: diffKey ? old.diff : null, loaded: true, error: null,
     };
     if (!diffKey) this.changes.diff = null;
-    if (opts.cx) this.conflict.sync(opts.cx, { fresh: true, dirty: opts.dirty });
+    if (opts.cx) this.conflict.sync(opts.cx, { fresh: true, dirty: opts.dirty, suppressPrompt: opts.suppressPrompt });
   }
 
-  applyConflictResult(raw, cx) {
+  applyConflictResult(raw, cx, { suppressPrompt = false } = {}) {
+    const { root } = this.repo, { head, branch, detached, unborn } = raw;
+    if (this.repo.head !== head || this.repo.branch !== branch) {
+      this.repo = { ...this.repo, head, branch, detached, empty: unborn };
+      rememberRepo(root, this.repo);
+      this.refreshHistory(cx, { refresh: true, quiet: true });
+    }
     this.changeDiffEpoch++;
-    this.applyChanges(normalizeChanges(raw), { cx, dirty: true });
+    this.applyChanges(normalizeChanges(raw), { cx, dirty: true, suppressPrompt });
     putChanges(this.repo.root, this.changesCacheState());
   }
 
@@ -3478,7 +3493,7 @@ export default class Gitstave extends View {
   }
 
   performWrite(cx, action, entries, message = "", opts = {}, review = this.changes.review) {
-    if (this.conflict.locked()) return;
+    if (this.worktreeLocked()) return;
     const repo = this.repo;
     if (!repo) return;
     if (!this.validated) { this.lastMessage = "Validating the worktree before writing…"; cx.notify(); return; }
@@ -3541,7 +3556,7 @@ export default class Gitstave extends View {
 
   requestOperation(action, cx, manual = false) {
     const c = this.changes;
-    if (this.conflict.locked() !== manual) return;
+    if (this.agentJob.locked() || this.conflict.locked() !== manual) return;
     if (!this.repo || !this.validated || this.writing || this.operationAsk || !c.review) return;
     if (this.syncSpace(cx)) return;
     if (action === "bisect-reset" && (!c.bisect || c.operation || c.conflictCount)) return;
@@ -3571,7 +3586,8 @@ export default class Gitstave extends View {
   }
 
   runOperation({ action, review, warnings, gen, root, manual = false }, cx) {
-    if (!this.current(gen, root) || !this.validated || this.writing || this.conflict.locked() !== manual) return;
+    if (!this.current(gen, root) || !this.validated || this.writing ||
+        this.agentJob.locked() || this.conflict.locked() !== manual) return;
     const repo = this.repo;
     this.pendingWrites++;
     this.writing = true;
@@ -3579,8 +3595,9 @@ export default class Gitstave extends View {
     cx.notify();
     const prior = this.writeQueues.get(root) ?? Promise.resolve();
     const token = warnings ? { ...review, operationWarnings: warnings } : review;
+    const agent = action === "continue" && this.agentJob.job();
     const task = prior.catch(() => {}).then(() => writeOperation(repo, token, action,
-      () => this.current(gen, root) && this.conflict.locked() === manual));
+      () => this.current(gen, root) && !this.agentJob.locked() && this.conflict.locked() === manual));
     this.writeQueues.set(root, task.catch(() => {}));
     cx.spawn(async (cx) => {
       let result;
@@ -3597,7 +3614,9 @@ export default class Gitstave extends View {
           this.repo = { ...this.repo, head, branch, detached, empty: unborn };
           rememberRepo(root, this.repo);
         }
-        this.applyChanges(normalizeChanges(result.changes), { cx });
+        const normalized = normalizeChanges(result.changes);
+        if (agent && result.code === "conflict") this.agentJob.resumeAfterContinue(agent, normalized, cx);
+        this.applyChanges(normalized, { cx });
         putChanges(root, this.changesCacheState());
       }
       this.operationEmpty = result.code === "empty";
@@ -4038,7 +4057,7 @@ export default class Gitstave extends View {
   // picked rows of the displayed diff. The backend refuses the write unless
   // the file's diff still matches the text those rows were picked against.
   applyDiffLines(cx, action, lines, patch) {
-    if (this.conflict.locked()) return;
+    if (this.worktreeLocked()) return;
     const repo = this.repo;
     if (!repo) return;
     const d = this.changes.diff;
@@ -4432,7 +4451,7 @@ export default class Gitstave extends View {
 
   // A menu command, routed back through this controller by the menu copy.
   runMenuCommand(command, cx) {
-    if (this.conflict.locked()) return;
+    if (this.worktreeLocked()) return;
     if (this.menuMode) return;
     const entries = this.menuEntriesStillValid(this.menuCapture);
     if (!entries) { cx.notify(); return; }
@@ -4582,7 +4601,7 @@ export default class Gitstave extends View {
   }
 
   confirmStashAsk(cx) {
-    if (this.conflict.locked()) return;
+    if (this.worktreeLocked()) return;
     const ask = this.stashAsk;
     this.stashAsk = null;
     if (!ask) return;
@@ -4743,7 +4762,7 @@ export default class Gitstave extends View {
   }
 
   applySelectedStash(cx) {
-    if (this.conflict.locked()) return;
+    if (this.worktreeLocked()) return;
     const repo = this.repo;
     const entry = (this.stashes.list ?? []).find((e) => e.oid === this.stashes.selected);
     if (!repo || !entry || !this.validated || this.stashActionBusy) return;
@@ -4782,7 +4801,7 @@ export default class Gitstave extends View {
   }
 
   openDropStashAsk(entry, cx) {
-    if (this.conflict.locked()) return;
+    if (this.worktreeLocked()) return;
     this.dropAsk = { root: this.repo?.root, gen: this.gen, oid: entry.oid, index: entry.index, selector: entry.selector, stack: this.stashes.list.map(e => e.oid), message: entry.message };
     this.handle.focus();
     cx.notify();
@@ -4794,7 +4813,7 @@ export default class Gitstave extends View {
   }
 
   confirmDropStash(cx) {
-    if (this.conflict.locked()) return;
+    if (this.worktreeLocked()) return;
     const ask = this.dropAsk;
     this.dropAsk = null;
     if (!ask) return;
@@ -4955,7 +4974,7 @@ export default class Gitstave extends View {
     const repo = this.repo;
     if (!repo || this.closed || !this.validated || this.remoteBusy || this.remoteAsk || this.writing) return true;
     if (action === "fetch") return false;
-    if (this.conflict.locked()) return true;
+    if (this.worktreeLocked()) return true;
     if (!repo.branch || !repo.head) return true;
     return action === "pull" && (repo.bare || Boolean(this.changes.operation || this.changes.conflictCount));
   }
@@ -5264,7 +5283,8 @@ export default class Gitstave extends View {
       .when(Boolean(this.operationAsk), (e) => e.child(operationDialog(this, t)))
       .when(Boolean(this.branches.ask), (e) => e.child(renderBranchAsk(this.branches, t)))
       .when(Boolean(this.conflict.ask), (e) => e.child(conflictConfirmation(this, t)))
-      .when(Boolean(this.conflict.prompt), (e) => e.child(conflictPrompt(this, t)));
+      .when(Boolean(this.conflict.prompt) && !this.agentJob.locked(), (e) => e.child(conflictPrompt(this, t)))
+      .when(Boolean(this.agentJob.ask), (e) => e.child(agentConfirmation(this.agentJob, t)));
   }
 
   // The confirmation a row-level Discard opens: the affected paths and
@@ -5431,7 +5451,8 @@ export default class Gitstave extends View {
     const target = this.switchingTo;
     const label = target ? baseName(target) : repo ? (repo.name ?? baseName(repo.root)) : "Gitstave";
     const branch = target ? "opening…" : repo ? (repo.branch || (repo.head ? `detached ${shortSha(repo.head)}` : "unborn")) : null;
-    const changeCount = this.changes.fileCount;
+    const changesTab = () => tab("gc-tab-changes", "Changes", this.view === "changes",
+      (cx) => this.setView("changes", cx), t, this.changes.fileCount, agentIndicator(this.agentJob, t));
     const selector = this.worktreeSelector(t, cx, label);
     const tracked = !target && repo?.branch && this.changes.branch === repo.branch && this.changes.upstream;
     const badge = branch
@@ -5462,7 +5483,7 @@ export default class Gitstave extends View {
           .when(Boolean(close), (e) => e.child(close)))
         .child(h_flex().h(30).flex_none().px(4).gap(3).items_center().border_t(1).border_color(t.border)
           .child(tab("gc-tab-history", "History", this.view === "history", (cx) => this.setView("history", cx), t))
-          .child(tab("gc-tab-changes", "Changes", this.view === "changes", (cx) => this.setView("changes", cx), t, changeCount))
+          .child(changesTab())
           .child(tab("gc-tab-stashes", "Stashes", this.view === "stashes", (cx) => this.setView("stashes", cx), t, this.stashes.loaded ? (this.stashes.list?.length ?? 0) : null))
           .child(div().flex_1().min_w(0))
           .child(actionButton("gc-remote-menu", "Remote ▾", (cx) => {
@@ -5480,7 +5501,7 @@ export default class Gitstave extends View {
       .when(Boolean(badge), (e) => e.child(badge))
       .child(div().w(6).flex_none())
       .child(tab("gc-tab-history", "History", this.view === "history", (cx) => this.setView("history", cx), t))
-      .child(tab("gc-tab-changes", "Changes", this.view === "changes", (cx) => this.setView("changes", cx), t, changeCount))
+      .child(changesTab())
       .child(tab("gc-tab-stashes", "Stashes", this.view === "stashes", (cx) => this.setView("stashes", cx), t, this.stashes.loaded ? (this.stashes.list?.length ?? 0) : null))
       .child(div().flex_1().min_w(0))
       .child(this.remoteButtons(t))
@@ -5545,9 +5566,13 @@ export default class Gitstave extends View {
         .child(div().h(30));
     }
     if (this.view === "stashes") return renderStashes(this, t, mono, cx);
-    if (this.view === "changes" && this.conflict.locked()) return conflictView(this, t, mono);
-    if (this.view === "changes" && this.fileHistory) return renderFileHistory(this, t, mono, cx);
-    return this.view === "history" ? renderHistory(this, t, mono, cx) : renderChanges(this, t, mono, cx);
+    if (this.view === "history") return renderHistory(this, t, mono, cx);
+    if (this.agentJob.locked()) return agentCard(this.agentJob, t);
+    if (this.conflict.locked()) return conflictView(this, t, mono);
+    if (this.fileHistory) return renderFileHistory(this, t, mono, cx);
+    const result = agentResult(this, t);
+    const changes = renderChanges(this, t, mono, cx);
+    return result ? v_flex().flex_1().min_h(0).child(result).child(changes) : changes;
   }
 
   footer(t) {
@@ -5589,6 +5614,11 @@ export default class Gitstave extends View {
     this.lastChangeClick = null;
     const key = e.key;
     const ks = e.keystroke;
+    if (this.agentJob.ask) {
+      if (key === "escape") { this.agentJob.ask = null; cx.notify(); }
+      cx.stop_propagation();
+      return;
+    }
     if (this.conflict.prompt || this.conflict.ask) {
       if (key === "escape") {
         if (this.conflict.prompt) this.conflict.choose("later", cx);
@@ -5715,7 +5745,7 @@ export default class Gitstave extends View {
     if (ks === "ctrl-1" || ks === "ctrl-shift-h") { this.setView("history", cx); cx.stop_propagation(); return; }
     if (ks === "ctrl-2" || ks === "ctrl-shift-c") { this.setView("changes", cx); cx.stop_propagation(); return; }
     if (ks === "ctrl-3" || ks === "ctrl-shift-s") { this.setView("stashes", cx); cx.stop_propagation(); return; }
-    if (this.view === "changes" && this.conflict.locked()) return;
+    if (this.view === "changes" && this.worktreeLocked()) return;
     // `/` focuses the file search from anywhere in the Changes view, the
     // way `c` focuses the commit form; the context-menu key (or Shift+F10,
     // where the host spells it) opens the row menu on the primary row.

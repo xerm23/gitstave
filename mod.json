@@ -2,7 +2,7 @@
   "place": "none",
   "focusable": true,
   "overlay": { "width": 0.92, "height": 0.9 },
-  "settings": { "theme": {} },
+  "settings": { "theme": {}, "agent": {} },
   "palette": [
     {
       "title": "Gitstave: History",

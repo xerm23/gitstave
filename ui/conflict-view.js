@@ -1,4 +1,4 @@
-import { div } from "gpui-kit";
+import { div, image, svg } from "gpui-kit";
 import { h_flex, v_flex, v_virtual_list } from "gpui-base";
 import { actionButton } from "./chrome.js";
 import { diffText } from "./diff-chrome.js";
@@ -14,25 +14,50 @@ function dialog(id, child, t) {
     .child(v_flex().w(400).max_w_full().gap(9).p(14).rounded(8).bg(t.surface).border_1().border_color(t.border).children(child));
 }
 
+function agentPicker(app, prompt, t) {
+  const job = app.agentJob, catalog = job.catalog;
+  if (!catalog || catalog.loading) return note("Checking for installed agents…", t);
+  if (catalog.error) return h_flex().gap(6).items_center().flex_wrap()
+    .child(note(`Could not check for agents. ${catalog.error}`, t))
+    .child(button("agents-retry", "Retry", (cx) => job.loadAgents(prompt, cx), t));
+  if (!catalog.options.length) return note("No installed agents found.", t);
+  const label = (agent, suffix = "") => h_flex().gap(5).items_center()
+    .when(Boolean(agent.icon), (e) => e.child((agent.tint ? svg(agent.icon) : image(agent.icon)).size(12).flex_none()))
+    .child(agent.name + suffix);
+  return v_flex().gap(4)
+    .child(button("agents", label(catalog.selected, " ▾"), (cx) => {
+      prompt.agentMenu = !prompt.agentMenu;
+      cx.notify();
+    }, t))
+    .when(Boolean(prompt.agentMenu), (e) => e.child(v_flex().max_h(180).overflow_y_scrollbar().gap(3)
+      .children(catalog.options.map((agent, i) => button(`agent-${i}`, label(agent),
+        (cx) => job.pick(agent, prompt, cx), t, { active: catalog.selected === agent })))));
+}
+
 export function conflictPrompt(app, t) {
-  const workspace = app.conflict, { prompt, agent } = workspace, op = prompt.operation;
-  const agentEnabled = Boolean(agent?.onStart);
+  const workspace = app.conflict, { prompt } = workspace, op = prompt.operation;
+  const agentEnabled = Boolean(app.agentJob.catalog?.selected);
   const choose = (choice, label, disabled) => button(choice, label, (cx) => {
     prompt.choice = choice;
+    prompt.choiceTouched = true;
     cx.notify();
   }, t, { active: prompt.choice === choice, disabled });
   const name = op?.name === "am" ? "Git am" : op?.name ?? "";
   return dialog("prompt", [
     header(op ? `${name.charAt(0).toUpperCase() + name.slice(1)} stopped on conflicts` : "Files need conflict resolution", t),
     note(`${prompt.count} file${prompt.count === 1 ? " needs" : "s need"} a decision.`, t),
-    choose("agent", "Let an agent resolve them", !agentEnabled),
+    h_flex().gap(6).items_start().flex_wrap()
+      .child(choose("agent", "Let an agent resolve them", !agentEnabled))
+      .child(agentPicker(app, prompt, t)),
     choose("manual", "Resolve them manually", false),
     ...(prompt.working ? [note(`${prompt.working} is working in this folder.`, t)] : []),
     h_flex().gap(6).items_center().flex_wrap()
       .when(Boolean(op && op.name !== "sequencer"), (e) => e.child(button("abort", `Abort ${name}…`, (cx) => workspace.choose("abort", cx), t)))
       .child(div().flex_1())
       .child(button("later", "Decide later", (cx) => workspace.choose("later", cx), t, { primary: Boolean(prompt.working) }))
-      .child(button("start", "Start", (cx) => workspace.choose(prompt.choice, cx), t, { primary: !prompt.working })),
+      .child(button("start", "Start", (cx) => workspace.choose(prompt.choice, cx), t, {
+        primary: !prompt.working, disabled: prompt.choice === "agent" && (!agentEnabled || app.writing),
+      })),
   ], t);
 }
 
@@ -95,7 +120,7 @@ export function conflictView(app, t, mono) {
       .child(header(remaining ? `Resolving ${op?.name ?? "conflicts"} · ${done} of ${total} resolved` : "Review staged result", t))
       .child(div().flex_1())
       .when(Boolean(remaining), (e) => e.child(button("hand", "Hand to agent", (cx) => workspace.openPrompt(cx), t,
-        { disabled: blocked || !workspace.agent?.onStart })))
+        { disabled: blocked || Boolean(app.agentJob.catalog && !app.agentJob.catalog.error && !app.agentJob.catalog.options.length) })))
       .when(Boolean(op && op.name !== "sequencer"), (e) => e.child(button("workspace-abort", "Abort…", (cx) =>
         app.requestOperation("abort", cx, true), t, { disabled: blocked })))
       .when(!op, (e) => e.child(button("leave", "Leave", (cx) => workspace.leave(cx), t, { disabled: app.writing })))

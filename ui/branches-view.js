@@ -13,7 +13,7 @@ const displayRef = (ref) => ref.replace(/^refs\/(heads|remotes)\//, "");
 
 function branchRow(panel, item, t) {
   if (!item.row) {
-    const disabled = Boolean(panel.job || panel.app.writing || panel.app.conflict.locked());
+    const disabled = Boolean(panel.job || panel.app.writing || panel.app.worktreeLocked());
     return h_flex().h(ROW).flex_none().px(6).items_center().text_size(10)
       .child(div().flex_1().text_color(t.dim).child(item.label))
       .when(Boolean(item.button), (e) => e.child(actionButton(`gbr-${item.kind}`, item.button,
@@ -81,7 +81,7 @@ function actionsFor(panel, { group, row }, t) {
   const busy = Boolean(panel.job || app.writing);
   const act = (id, label, callback, opts = {}) => actionButton(`gbr-${id}`, label, callback, t,
     { ...compact, ...opts, disabled: !opts.navigation
-      && (busy || opts.disabled || (!opts.fetch && app.conflict.locked())) });
+      && (busy || opts.disabled || (!opts.fetch && app.worktreeLocked())) });
   const ask = (id, label, kind, opts) => act(id, label, (cx) => panel.openAsk(kind, row, cx), opts);
   const run = (id, label, action, opts) => act(id, label, (cx) => panel.act(action, cx), opts);
   if (group === "local" || group === "remote") {

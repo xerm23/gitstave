@@ -21,7 +21,7 @@ Run from the repository root. The suites need different import hooks, so a bare 
 node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs test/search.test.mjs test/commit-extras.test.js test/operations.test.js test/conflicts.test.mjs test/remote.test.js test/branches.test.mjs
 
 # UI suites, real controller and views on a stub host (about 20 s)
-node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-refresh.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-cache.test.js test/ui-held.test.js test/ui-search.test.js test/ui-operations.test.js test/ui-commit.test.js test/ui-conflicts.test.js test/ui-remote.test.js test/ui-branches.test.js
+node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-refresh.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-cache.test.js test/ui-held.test.js test/ui-search.test.js test/ui-operations.test.js test/ui-commit.test.js test/ui-conflicts.test.js test/ui-remote.test.js test/ui-branches.test.js test/ui-agent-job.test.js
 
 # Pure modules, no hooks
 node --test test/diff-rows.test.mjs test/cache.test.mjs test/conflict-blocks.test.mjs
@@ -82,6 +82,8 @@ The header comments of `history.js`, `changes.js` and `stashes.js` are the contr
 **Branches popup.** `ui/branches.js` owns the popup state and handles checkout from History. Loading the popup takes five parallel Git reads, including the fetch refspecs that identify remote branches, and runs only on demand. `ui/branches-view.js` draws the filtered list with a virtual list and paints confirmations above the body.
 
 **Conflict workspace.** `ui/conflict-workspace.js` claims the popup once per worktree operation in `shared("gitstave.prompted")`. Manual mode replaces Changes through `ui/conflict-view.js`, locks worktree writes at the controller and queued callbacks, and scopes resolve-undo to paths seen in this step. Fetch stays available. Merge tool opens a Herdr terminal after the queued review recheck. The launch releases the queue and the folder watch picks up the result. The workspace parses and colors selected conflict blocks across timer turns outside render.
+
+**Agent resolution.** `ui/agent-job.js` claims one job per Git directory in `shared("gitstave.jobs")` before awaiting any host calls. A job reattaches by terminal address and label, and reads Git once the turn ends to choose the review outcome. Worktree writes check the lock both in the controller and the queued callback. `ui/agent-job-view.js` draws progress from the watched Changes state and the local clock without persisting it.
 
 **Theme.** Views take colors from the palette `t` in `ui/theme.js`, not from Herdr's `theme()`. Both built-in palettes must have the same keys, so a new color goes into both.
 

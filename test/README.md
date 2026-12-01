@@ -7,7 +7,7 @@ From the repository root:
 
 ```sh
 node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs test/search.test.mjs test/commit-extras.test.js test/operations.test.js test/conflicts.test.mjs test/remote.test.js test/branches.test.mjs
-node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-refresh.test.js test/ui-cache.test.js test/ui-held.test.js test/ui-search.test.js test/ui-operations.test.js test/ui-commit.test.js test/ui-conflicts.test.js test/ui-remote.test.js test/ui-branches.test.js
+node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-refresh.test.js test/ui-cache.test.js test/ui-held.test.js test/ui-search.test.js test/ui-operations.test.js test/ui-commit.test.js test/ui-conflicts.test.js test/ui-remote.test.js test/ui-branches.test.js test/ui-agent-job.test.js
 node --test test/diff-rows.test.mjs test/cache.test.mjs test/conflict-blocks.test.mjs
 ```
 
@@ -237,6 +237,11 @@ Fixtures live in the system temp folder and are removed when each file ends.
   retrying a merge, the working-agent note and disabled handoff, worktree
   write locks, Fetch during manual resolution, Merge tool launching a terminal
   and refreshing through the watch, Leave, staged review, marker confirmation and Undo.
+- `ui-agent-job.test.js` uses real Git and replaces only the Herdr terminal
+  calls. It covers agent discovery and selection, launch and tab fallback, an
+  atomic claim across copies, live progress, all repository outcomes, status
+  and restart recovery, reuse on Continue, Stop and Take over, explicit lock
+  recovery, and refusal of open or queued writes.
 - `conflict-blocks.test.mjs` covers sliced parsing, all four choices, CRLF and
   missing final newlines, diff3/zdiff3 base, and whole-file fallbacks.
 

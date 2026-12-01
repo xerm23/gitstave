@@ -51,13 +51,15 @@ export function notify(spec) { const b = bench(); if (b) (b.notifications ??= []
 export function run(command, args) {
   const b = bench();
   if (b) (b.runs ??= []).push([command, args]);
-  return null;
+  return b?.run?.(command, args) ?? null;
 }
 export function commands() {
   return bench()?.commands ?? [{ name: "terminal.open", args: ["argv", "folder", "place"].map((name) => ({ name })) }];
 }
 export function terminals() { return bench()?.terminals ?? []; }
-export function hc() { return Promise.resolve({ code: 0, stdout: "", stderr: "" }); }
+export function hc(args) {
+  return Promise.resolve().then(() => bench()?.hc?.(args) ?? { code: 0, stdout: "", stderr: "" });
+}
 export function home() { return ""; }
 export function appHome() { return globalThis.__gcAppHome ?? ""; }
 export function readTextFile(path) {
@@ -69,7 +71,7 @@ export function readTextFile(path) {
   });
 }
 export function writeTextFile() { return Promise.resolve(null); }
-export function knownAgents() { return Promise.resolve([]); }
+export function knownAgents() { return Promise.resolve().then(() => bench()?.knownAgents?.() ?? []); }
 export function setShared(key, value) { const b = bench(); if (b) (b.shared ??= {})[key] = value; }
 export function shared(key) { return bench()?.shared?.[key]; }
 

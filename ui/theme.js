@@ -1,4 +1,5 @@
-import { appHome, readTextFile, theme as appTheme } from "herdr";
+import { theme as appTheme } from "herdr";
+import { readModSettings } from "./mod-settings.js";
 
 // Gitstave's two built-in palettes: Pastel Graphite (dark, from Lazygit) and
 // Pastel Paper, its light counterpart. Every key of one exists in the other,
@@ -112,12 +113,7 @@ export function resolveTheme(overrides, preset = "dark") {
 }
 
 export async function loadTheme() {
-  try {
-    const raw = await readTextFile(`${appHome()}/mods/gitstave/mod.json`);
-    settings = (JSON.parse(raw ?? "{}") ?? {}).settings;
-  } catch {
-    settings = null;
-  }
+  settings = await readModSettings();
   loaded = true;
   // `settings.theme.name` pins a palette; anything else (absent, invalid)
   // follows the Herdr theme the window is currently drawn with.

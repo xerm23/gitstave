@@ -58,8 +58,6 @@ function workingAgent(root, worktrees) {
 export class ConflictWorkspace {
   constructor(app) {
     this.app = app;
-    // Phase 5 can supply the agent choice and its start handler here.
-    this.agent = null;
     this.reset();
   }
 
@@ -81,10 +79,17 @@ export class ConflictWorkspace {
     return record?.choice === "manual";
   }
 
-  sync(cx, { fresh = false, dirty = false } = {}) {
+  sync(cx, { fresh = false, dirty = false, suppressPrompt = false } = {}) {
     const app = this.app, key = this.key(), c = app.changes;
     if (fresh) this.fresh = true;
     if (!key || !this.fresh || !app.readable() || !c.review) return;
+    if (app.agentJob.locked()) {
+      if (this.prompt || this.manual || this.ask) {
+        this.prompt = this.manual = this.ask = null;
+        cx.notify();
+      }
+      return;
+    }
     let record = records()[key];
     if (!fresh) {
       if (app.hidden()) return;
@@ -119,7 +124,7 @@ export class ConflictWorkspace {
     }
     if (paths.length && !record && !app.hidden()) {
       const firstPaths = !c.operation && previous?.id === id ? previous.firstPaths : paths;
-      record = { id, step, paths, firstPaths, choice: this.manual ? "manual" : null };
+      record = { id, step, paths, firstPaths, choice: this.manual ? "manual" : suppressPrompt ? "later" : null };
       update(key, record);
       if (!record.choice) this.openPrompt(cx);
     } else if (record && paths.length) {
@@ -142,20 +147,22 @@ export class ConflictWorkspace {
 
   openPrompt(cx) {
     const app = this.app, key = this.key(), c = app.changes;
-    if (!key || !app.readable() || !c.conflictCount || !c.review || app.hidden()) return;
+    if (!key || !app.readable() || !c.conflictCount || !c.review || app.hidden() || app.agentJob.locked()) return;
     const agent = workingAgent(app.repo.root, app.worktrees);
     const record = records()[key];
     this.prompt = { key, id: identity(c, record), count: c.conflictCount, operation: c.operation,
       previousChoice: record?.choice ?? null,
       working: agent ? agent.program?.name ?? agent.app ?? agent.title ?? "An agent" : null,
-      choice: this.agent?.onStart ? this.agent.choice ?? "agent" : "manual" };
+      choice: "manual" };
     app.handle.focus();
+    app.agentJob.loadAgents(this.prompt, cx);
     cx.notify();
   }
 
   choose(choice, cx) {
     const { app, prompt } = this;
     if (!prompt || this.key() !== prompt.key || identity(app.changes, records()[prompt.key]) !== prompt.id) return;
+    if (app.agentJob.locked()) return;
     const existing = records()[prompt.key];
     if ((existing?.choice ?? null) !== prompt.previousChoice) {
       this.prompt = null;
@@ -166,14 +173,14 @@ export class ConflictWorkspace {
     const record = existing?.id === prompt.id ? existing
       : { id: prompt.id, step: stepKey(c), paths: c.conflicts.map(({ path }) => path),
         firstPaths: c.conflicts.map(({ path }) => path) };
+    if (choice === "agent" && !app.agentJob.start(app.agentJob.catalog?.selected, c, cx)) return;
     this.prompt = null;
     if (choice === "abort") {
       this.openChoice(record, this.manual ? "manual" : "later");
       app.requestOperation("abort", cx, Boolean(this.manual));
-    } else if (choice === "agent" && this.agent?.onStart) {
+    } else if (choice === "agent") {
       this.openChoice(record, "agent");
       this.manual = this.ask = null;
-      this.agent.onStart(cx);
     } else if (choice === "manual") {
       this.enterManual(this.openChoice(record, "manual"), cx);
       app.setView("changes", cx);
@@ -198,6 +205,17 @@ export class ConflictWorkspace {
     app.discardAsk = app.discardRowsAsk = app.restoreAsk = app.stashAsk = app.dropAsk = app.operationAsk = null;
     if (app.rowAsk && !app.rowAsk.busy) app.dismissCommitDialog();
     cx.notify();
+  }
+
+  takeOver(cx, previousPaths = []) {
+    const key = this.key(), c = this.app.changes;
+    if (!key || !this.app.readable() || !c.review || this.app.agentJob.locked()) return;
+    const previous = records()[key];
+    const paths = [...new Set([...previousPaths, ...c.conflicts.map(({ path }) => path)])];
+    const record = { id: identity(c, previous), step: stepKey(c), paths, firstPaths: previous?.firstPaths ?? paths };
+    this.enterManual(this.openChoice(record, "manual"), cx);
+    this.app.setView("changes", cx);
+    this.load(cx);
   }
 
   leave(cx) {
@@ -343,7 +361,7 @@ export class ConflictWorkspace {
   run(action, cx, options, checked) {
     const { app, manual } = this;
     const file = checked?.file ?? this.selectedFile();
-    if (!manual || !file || file.submodule || app.writing || app.syncSpace(cx)) return;
+    if (!manual || !file || file.submodule || app.writing || app.agentJob.locked() || app.syncSpace(cx)) return;
     if (action === "block" && (options?.path !== file.path || options.text !== manual.preview?.text)) return;
     const { repo, gen } = app, root = repo.root;
     const review = checked?.review ?? manual.review;
@@ -368,7 +386,7 @@ export class ConflictWorkspace {
     app.pendingWrites++;
     app.writing = true;
     manual.message = null;
-    const current = () => app.current(gen, root) && this.manual === manual && this.locked();
+    const current = () => app.current(gen, root) && this.manual === manual && this.locked() && !app.agentJob.locked();
     cx.notify();
     cx.spawn(async (cx) => {
       let result;

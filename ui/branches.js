@@ -141,7 +141,7 @@ export class Branches {
 
   openAsk(kind, row, cx) {
     const state = this.snapshot();
-    if (!state || this.job || this.app.writing || this.app.conflict.locked()) return;
+    if (!state || this.job || this.app.writing || this.app.worktreeLocked()) return;
     const ask = { kind, row, title: titles[kind], state, remotes: this.list.remotes };
     if (kind === "new-branch") {
       ask.startLabel = row?.name ?? "HEAD";
@@ -195,7 +195,7 @@ export class Branches {
 
   historyCheckout(menu, source, cx) {
     const { app } = this;
-    if (!app.current(menu.gen, menu.root) || app.conflict.locked()) return;
+    if (!app.current(menu.gen, menu.root) || app.worktreeLocked()) return;
     const state = { head: menu.head, branch: menu.branch, review: this.review(menu.head, menu.branch) };
     if (source.kind === "branch") {
       const wt = app.worktrees.find((wt) => wt.branch === source.name && !wt.current && wt.prunable === null);

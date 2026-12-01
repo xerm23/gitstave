@@ -103,6 +103,8 @@
 //   continue/skip/abort. "markers" carries warnings: { markers, binary } with
 //   file paths. A confirmed Continue passes those warnings back in the review
 //   as operationWarnings; the files are checked again before Git runs.
+//   readConflictMarkers(root) returns paths with leftover markers in the
+//   worktree or index. The agent review uses the same check as Continue.
 //
 // Writes
 //
@@ -1059,22 +1061,29 @@ function staleOperation(repo, reviewed, before, reset) {
     ?? (reviewed.keys?.length !== before.entries.length ? "The changed files moved. Review them again." : null);
 }
 
-async function operationWarnings(root, head) {
+// Shared by Continue and the agent's post-turn review. Both the working
+// tree and the index can contain markers, independently of each other.
+export async function readConflictMarkers(root) {
   const check = (scope) => git(root, [...READ, "-c", "core.quotePath=false",
     "-c", "alias.gitstave-check-markers=!LC_ALL=C git diff --no-ext-diff --no-textconv --no-color --check",
     "gitstave-check-markers", ...scope, "--"]);
-  const [worktree, index, resolved] = await Promise.all([
-    check([]), check(["--cached"]), git(root, [...READ, "ls-files", "--resolve-undo", "-z"]),
-  ]);
+  const [worktree, index] = await Promise.all([check([]), check(["--cached"])]);
   for (const result of [worktree, index]) {
     if (result.code !== 0 && result.code !== 2) throw new Error(gitMessage(result));
   }
-  if (resolved.code !== 0) throw new Error(gitMessage(resolved));
   const markers = new Set();
   for (const line of `${worktree.stdout}\n${index.stdout}`.split(/\r?\n/)) {
     const match = /^(.*):\d+: leftover conflict marker\.?$/.exec(line);
     if (match) markers.add(match[1]);
   }
+  return [...markers].sort();
+}
+
+async function operationWarnings(root, head) {
+  const [markers, resolved] = await Promise.all([
+    readConflictMarkers(root), git(root, [...READ, "ls-files", "--resolve-undo", "-z"]),
+  ]);
+  if (resolved.code !== 0) throw new Error(gitMessage(resolved));
 
   // Git's resolve-undo records survive staging. Compare those paths with
   // the empty tree too, so choosing the HEAD version of a binary resolution
@@ -1096,7 +1105,7 @@ async function operationWarnings(root, head) {
       for (const row of parseNumstat(result.stdout)) if (row.added === null) binary.add(row.path);
     }
   }
-  return { markers: [...markers].sort(), binary: [...binary].sort() };
+  return { markers, binary: [...binary].sort() };
 }
 
 /**

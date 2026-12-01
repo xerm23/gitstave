@@ -30,12 +30,13 @@ export function iconButton(id, glyph, tip, onClick, t, opts = {}) {
     .when(Boolean(tip), (e) => e.child(div().text_size(11).child(tip)));
 }
 
-export function tab(id, label, active, onClick, t, count = null) {
+export function tab(id, label, active, onClick, t, count = null, indicator = null) {
   return h_flex().id(id).h(28).px(10).gap(5).flex_none().items_center().rounded(6).text_size(12)
     .when(active, (e) => e.bg(t.selected).text_color(t.foreground))
     .when(!active, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
     .cursor_pointer().on_click((_e, cx) => onClick(cx))
     .child(label)
+    .when(Boolean(indicator), (e) => e.child(indicator))
     .when(count !== null && count !== undefined, (e) => e.child(div().h(16).min_w(16).px(4).rounded(8)
       .bg(active ? t.border : t.raised).flex().items_center().justify_center().text_size(9.5).text_color(t.muted).child(String(count))));
 }

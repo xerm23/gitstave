@@ -30,6 +30,7 @@ export class El {
   opacity(value) { return this.set("opacity", value); }
   max_h(value) { return this.set("max_h", value); }
   size(...args) { return this.set("size", args); }
+  spin(ms) { this.calls.push("spin"); return this.set("spin", ms); }
   child(c) { if (c !== undefined && c !== null) this._children.push(c); return this.self(); }
   text_color(color) { return this.set("color", color); }
   bg(color) { return this.set("background", color); }

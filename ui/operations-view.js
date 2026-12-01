@@ -32,7 +32,10 @@ export function operationBar(app, t) {
   if (!op && app.stashConflict) parts.push(`${app.stashConflict.name} was kept on the stash stack.`);
   const disabled = app.writing || !app.validated || c.review?.staged === undefined;
   const button = (action, label, blocked = false) => actionButton(`gcc-operation-${action}`, label,
-    (cx) => app.requestOperation(action, cx), t, { compact: true, disabled: disabled || blocked });
+    (cx) => app.requestOperation(action, cx), t, {
+      compact: true, disabled: disabled || blocked,
+      primary: action === "continue" && app.agentJob.ready(c),
+    });
   return v_flex().flex_none()
     .when(Boolean(op || conflict), (e) => e.child(bar("gcc-operation", parts.join(" · "), conflict ? t.ansi1 : t.blocked, t)
       .when(conflict > 0, (b) => b.child(actionButton("gcc-operation-resolve", "Resolve…",
