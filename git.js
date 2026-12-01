@@ -22,6 +22,12 @@ export function git(cwd, args, options = {}) {
   return exec("git", args, { cwd, ...options });
 }
 
+// Git for Windows and macOS both provide Git's shell alias runner. The
+// alias is fixed, with the actual command and its arguments passed as argv.
+export function gitInC(cwd, args, options) {
+  return git(cwd, ["-c", "alias.gitstave-in-c=!LC_ALL=C git", "gitstave-in-c", ...args], options);
+}
+
 /** Runs any program (tar, cp, the platform opener) with Herdr's exec, which
  *  takes an argv array and never a shell line. Used by the file actions that
  *  Git itself has no command for. */

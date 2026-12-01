@@ -159,7 +159,7 @@ test("bisect allows a commit, shows a concurrent merge, and resets separately", 
   assert.equal(stopped.canCommit, true);
   write(dir, "during.txt", "during bisect\n");
   runGit(dir, ["add", "during.txt"]);
-  assert.equal((await changes.writeChanges(fixture.repo, (await read(fixture)).review, "commit", [], "during bisect")).code, "ok");
+  assert.equal((await changes.writeChanges({ ...fixture.repo, branch: null }, (await read(fixture)).review, "commit", [], "during bisect")).code, "ok");
   runGit(dir, ["merge", "topic"], 1);
   const merge = await read(fixture);
   assert.equal(merge.bisect, true);

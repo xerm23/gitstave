@@ -364,7 +364,7 @@ export class ConflictWorkspace {
   run(action, cx, options, checked) {
     const { app, manual } = this;
     const file = checked?.file ?? this.selectedFile();
-    if (!manual || !file || file.submodule || app.writing || app.agentJob.locked() || app.syncSpace(cx)) return;
+    if (!manual || !file || file.submodule || app.writing || app.branches.locked() || app.agentJob.locked() || app.syncSpace(cx)) return;
     if (action === "block" && (options?.path !== file.path || options.text !== manual.preview?.text)) return;
     const { repo, gen } = app, root = repo.root;
     const review = checked?.review ?? manual.review;
@@ -389,7 +389,8 @@ export class ConflictWorkspace {
     app.pendingWrites++;
     app.writing = true;
     manual.message = null;
-    const current = () => app.current(gen, root) && this.manual === manual && this.locked() && !app.agentJob.locked();
+    const current = () => app.current(gen, root) && this.manual === manual && this.locked()
+      && !app.agentJob.locked() && !app.branches.locked();
     cx.notify();
     cx.spawn(async (cx) => {
       let result;

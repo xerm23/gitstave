@@ -147,7 +147,7 @@ export class AgentJob {
 
   start(agent, changes, cx, reuse = null, replace = null) {
     const app = this.app, key = this.key();
-    if (!key || !agent || !app.readable() || app.writing || !changes.conflictCount || app.syncSpace(cx)) return false;
+    if (!key || !agent || !app.readable() || app.writing || app.branches.locked() || !changes.conflictCount || app.syncSpace(cx)) return false;
     if (app.branches.job && !["fetch", "prune"].includes(app.branches.job.kind)) return false;
     const previous = records()[key];
     if (locked(previous) && previous.token !== replace) return false;

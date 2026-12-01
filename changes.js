@@ -98,6 +98,7 @@
 //   repository state decides between "ok" and "unknown" — never a plain
 //   failure — and the message says Git may still be running; no caller retries
 //   it by itself.
+//   Commits and amends require the reviewed branch, including at the same HEAD.
 //   writeOperation takes a fresh Review, checks the operation and its step,
 //   and uses the same queue and hook timeout. bisect-reset is separate from
 //   continue/skip/abort. "markers" carries warnings: { markers, binary } with
@@ -1368,7 +1369,7 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
       if (fixup && (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(fixup) || amend || all || push)) {
         return writeResult(act, "invalid", "Choose a recent commit to fix up.", before);
       }
-      if ((newBranch || fixup) && (before.head !== repo.head || before.branch !== repo.branch)) {
+      if (before.branch !== repo.branch || ((newBranch || fixup) && before.head !== repo.head)) {
         return writeResult(act, "stale", "The branch or HEAD changed. Review the commit again.", before);
       }
       if (all && !Array.isArray(reviewed?.keys)) {
@@ -1429,8 +1430,11 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
         if (staged.code !== 0) {
           return writeResult(act, "git-error", gitMessage(staged), await refresh(repo), staged.stderr);
         }
+        const stagedChanges = await readChanges(repo);
+        if (stagedChanges.branch !== before.branch || stagedChanges.head !== before.head) {
+          return writeResult(act, "stale", "The branch or HEAD changed. Review the commit again." + stagedMessage, stagedChanges);
+        }
         if (push) {
-          const stagedChanges = await readChanges(repo);
           const refused = await push.check(stagedChanges);
           if (refused) return { ...refused, message: refused.message + stagedMessage, changes: stagedChanges };
         }

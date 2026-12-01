@@ -369,9 +369,10 @@ Target: an unchanged refresh under 80 ms with 3 processes in 1 round; a changed 
 
 ## Phase 7: publish, force push and pull choice
 
-- **Publish.** Without an upstream, the button becomes **Publish** and runs `git push -u <remote> HEAD:refs/heads/<branch>`, refusing if the branch on screen moved. With several remotes, ask which.
+- **Publish.** Without an upstream, the button becomes **Publish**. Recheck the reviewed branch and push `<oid>:refs/heads/<branch>` to the chosen remote. Set its upstream in a second checked step and report a tracking error separately if the push succeeded. With several remotes, ask which.
 - **An upstream with another name (V9)**, such as `feature` tracking `origin/main`, also gets Publish, to a branch of its own name. Pushing to the other name is a separate, explicit choice that names it. An upstream on remote `.` is a local branch and can't be pushed to.
 - **Force push.** Offered after a rejected push, or when the branch and its upstream have diverged. Always `--force-with-lease=<ref>:<oid>` with the remote commit that was on screen. The bare form trusts the remote-tracking ref, which a background fetch moves. The dialog lists the remote commits that would be lost.
+- **Push configuration.** A reviewed push uses `--recurse-submodules=check` for configured `check`, `on-demand`, `only` or `submodule.recurse=true`, and `no` otherwise. Implicit `push.followTags` is disabled so the push names only the reviewed ref.
 - **Pull.** When fast-forward isn't possible, ask: merge, rebase or cancel. The choice is remembered per repository. A merge passes `--no-edit`. Conflicts go to the phase 4 popup.
 - **Queue.** `runRemote` only uses the controller's queue. Move it to a write function that returns `{ ok, code, message, changes }`, like the other writes. Pull runs on the Git-directory queue. Push and fetch take it only for their checks: with phase 1's timeout, a slow pre-push hook would otherwise hold up staging for ten minutes.
 - **Progress.** Show elapsed time and a spinner. Cancelling needs a process the mod can stop, which `exec` doesn't give. Look at running it through `hc run`, as in phase 5.
@@ -419,7 +420,9 @@ Commands that run checkout or rebase hooks take phase 1's timeout. Test each act
 
 - **Undo** for the last Gitstave action where it is safe (commit, amend, merge, reset, rebase, branch delete, stash drop). Record HEAD, branch and ref values before each write, and refuse if anything moved since.
 - Undo restores commits and refs only. Uncommitted work lost to a hard reset is not in the reflog, and the button must not suggest otherwise.
+- Branch-delete Undo restores the ref and explains that any previous upstream must be set again.
 - Never undo something already pushed without the force push dialog (phase 7).
+- A timed-out push remains reserved until a later fetch, push, or remote ref read verifies the published OID at every reviewed push URL. Keep that publication evidence for Undo if a remote ref moves again.
 - A **Reflog** view for HEAD and branches: create a branch here, or reset to here.
 - Dropped stashes: keep the object id so Undo can `stash store` it again.
 

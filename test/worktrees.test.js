@@ -144,7 +144,7 @@ test("a slow pre-push hook gets the maximum timeout, and an unlabeled push is un
     const result = await writeRemote(repo, "push");
     assert.equal(result.code, "unknown");
     assert.match(result.message, /may still be running/);
-    const pushCall = globalThis.__gcExecCalls.find((call) => call.args[0] === "push");
+    const pushCall = globalThis.__gcExecCalls.find((call) => call.args.includes("push") && call.args.includes("--porcelain"));
     assert.equal(pushCall?.options?.timeout, 600_000, "the push passes the host's maximum");
     assert.notEqual(sh(origin, ["rev-parse", "main"]).trim(), sh(dir, ["rev-parse", "HEAD"]).trim(),
       "nothing was pushed");

@@ -1,7 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { chmodSync, existsSync } from "node:fs";
 import { registerHooks } from "node:module";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { cleanup, commit, initRepo, sh, temp, write } from "./helpers.js";
 import { clearStorage, Host, makeBench } from "./stubs/ui/host.mjs";
 import { clickListItem } from "./stubs/ui/builder.mjs";
@@ -98,6 +101,62 @@ function remoteFixture(root, base) {
   git(root, "push", "origin", "refs/tags/release");
   return { origin };
 }
+
+test("Changes blocks commit and stage while a same-tip checkout hook is running", async (t) => {
+  const ui = await fixture(t, (root) => {
+    git(root, "branch", "other");
+    write(root, "staged.txt", "staged\n");
+    git(root, "add", "staged.txt");
+    write(root, "later.txt", "later\n");
+    write(root, ".git/hooks/post-checkout", [
+      "#!/bin/sh", 'touch "$PWD/.git/checkout-running"', "n=0",
+      'while test "$n" -lt 400; do',
+      '  test ! -e "$PWD/.git/checkout-release" || exit 0',
+      "  sleep 0.05", "  n=$((n + 1))", "done", "exit 1",
+    ].join("\n") + "\n");
+    chmodSync(join(root, ".git/hooks/post-checkout"), 0o755);
+  });
+  await ui.popup();
+  ui.click("gbr-row-local-other");
+  ui.click("gbr-checkout");
+  try {
+    const deadline = Date.now() + 15000;
+    while (!existsSync(join(ui.root, ".git/checkout-running")) && Date.now() < deadline) await delay(20);
+    assert.equal(branch(ui.root), "other");
+    assert.ok(ui.app.branches.job);
+    ui.app.setView("changes", ui.host.cx);
+    ui.app.performWrite(ui.host.cx, "stage", ui.app.changes.groups.unstaged);
+    ui.app.performWrite(ui.host.cx, "commit", [], "wrong branch");
+    const { operation } = ui.app.changes;
+    ui.app.changes.operation = { name: "merge", label: "merge" };
+    ui.app.requestOperation("continue", ui.host.cx);
+    ui.app.runOperation({ action: "continue", review: ui.app.changes.review, gen: ui.app.gen, root: ui.root }, ui.host.cx);
+    ui.app.changes.operation = operation;
+    assert.equal(ui.app.pendingWrites, 0);
+    assert.equal(ui.app.lockReason(), "Wait for the branch action to finish.");
+  } finally {
+    write(ui.root, ".git/checkout-release", "");
+    await ui.settle();
+  }
+  assert.equal(git(ui.root, "rev-parse", "HEAD"), ui.base);
+  assert.equal(git(ui.root, "diff", "--cached", "--name-only"), "staged.txt");
+});
+
+test("Branches draws the tracking separator and running ellipsis", async (t) => {
+  const ui = await fixture(t, remoteFixture);
+  await ui.popup();
+  assert.match(words(ui.element("gbr-row-local-main")), /origin\/main/);
+  // A linked worktree adds a second status alongside the upstream.
+  const tree = temp("gitstave-ui-branch-linked-");
+  git(ui.root, "worktree", "add", "-b", "topic", tree, "origin/topic");
+  ui.app.branches.load(ui.host.cx);
+  await ui.settle();
+  assert.match(words(ui.element("gbr-row-local-topic")), / · origin\/topic/);
+  ui.click("gbr-row-remotehost-origin");
+  ui.click("gbr-fetch");
+  assert.match(words(ui.element("gbranches")), /Running…/);
+  await ui.settle();
+});
 
 test("the header loads branch groups only on demand and searches without starting Git", async (t) => {
   const ui = await fixture(t, remoteFixture);

@@ -48,7 +48,7 @@ async function fixture(t, { tracked = true, timeout = 0, preference = null } = {
   const bench = makeBench(root, {
     exec: (program, args, options) => new Promise((resolve, reject) => {
       execFile(program, args, {
-        cwd: options?.cwd, encoding: "utf8", windowsHide: true, timeout: args[0] === "push" ? timeout : 0,
+        cwd: options?.cwd, encoding: "utf8", windowsHide: true, timeout: args.includes("push") && args.includes("--porcelain") ? timeout : 0,
       }, (error, stdout, stderr) => {
         if (error && typeof error.code !== "number") reject(error);
         else resolve({ code: error?.code ?? 0, stdout, stderr });

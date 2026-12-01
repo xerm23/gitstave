@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { resolveRepo } from "../git.js";
 import { enqueueGit, gitQueueKey, readChanges, writeChanges } from "../changes.js";
 import { commitForPush, readCommitPush, resolvePushTarget, retryCommitPush, writeCommitAndPush, writeRemote } from "../remote.js";
-import { undoPushPending } from "../undo-record.js";
+import { undoPushPending, undoRecord } from "../undo-record.js";
+import { writeUndo } from "../undo.js";
 import { cleanup, commit, initRepo, sh, temp, write } from "./helpers.js";
 
 after(cleanup);
@@ -39,6 +40,125 @@ function hook(root, name, body) {
   writeFileSync(path, `#!/bin/sh\n${body}\n`);
   chmodSync(path, 0o755);
 }
+
+test("commit and amend refuse a branch switch at the same HEAD", async () => {
+  const { root, base } = fixture();
+  const { repo, changes } = await stageCommit(root);
+  sh(root, ["switch", "-c", "other"]);
+  for (const amend of [false, true]) {
+    const result = await writeChanges(repo, changes.review, "commit", [], "wrong branch", null, { amend });
+    assert.equal(result.code, "stale", result.message);
+  }
+  assert.equal(ref(root, "other"), base);
+});
+
+test("Publish sends the reviewed OID across a checkout and reports upstream setup failure", async () => {
+  const { root, origin, base } = fixture({ tracked: false });
+  sh(root, ["branch", "other", base]);
+  const tip = commit(root, "publish me", { files: { local: "local\n" } });
+  const repo = await resolveRepo(root);
+  let checks = 0;
+  const result = await writeRemote(repo, "publish", { remote: "origin" }, () => {
+    if (++checks === 2) sh(root, ["switch", "other"]);
+    return true;
+  });
+  assert.equal(result.code, "ok", result.message);
+  assert.equal(ref(origin, "main"), tip);
+  assert.equal(ref(root, "HEAD"), base);
+  assert.match(result.message, /Upstream setup failed/);
+  assert.throws(() => ref(root, "main@{upstream}"));
+});
+
+test("push, force push and Commit & push check configured submodules without pushing them or tags", async () => {
+  const { root, origin, source, base } = fixture();
+  const subOrigin = temp();
+  sh(subOrigin, ["init", "-qb", "main", "--bare"]);
+  const sub = initRepo(join(root, "deps"));
+  commit(sub, "submodule base", { files: { "sub.txt": "base\n" } });
+  sh(sub, ["remote", "add", "origin", subOrigin]);
+  sh(sub, ["push", "-u", "origin", "main"]);
+  const missing = commit(sub, "local submodule", { files: { "sub.txt": "local\n" } });
+  sh(root, ["config", "-f", ".gitmodules", "submodule.deps.path", "deps"]);
+  sh(root, ["config", "-f", ".gitmodules", "submodule.deps.url", subOrigin]);
+  sh(root, ["add", ".gitmodules"]);
+  sh(root, ["update-index", "--add", "--cacheinfo", `160000,${missing},deps`]);
+  sh(root, ["commit", "-m", "gitlink"]);
+  const repo = await resolveRepo(root);
+  for (const mode of ["check", "on-demand", "only", "true"]) {
+    if (mode === "true") {
+      sh(root, ["config", "--unset", "push.recurseSubmodules"]);
+      sh(root, ["config", "submodule.recurse", "true"]);
+    } else sh(root, ["config", "push.recurseSubmodules", mode]);
+    const pushed = await writeRemote(repo, "push");
+    assert.equal(pushed.code, "git-error", pushed.message);
+    assert.match(pushed.message, /submodule/i);
+    assert.equal(ref(origin, "main"), base);
+    assert.notEqual(ref(subOrigin, "main"), missing);
+  }
+  const remoteTip = commit(source, "remote only", { files: { remote: "remote\n" } });
+  sh(source, ["push", "origin", "main"]);
+  sh(root, ["fetch", "origin"]);
+  const review = await writeRemote(repo, "review-force");
+  assert.equal(review.code, "confirm-force", review.message);
+  const forced = await writeRemote(repo, "force-push", review);
+  assert.equal(forced.code, "git-error", forced.message);
+  assert.match(forced.message, /submodule/i);
+  assert.equal(ref(origin, "main"), remoteTip);
+  sh(origin, ["update-ref", "refs/heads/main", base]);
+  sh(root, ["fetch", "origin"]);
+  const staged = await stageCommit(root);
+  const result = await writeCommitAndPush(staged.repo, staged.changes.review, [], "keep local", {}, { info: staged.info });
+  assert.equal(result.code, "push-failed", result.message);
+  assert.match(result.message, /submodule/i);
+  assert.equal(ref(origin, "main"), base);
+  sh(root, ["config", "submodule.recurse", "false"]);
+  sh(root, ["config", "push.followTags", "true"]);
+  sh(root, ["tag", "-am", "local tag", "local-tag"]);
+  const pushed = await writeRemote(await resolveRepo(root), "push");
+  assert.equal(pushed.code, "ok", pushed.message);
+  assert.throws(() => ref(origin, "refs/tags/local-tag"));
+});
+
+test("a later fetch settles an unknown push only when its exact update is visible", async () => {
+  const { root, origin, base } = fixture();
+  const { repo, changes } = await stageCommit(root);
+  const committed = await writeChanges(repo, changes.review, "commit", [], "uncertain");
+  assert.equal(committed.ok, true, committed.message);
+  const live = await resolveRepo(root);
+  hook(root, "pre-push", "sleep 4; exit 1");
+  globalThis.__gcExecTimeoutCap = 1500;
+  let result;
+  try { result = await writeRemote(live, "push"); }
+  finally { delete globalThis.__gcExecTimeoutCap; }
+  assert.equal(result.code, "unknown", result.message);
+  assert.ok(undoPushPending(live));
+  assert.equal((await writeRemote(live, "fetch")).code, "ok");
+  assert.ok(undoPushPending(live));
+  const refused = await writeUndo(live, undoRecord(live));
+  assert.equal(refused.code, "remote");
+  assert.match(refused.message, /unknown result\. Fetch or push again/);
+  sh(origin, ["fetch", root, `${live.head}:refs/heads/main`]);
+  assert.equal((await writeRemote(live, "fetch")).code, "ok");
+  assert.equal(undoPushPending(live), false);
+  sh(origin, ["update-ref", "refs/heads/main", base]);
+  sh(root, ["fetch", "origin"]);
+  assert.equal((await writeUndo(live, undoRecord(live))).code, "published");
+});
+
+test("push uses a stable locale for Git's porcelain rejection reason", async () => {
+  const { root } = fixture();
+  const locale = process.env.LC_ALL;
+  process.env.LC_ALL = "C.UTF-8";
+  try {
+    hook(root, "pre-push", 'test "$LC_ALL" = C');
+    commit(root, "stable locale", { files: { local: "local\n" } });
+    const result = await writeRemote(await resolveRepo(root), "push");
+    assert.equal(result.code, "ok", result.message);
+  } finally {
+    if (locale === undefined) delete process.env.LC_ALL;
+    else process.env.LC_ALL = locale;
+  }
+});
 
 test("Commit & push sends the new OID, runs pre-push hooks and releases the queue for staging", async () => {
   const { root, origin, base } = fixture();
@@ -292,7 +412,7 @@ test("a reviewed force lease survives a background fetch and refuses someone els
   try {
     const stale = await writeRemote(repo, "force-push", ask);
     assert.equal(stale.code, "stale", stale.message);
-    const push = globalThis.__gcExecCalls.find((call) => call.args[0] === "push");
+    const push = globalThis.__gcExecCalls.find((call) => call.args.includes("--porcelain") && call.args.includes("push"));
     assert.ok(push?.args.includes(`--force-with-lease=refs/heads/main:${reviewed}`));
   } finally {
     globalThis.__gcExecCalls = null;

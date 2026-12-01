@@ -251,7 +251,7 @@ test("writeSwitch() passes the hook timeout and reports a cut-off switch that la
     const result = await writeSwitch(repo, {
       mode: "switch", name: "feature", targetSha: featureTip, head: ahead, branch: "main",
     });
-    const call = globalThis.__gcExecCalls.find((c) => c.args[0] === "switch");
+    const call = globalThis.__gcExecCalls.find((c) => c.args.includes("switch"));
     assert.equal(call?.options?.timeout, 600_000, "the switch passes the host's maximum");
     // The host cut Git off mid-hook, but the checkout itself had already
     // happened: the fresh state proves it, and it is never a plain failure.

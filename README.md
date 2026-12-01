@@ -62,6 +62,8 @@ commit and branch refs while preserving the current index and working files. Unc
 cannot be recovered. Undo refuses a moved ref or changed stash stack.
 It also refuses a rewind of published commits or when publication cannot be
 verified. Use the reviewed **Force push** action for remote history changes.
+Undo of a branch deletion restores the branch ref. Set its upstream again if
+it previously tracked another branch.
 
 Undo restores a dropped stash by its original object ID at the top of the
 stack. The **Reflog** tab (Ctrl+4) shows recent HEAD or local branch activity.
@@ -127,7 +129,9 @@ Use **Commit & publish** for a branch without an upstream and choose a remote if
 
 **Commit to a new branch** carries the staged changes onto the branch you name. **Fixup into a commit** picks a recent commit and uses Git's generated fixup subject. **Write message with agent** asks an installed agent to draft from a snapshot of the staged diff. Gitstave fills the form only if the draft and index have stayed unchanged.
 
-**Publish** creates or updates a branch of the same name on a remote and sets it as the upstream. If several remotes are configured, Gitstave asks which to use. A branch that tracks a differently named remote branch also offers a separate action naming that destination. A local upstream is eligible for Publish to a configured remote.
+**Publish** sends the reviewed commit to a branch of the same name on the remote, then sets its upstream. If the push succeeds but upstream setup fails, Gitstave reports that separately. If several remotes are configured, Gitstave asks which to use. A branch that tracks a differently named remote branch also offers a separate action naming that destination. A local upstream is eligible for Publish to a configured remote.
+
+Push checks that required submodule commits are available on a submodule remote when Git config requests `check`, `on-demand` or `only`, or sets `submodule.recurse=true`. Gitstave pushes the reviewed ref only, so it does not apply `push.followTags` or push submodules automatically.
 
 If a push is rejected because the remote has commits the local branch lacks, or if the branch and upstream have diverged, **Force push…** opens a review showing the remote tip and the commits that would leave the destination branch. Git verifies that exact tip before accepting the force push.
 

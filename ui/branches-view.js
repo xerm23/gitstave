@@ -29,7 +29,7 @@ function branchRow(panel, item, t) {
   const glyph = group === "local" ? row.worktree ? "folder" : row.head ? "check" : "branch"
     : group === "tag" ? "tag" : "cloud";
   const right = group === "local" ? [row.worktree && `in ${folderName(row.worktree)}`,
-    row.upstream && displayRef(row.upstream), row.track].filter(Boolean).join(" ? ")
+    row.upstream && displayRef(row.upstream), row.track].filter(Boolean).join(" · ")
     : group === "remote" ? row.sha.slice(0, 7)
     : group === "tag" ? row.annotated ? "annotated" : "lightweight" : row.url;
   return h_flex().id(`gbr-row-${group}-${row.name}`).h(ROW).flex_none().px(6).gap(6).items_center().rounded(5)
@@ -50,7 +50,7 @@ export function renderBranches(panel, t) {
     .on_mouse_down("right", (_e, cx) => cx.stop_propagation())
     .child(h_flex().flex_none().px(6).gap(6).items_center().text_size(10)
       .child(div().flex_1().font_semibold().text_color(t.foreground).child("Branches"))
-      .when(Boolean(panel.job), (e) => e.child(div().text_color(t.dim).child("Running?"))))
+      .when(Boolean(panel.job), (e) => e.child(div().text_color(t.dim).child("Running…"))))
     .child(h_flex().id("gbr-search").h(26).flex_none().px(6).gap(5).items_center()
       .rounded(5).bg(t.input).border_1().border_color(t.border)
       .child(svg(icon("search")).size(11).flex_none().text_color(t.dim))

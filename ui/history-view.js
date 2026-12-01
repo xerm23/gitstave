@@ -11,7 +11,6 @@ import { actionButton, iconButton, emptyState, chip, metricText, separator } fro
 import { decorateDiffRows, wordBand, sidePairs } from "./diff-rows.js";
 import { DIFF_ROW, diffText, diffToggles, findStrip, sideRow } from "./diff-chrome.js";
 import { syntaxColors } from "./syntax.js";
-import { conflictLockReason } from "./conflict-workspace.js";
 
 const ROW = 26;
 export { ROW };
@@ -663,7 +662,7 @@ export function renderDetail(app, t, mono, cx, full) {
       .child(iconButton("gch-detail-restore", "rotate-cw", h.restoreFrom ? "Cancel restore" : "Restore a file",
         (cx) => app.toggleRestoreFiles(cx), t, { compact: true, disabled: locked }))
       .when(locked || Boolean(h.restoreFrom), (e) => e.child(div().text_size(10).text_color(t.muted)
-        .child(locked ? conflictLockReason : "Choose a file to restore.")))))
+        .child(locked ? app.lockReason() : "Choose a file to restore.")))))
     .child(detailsBody(app, t, mono, full));
 }
 

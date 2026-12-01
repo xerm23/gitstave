@@ -19,7 +19,7 @@ export function undoDialog(app, t) {
   const note = ask.record.kind === "stash"
     ? "Restores the dropped stash at the top of the stack."
     : ask.record.kind === "branch"
-      ? `Restores ${refLabel(ask.record.ref)} at ${short(ask.record.oid)}.`
+      ? `Restores ${refLabel(ask.record.ref)} at ${short(ask.record.oid)}. Upstream configuration is not restored.`
       : "Restores the previous commit ref and keeps the current index and working files. Uncommitted changes previously lost to a hard reset cannot be recovered.";
   return v_flex().id("gc-undo-ask").absolute().inset_0().items_center().justify_center().bg(`${t.background}e6`)
     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())

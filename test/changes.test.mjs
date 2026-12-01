@@ -93,7 +93,7 @@ function repoOf(dir) {
     root: dir,
     gitDir: run(dir, "rev-parse", "--absolute-git-dir").trim(),
     commonDir: run(dir, "rev-parse", "--git-common-dir").trim(),
-    branch: tryRun(dir, "rev-parse", "--abbrev-ref", "HEAD").stdout.trim(),
+    branch: tryRun(dir, "symbolic-ref", "-q", "--short", "HEAD").stdout.trim() || null,
     head: tryRun(dir, "rev-parse", "--verify", "HEAD").stdout.trim() || null,
   };
 }

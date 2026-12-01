@@ -34,7 +34,7 @@
 //   and "unknown". Deleting anything on a remote always requires the caller's
 //   confirmation: the plan carries `confirmed`, and the message names the
 //   remote.
-import { git, gitError, READ, HOOK_TIMEOUT_MS, listWorktrees, resolveRepo, samePath } from "./git.js";
+import { git, gitError, gitInC, READ, HOOK_TIMEOUT_MS, listWorktrees, resolveRepo, samePath } from "./git.js";
 import { readHead, refName } from "./history.js";
 import { gitQueueKey, commonQueueKey, enqueueGit, readChanges, staleReason } from "./changes.js";
 import { beginUndoPush, recordDeletedBranch, recordHeadUndo } from "./undo-record.js";
@@ -262,7 +262,8 @@ export async function writeSwitch(repo, plan = {}, isCurrent) {
       let outcome;
       try {
         // post-checkout hooks run on every switch.
-        outcome = await git(root, command, { timeout: HOOK_TIMEOUT_MS });
+        const run = command === args && !stay ? gitInC : git;
+        outcome = await run(root, command, { timeout: HOOK_TIMEOUT_MS });
       } catch {
         const changes = await refresh(repo);
         const done = command === args && (stay
@@ -275,9 +276,10 @@ export async function writeSwitch(repo, plan = {}, isCurrent) {
       if (outcome.code !== 0) {
         const message = gitError(outcome, command === args ? "Git branch action failed" : "Git stash failed");
         const changes = await refresh(repo);
-        const held = /(?:already checked out|already used by worktree) (?:at )?'(.+?)'/i.exec(outcome.stderr);
+        const held = command === args && mode === "switch"
+          && (await listWorktrees(root)).find((wt) => wt.branch === name && !samePath(wt.path, root));
         if (held) {
-          return result("switch", "checked-out", `${name} is checked out in another worktree.`, changes, { worktree: held[1] });
+          return result("switch", "checked-out", `${name} is checked out in another worktree.`, changes, { worktree: held.path });
         }
         if (command === args && !plan.stash && /would be overwritten by checkout|Please commit your changes or stash them/i.test(message)) {
           return result("switch", "blocked",
@@ -389,7 +391,7 @@ export async function writeBranch(repo, action, plan = {}, isCurrent) {
     try {
       // A rebase replays commits and runs post-checkout hooks; the host's
       // maximum timeout applies. The ref writes run no hooks.
-      outcome = await git(root, args, { timeout: HOOK_TIMEOUT_MS });
+      outcome = await (act === "delete" ? gitInC : git)(root, args, { timeout: HOOK_TIMEOUT_MS });
     } catch {
       const changes = await refresh(repo);
       if (act === "rebase") await recordHeadUndo(repo, "rebase", before, changes, false, onto);
@@ -413,12 +415,12 @@ export async function writeBranch(repo, action, plan = {}, isCurrent) {
     }
     // An unmerged delete is a question, not a failure: the caller asks, then
     // retries with force-delete.
-    if ((act === "delete") && /not fully merged|use -D/i.test(message)) {
+    if (act === "delete" && /^error: the branch .* is not fully merged/im.test(outcome.stderr)) {
       return result("branch", "unmerged", `${name} is not fully merged. Delete it anyway?`, changes);
     }
-    const held = /(?:checked out at|used by worktree) '(.+?)'/i.exec(outcome.stderr);
+    const held = deleting && (await listWorktrees(root)).find((wt) => wt.branch === name && !samePath(wt.path, root));
     if (held && act !== "rebase") {
-      return result("branch", "checked-out", `${name} is checked out in another worktree.`, changes, { worktree: held[1] });
+      return result("branch", "checked-out", `${name} is checked out in another worktree.`, changes, { worktree: held.path });
     }
     return result("branch", "git-error", message, changes, { stderr: outcome.stderr });
   });
@@ -504,15 +506,14 @@ async function writeNetworkRef(repo, kind, action, plan, current) {
       const tracking = (await remoteTracking(repo))(localRef);
       if (tracking?.remote !== remote || tracking.ref !== ref) return changed(kind);
     }
-    return { remote, ref, urls: target.pushUrls, endPush: deleting ? null : beginUndoPush(repo) };
+    const push = { remote, ref, urls: target.pushUrls };
+    return { ...push, endPush: deleting ? null : beginUndoPush(repo, push, oid) };
   });
   if (prepared.code) return prepared;
-  let pushed;
   try {
-    pushed = await pushRemoteRef(repo, prepared, deleting ? null : oid, deleting ? oid : null, current);
-    return pushed;
+    return await pushRemoteRef(repo, prepared, deleting ? null : oid, deleting ? oid : null, current);
   } finally {
-    if (pushed?.code !== "unknown") prepared.endPush?.();
+    prepared.endPush?.();
   }
 }
 

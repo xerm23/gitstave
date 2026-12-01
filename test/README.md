@@ -57,12 +57,16 @@ node --test test/runtime-render.test.mjs
   after a divergent pull. Commit & push checks the exact OID, separate commit
   and push hooks, retry, publish and tracking, mismatched upstreams and push
   configuration, and HEAD or branch moves before or after the commit.
+  It also exercises same-tip commit and amend refusal, a checkout immediately
+  before Publish, submodule checks, locale-stable push output, and resolution
+  of an uncertain push when a later fetch verifies its destination.
 - `ui-remote.test.js` drives the header and dialogs through the real Git layer.
 - `branches.test.mjs` uses disposable checkouts and bare remotes for branch,
   tag and remote actions, including stale refs and destinations, checkout
   hooks, worktree holds, and signed tags verified with OpenSSH.
 - `ui-branches.test.js` drives the branch badge, search, History entry points,
   checkout and deletion confirmations, and the conflict lock through real Git.
+  It verifies the Changes write lock during checkout and the popup's status text.
   It covers Publish and explicit destination names, narrow-menu Fetch and
   counts, rejected pushes and force-push review, Pull cancellation and
   remembered choice, conflicts, and visible progress and timeout warnings.
@@ -269,7 +273,8 @@ Fixtures live in the system temp folder and are removed when each file ends.
   stale reviews, reused branch names, changed stash stacks, active
   operations, live push destinations and unavailable remotes.
 - `ui-undo.test.js` drives the real Reflog and Undo controls against Git,
-  including a named reflog, branch creation, reset, and stale confirmation.
+  including a named reflog, branch creation, reset, stale confirmation, and
+  the upstream notice when restoring a tracking branch.
 - `runtime-render.test.mjs` runs the real controller and native GPUI builders
   in an isolated Herdr check, with seeded snapshots, narrow and wide
   layouts, and both palettes. It checks every rendered overlay against the

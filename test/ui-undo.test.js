@@ -127,6 +127,25 @@ test("Undo keeps the confirmation open and explains refusal when HEAD moved afte
   assert.equal(find("gc-undo-ask"), null);
 });
 
+test("Undo of a tracking branch explains that it restores only the branch ref", async (t) => {
+  const { root, app, host, click, find, settle } = await fixture(t);
+  sh(root, ["branch", "--set-upstream-to=main", "topic"]);
+  click("gc-branches");
+  await settle();
+  const tree = app.render(host.cx);
+  clickListItem(findNode(tree, "gbr-list"), findNode(tree, "gbr-row-local-topic"), host.cx);
+  click("gbr-delete");
+  click("gbr-ask-ok");
+  await settle();
+  app.branches.close(host.cx);
+  click("gc-undo");
+  assert.match(text(find("gc-undo-ask")), /Upstream configuration is not restored/);
+  click("gc-undo-confirm");
+  await settle();
+  assert.equal(sh(root, ["rev-parse", "topic"]).trim(), sh(root, ["rev-parse", "main"]).trim());
+  assert.throws(() => sh(root, ["rev-parse", "topic@{upstream}"]));
+});
+
 test("Reflog follows the worktree and clears its branch selection on a switch", async (t) => {
   const { root, app, host, click, find, settle } = await fixture(t);
   const sibling = temp();

@@ -76,15 +76,36 @@ export function recordDroppedStash(repo, before, stash, remaining) {
 // common directory before releasing that queue so Undo can see the push.
 const pushes = new Map();
 const pushKey = (repo) => key({ gitDir: repo.commonDir || repo.gitDir, root: repo.root });
-export function beginUndoPush(repo) {
+export function beginUndoPush(repo, { urls, ref }, source) {
   const id = pushKey(repo);
-  const active = pushes.get(id) ?? new Set();
-  pushes.set(id, active);
-  const marker = {};
-  active.add(marker);
-  return () => {
-    active.delete(marker);
-    if (!active.size) pushes.delete(id);
+  const state = pushes.get(id) ?? { active: new Set(), published: new Set(), version: 0 };
+  pushes.set(id, state);
+  const marker = { urls: new Set(urls), root: repo.root, ref, source, uncertain: false };
+  state.active.add(marker);
+  state.version++;
+  return (uncertain = false) => {
+    if (marker.uncertain || !state.active.has(marker)) return;
+    if (uncertain) marker.uncertain = true;
+    else state.active.delete(marker);
+    state.version++;
   };
 }
-export const undoPushPending = (repo) => Boolean(pushes.get(pushKey(repo))?.size);
+export const undoPushPending = (repo) => Boolean(pushes.get(pushKey(repo))?.active.size);
+export const undoPushVersion = (repo) => pushes.get(pushKey(repo))?.version ?? 0;
+export const undoPublishedTips = (repo) => [...(pushes.get(pushKey(repo))?.published ?? [])];
+
+export function uncertainUndoPushes(repo) {
+  return [...(pushes.get(pushKey(repo))?.active ?? [])].filter((marker) => marker.uncertain);
+}
+
+// Only observe pushes already uncertain before the remote read started. A
+// missing/different tip proves nothing about a hook that could still run.
+export function observeUndoPush(repo, marker, url) {
+  const state = pushes.get(pushKey(repo));
+  if (!state?.active.has(marker) || !marker.urls.delete(url) || marker.urls.size) return;
+  // Keep the pushed OID as evidence even if the remote ref changes
+  // again before Undo reads it. Retiring the reservation cannot hide it.
+  state.published.add(marker.source);
+  state.active.delete(marker);
+  state.version++;
+}

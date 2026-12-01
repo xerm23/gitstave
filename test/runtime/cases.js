@@ -146,6 +146,11 @@ export const cases = {
   }),
   "Branches popup and action rows": view(["gbr-backdrop", "gbr-actions", "runtime-rows-gbr-list"], branches,
     { check: ["branchBackdrop", "renderBranches"] }),
+  "Changes during a branch write": view(["Wait for the branch action to finish."], (app) => {
+    changes(app);
+    app.branches.job = { kind: "checkout", gitDir: app.repo.gitDir };
+    app.branches.writes.add(app.branches.job);
+  }),
   "Narrow remote menu": view(["gc-remote-menu", "gc-fetch"], (app) => { app.remoteOpen = true; }, { narrow: true }),
   "Remote progress": view(["gc-remote-progress"], (app) => {
     app.remoteBusy = { action: "fetch", label: "Fetching", started: Date.now(), gen: app.gen, repo: app.repo };
@@ -183,8 +188,8 @@ export const cases = {
     app.branches.ask = { kind: "new-tag", title: "New tag", tagMode: "annotated", state: { head } };
   }),
   "Undo dialog": overlay("undoDialog", "gc-undo-ask", (app) => {
-    app.reflog.ask = { record: { kind: "branch", action: "delete branch", ref: tracking.ref, oid: parent } };
-  }),
+    app.reflog.ask = { record: { kind: "branch", action: "delete branch", ref: local.ref, oid: parent } };
+  }, { expect: ["gc-undo-ask", "Upstream configuration is not restored."] }),
   "Conflict action confirmation": overlay("conflictConfirmation", "gc-conflict-confirm", (app) => {
     app.conflict.ask = { action: "undo", file: conflictFile };
   }),

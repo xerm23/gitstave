@@ -3,7 +3,7 @@
 import { git, gitError, HOOK_TIMEOUT_MS, READ, listWorktrees, resolveRepo, samePath } from "./git.js";
 import { commonQueueKey, currentCheck, enqueueGit, gitQueueKey, readChanges } from "./changes.js";
 import { listStashes } from "./stashes.js";
-import { branchRef, clearUndo, undoLog, undoPushPending, undoRecord } from "./undo-record.js";
+import { branchRef, clearUndo, uncertainUndoPushes, undoLog, undoPublishedTips, undoPushPending, undoPushVersion, undoRecord } from "./undo-record.js";
 
 const oid = (value) => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value ?? "") && !/^0+$/.test(value);
 const reply = (code, message, changes = null) => ({ ok: code === "ok", code, message, changes });
@@ -72,7 +72,7 @@ async function publication(repo, from, to, base) {
     if (!Number(count)) throw new Error("Could not identify the rewritten history.");
     const unpublished = await read(root, ["rev-list", "--count", ...range, "--not", "--remotes", "--"]);
     if (unpublished !== count) return "published";
-    const tips = await remoteTips(root);
+    const tips = [...new Set([...undoPublishedTips(repo), ...await remoteTips(root)])];
     if (tips.length && (await read(root, ["rev-parse", "--is-shallow-repository"])).trim() === "true") return "remote";
     // Bound each argv. An unavailable object makes the check inconclusive.
     for (let i = 0; i < tips.length; i += 75) {
@@ -104,7 +104,9 @@ export function writeUndo(repo, record, isCurrent) {
   const current = currentCheck(isCurrent);
   const key = gitQueueKey(repo), common = commonQueueKey(repo);
   const cancelled = () => reply("cancelled", "The worktree is no longer selected.");
-  const pushBusy = () => reply("remote", "Wait for the current push to finish before undoing.");
+  const pushBusy = () => reply("remote", uncertainUndoPushes(repo).length
+    ? "An earlier push has an unknown result. Fetch or push again to verify it before undoing."
+    : "Wait for the current push to finish before undoing.");
   const run = () => enqueueGit(key, async () => {
     if (!current()) return cancelled();
     if (!record || undoRecord(repo) !== record) return stale("The last Gitstave action changed. Review Undo again.");
@@ -122,6 +124,7 @@ export function writeUndo(repo, record, isCurrent) {
 
     const root = repo.root;
     const changesHead = record.kind === "head" || record.kind === "interactive";
+    const pushVersion = undoPushVersion(repo);
     let args;
     if (changesHead) {
       const log = await undoLog(root, "HEAD");
@@ -164,7 +167,7 @@ export function writeUndo(repo, record, isCurrent) {
       args = ["stash", "store", "-m", record.message, record.oid];
     } else return stale();
     if (!current()) return cancelled();
-    if (changesHead && undoPushPending(repo)) return pushBusy();
+    if (changesHead && (undoPushPending(repo) || undoPushVersion(repo) !== pushVersion)) return pushBusy();
     let result;
     try {
       result = await git(root, args, { timeout: HOOK_TIMEOUT_MS });

@@ -1,7 +1,7 @@
 // The header popup and History share the same reviewed branch writes.
 import { InputState } from "gpui-base";
 import { readBranches, writeBranch, writeRemote, writeSwitch, writeTag } from "../branches.js";
-import { conflictLockReason } from "./conflict-workspace.js";
+import { samePath } from "../git.js";
 
 const titles = {
   "new-branch": "New branch", rename: "Rename branch", upstream: "Set upstream",
@@ -14,6 +14,7 @@ const titles = {
 export class Branches {
   constructor(app) {
     this.app = app;
+    this.writes = new Set();
     this.field = InputState.new({ placeholder: "Search branches, tags and remotes…" });
     this.input = InputState.new({});
     this.message = InputState.new({});
@@ -26,6 +27,11 @@ export class Branches {
       field.on("submit", (_e, cx) => this.confirm(cx));
     }
     this.reset();
+  }
+
+  locked(except) {
+    const dir = this.app.repo?.gitDir;
+    return Boolean(dir && [...this.writes].some((job) => job !== except && samePath(job.gitDir, dir)));
   }
 
   reset() {
@@ -291,22 +297,24 @@ export class Branches {
     if (!app.readable() || this.job || app.writing) return;
     const ask = this.ask;
     const fetch = write === writeRemote && (action === "fetch" || action === "prune");
-    const writable = () => fetch ? app.current(gen, repo.root) : app.canWriteWorktree(gen, repo.root);
-    if (!writable()) {
-      if (ask) ask.error = conflictLockReason;
-      else app.lastMessage = conflictLockReason;
+    if (!(fetch ? app.current(gen, repo.root) : app.canWriteWorktree(gen, repo.root))) {
+      if (ask) ask.error = app.lockReason();
+      else app.lastMessage = app.lockReason();
       cx.notify();
       return;
     }
-    const job = this.job = { kind: action ?? "checkout" };
+    const job = this.job = { kind: action ?? "checkout", gitDir: repo.gitDir };
+    if (!fetch) this.writes.add(job);
     if (ask) Object.assign(ask, { busy: true, error: null });
     else this.error = null;
     cx.notify();
     cx.spawn(async (cx) => {
-      const current = () => this.job === job && writable();
+      const current = () => this.job === job
+        && (fetch ? app.current(gen, repo.root) : app.canWriteWorktree(gen, repo.root, job));
       let result;
       try { result = action ? await write(repo, action, plan, current) : await write(repo, plan, current); }
       catch (e) { result = { code: "git-error", message: String(e?.message ?? e) }; }
+      this.writes.delete(job);
       if (this.job !== job || !app.current(gen, repo.root)) {
         if (app.readable() && repo.commonDir === app.repo.commonDir) app.refreshAll(cx);
         return;

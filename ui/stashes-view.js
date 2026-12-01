@@ -11,7 +11,6 @@ import { decorateDiffRows, diffWidth, wordBand } from "./diff-rows.js";
 import { syntaxColors } from "./syntax.js";
 import { fileIcon, isLight } from "./file-icons.js";
 import { DIFF_ROW } from "./changes-view.js";
-import { conflictLockReason } from "./conflict-workspace.js";
 
 const STASH_ROW = 34, FILE_ROW = 24;
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -158,7 +157,7 @@ function detail(app, t, mono, cx) {
     .child(actionButton("gcs-drop", "Drop…", (cx) => entry && app.openDropStashAsk(entry, cx), t,
       { compact: true, disabled: locked || !entry || Boolean(app.stashActionBusy) }))
     .when(locked, (e) => e.child(div().text_size(10).text_color(t.muted)
-      .child(app.agentJob.locked() ? "The agent is resolving conflicts in this worktree." : conflictLockReason)));
+      .child(app.agentJob.locked() ? "The agent is resolving conflicts in this worktree." : app.lockReason())));
   return v_flex().flex_1().min_h(0)
     .child(header)
     .when(Boolean(entry), (e) => e.child(applyRow))

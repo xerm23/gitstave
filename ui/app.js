@@ -936,12 +936,16 @@ export default class Gitstave extends View {
     return !this.closed && !this.checkingMode && Boolean(this.repo) && this.validated && !this.resolving;
   }
 
-  worktreeLocked() {
-    return this.agentJob.locked() || this.conflict.locked();
+  worktreeLocked(branchJob) {
+    return this.branches.locked(branchJob) || this.agentJob.locked() || this.conflict.locked();
   }
 
-  canWriteWorktree(gen, root) {
-    return this.current(gen, root) && !this.worktreeLocked();
+  lockReason() {
+    return this.branches.locked() ? "Wait for the branch action to finish." : conflictLockReason;
+  }
+
+  canWriteWorktree(gen, root, branchJob) {
+    return this.current(gen, root) && !this.worktreeLocked(branchJob);
   }
 
   // Runs in every tab and runs no Git: frees stuck read flags, restarts a
@@ -2320,7 +2324,7 @@ export default class Gitstave extends View {
     ]);
     if (this.worktreeLocked()) {
       return groups.map((group) => group.map((item) => CONFLICT_LOCKED_ACTIONS.has(item.id)
-        ? { ...item, disabled: true, hint: conflictLockReason } : item));
+        ? { ...item, disabled: true, hint: this.lockReason() } : item));
     }
     return groups;
   }
@@ -3427,7 +3431,8 @@ export default class Gitstave extends View {
       changes: this.changes, mode: this.commitMode, all: this.commitAll,
       validated: this.validated, writing: this.writing,
     });
-    if (this.worktreeLocked()) button.blocked = "This worktree is locked.";
+    if (this.branches.locked()) button.blocked = this.lockReason();
+    else if (this.worktreeLocked()) button.blocked = "This worktree is locked.";
     if (button.mode === "fixup" && this.commitFixup) button.hint = `Fixup for ${this.commitFixup.subject}.`;
     if (!push) return button;
     const c = this.changes, info = this.commitPushInfo?.data;
@@ -3796,7 +3801,7 @@ export default class Gitstave extends View {
 
   requestOperation(action, cx, manual = false) {
     const c = this.changes;
-    if (this.agentJob.locked() || this.conflict.locked() !== manual) return;
+    if (this.branches.locked() || this.agentJob.locked() || this.conflict.locked() !== manual) return;
     if (!this.repo || !this.validated || this.writing || this.operationAsk || !c.review) return;
     if (this.syncSpace(cx)) return;
     if (action === "bisect-reset" && (!c.bisect || c.operation || c.conflictCount)) return;
@@ -3827,7 +3832,7 @@ export default class Gitstave extends View {
 
   runOperation({ action, review, warnings, gen, root, manual = false }, cx) {
     if (!this.current(gen, root) || !this.validated || this.writing ||
-        this.agentJob.locked() || this.conflict.locked() !== manual) return;
+        this.branches.locked() || this.agentJob.locked() || this.conflict.locked() !== manual) return;
     const repo = this.repo;
     this.pendingWrites++;
     this.writing = true;
@@ -3837,7 +3842,8 @@ export default class Gitstave extends View {
     const token = warnings ? { ...review, operationWarnings: warnings } : review;
     const agent = action === "continue" && this.agentJob.job();
     const task = prior.catch(() => {}).then(() => writeOperation(repo, token, action,
-      () => this.current(gen, root) && !this.agentJob.locked() && this.conflict.locked() === manual));
+      () => this.current(gen, root) && !this.branches.locked() && !this.agentJob.locked()
+        && this.conflict.locked() === manual));
     this.writeQueues.set(root, task.catch(() => {}));
     cx.spawn(async (cx) => {
       let result;
