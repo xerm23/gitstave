@@ -1,6 +1,6 @@
 // Owns the prompt and workspace for the current worktree. The shared record
 // is claimed in one script turn, before painting the prompt in its owner.
-import { panes, shared, setShared } from "herdr";
+import { panes, run, shared, setShared } from "herdr";
 import { changeDiff } from "../changes.js";
 import { readConflicts, conflictSideNames, readConflictText, startConflictPreview, writeConflict } from "../conflicts.js";
 import { parseConflictSlice } from "../conflict-blocks.js";
@@ -348,6 +348,10 @@ export class ConflictWorkspace {
     const { repo, gen } = app, root = repo.root;
     const review = checked?.review ?? manual.review;
     if (!review) return;
+    if (action === "tool") {
+      if (!app.canLaunchTerminal()) return;
+      options = { openTool: (argv) => run("terminal.open", { place: "tab", folder: root, argv }) };
+    }
     if (action === "open") {
       cx.spawn(async (cx) => {
         const error = await openWithDefault(`${root}/${file.path}`);
@@ -376,7 +380,7 @@ export class ConflictWorkspace {
       if (result.code === "markers") {
         this.ask = { action, review: result.changes.review, file, confirmed: result.digest };
         app.handle.focus();
-      } else {
+      } else if (action !== "tool" || !result.ok) {
         manual.message = result.message || null;
         if (result.changes) app.applyConflictResult(result.changes, cx);
         else await app.refreshChanges(cx, { refresh: true, quiet: true, dirty: true });

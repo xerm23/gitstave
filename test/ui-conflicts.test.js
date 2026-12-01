@@ -1,4 +1,4 @@
-﻿import test, { after } from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { cleanup, temp, write } from "./helpers.js";
@@ -248,4 +248,54 @@ test("block controls, marker confirmation and Undo are connected to the real wor
   click(client, ui, "gc-conflict-confirm-write");
   await ui.settled();
   assert.match(runGit(fixture.dir, ["status", "--short"]), /UU one.txt/);
+});
+
+test("Fetch updates remote refs while the manual workspace keeps Pull and Push locked", async (t) => {
+  const fixture = divergent();
+  const origin = temp("gitstave-conflict-origin-");
+  runGit(fixture.dir, ["clone", "-q", "--bare", ".", origin]);
+  runGit(fixture.dir, ["remote", "add", "origin", origin]);
+  startOperation(fixture, "merge");
+  const ui = await harness(t, fixture.dir);
+  const client = await ui.open();
+  click(client, ui, "gc-conflict-start");
+  await ui.settled();
+  client.narrow = false;
+  assert.equal(element(client, ui, "gc-pull").attrs.opacity, 0.45);
+  assert.equal(element(client, ui, "gc-push").attrs.opacity, 0.45);
+  assert.equal(element(client, ui, "gc-fetch").attrs.opacity, undefined);
+  click(client, ui, "gc-fetch");
+  await ui.settled();
+  assert.equal(runGit(fixture.dir, ["rev-parse", "origin/main"]).trim(), fixture.main);
+  assert.match(runGit(fixture.dir, ["status", "--short"]), /UU one.txt/);
+  assert.ok(element(client, ui, "gc-conflict-workspace"));
+});
+
+test("Merge tool opens a Herdr terminal and its staged resolution arrives through the watch", async (t) => {
+  const fixture = divergent();
+  startOperation(fixture, "merge");
+  runGit(fixture.dir, ["config", "merge.tool", "gitstave-fixture"]);
+  runGit(fixture.dir, ["config", "mergetool.gitstave-fixture.cmd", 'printf "tool resolved\\n" > "$MERGED"']);
+  runGit(fixture.dir, ["config", "mergetool.gitstave-fixture.trustExitCode", "true"]);
+  runGit(fixture.dir, ["config", "mergetool.keepBackup", "false"]);
+  const ui = await harness(t, fixture.dir);
+  const client = await ui.open();
+  click(client, ui, "gc-conflict-start");
+  await ui.settled();
+  click(client, ui, "gc-conflict-tool");
+  await ui.settled();
+  assert.deepEqual(ui.host.bench.runs, [["terminal.open", {
+    place: "tab", folder: client.repo.root, argv: ["git", "--literal-pathspecs", "mergetool", "--no-prompt", "--", "one.txt"],
+  }]]);
+  assert.equal(client.writing, false);
+  assert.match(runGit(fixture.dir, ["status", "--short"]), /UU one.txt/);
+  const [, { argv }] = ui.host.bench.runs[0];
+  runGit(fixture.dir, argv.slice(1));
+  assert.equal(client.changes.conflictCount, 1);
+  const watch = ui.host.bench.watches.findLast(({ dir }) => dir === client.repo.root);
+  assert.ok(watch);
+  watch.emit([`${client.repo.root}/.git/index`, `${client.repo.root}/one.txt`]);
+  await ui.settled();
+  assert.match(content(element(client, ui, "gc-conflict-workspace")), /Review staged result/);
+  assert.match(content(element(client, ui, "gc-conflict-preview")), /tool resolved/);
 });

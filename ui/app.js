@@ -4924,10 +4924,10 @@ export default class Gitstave extends View {
   }
 
   remoteDisabled(action) {
-    if (this.conflict.locked()) return true;
     const repo = this.repo;
     if (!repo || this.closed || !this.validated || this.remoteBusy || this.remoteAsk || this.writing) return true;
     if (action === "fetch") return false;
+    if (this.conflict.locked()) return true;
     if (!repo.branch || !repo.head) return true;
     return action === "pull" && (repo.bare || Boolean(this.changes.operation || this.changes.conflictCount));
   }
@@ -4999,7 +4999,8 @@ export default class Gitstave extends View {
     cx.notify();
 
     cx.spawn(async (cx) => {
-      const result = await writeRemote(repo, action, plan, () => this.canWriteWorktree(gen, repo.root));
+      const result = await writeRemote(repo, action, plan,
+        action === "fetch" ? current : () => this.canWriteWorktree(gen, repo.root));
       if (this.remoteBusy === busy) this.remoteBusy = null;
       if (this.closed) return;
       if (current()) {

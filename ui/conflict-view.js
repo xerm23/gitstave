@@ -1,4 +1,4 @@
-﻿import { div } from "gpui-kit";
+import { div } from "gpui-kit";
 import { h_flex, v_flex, v_virtual_list } from "gpui-base";
 import { actionButton } from "./chrome.js";
 import { diffText } from "./diff-chrome.js";
@@ -127,7 +127,7 @@ export function conflictView(app, t, mono) {
             .when(side2 !== side3, (b) => b.child(run("keep", "Keep file")))
             .when(!(side2 && side3), (b) => b.child(run("delete", "Delete file")))
             .when(Boolean(file.fileMode && file.fileMode !== "000000"), (b) => b.child(run("open", "Open")))
-            .child(run("tool", "Merge tool"))
+            .child(run("tool", "Merge tool", { disabled: blocked || !app.canLaunchTerminal() }))
             .child(run("mark", "Mark resolved", { primary: true })))
           .when(!remaining && !isStaged && !file?.undo, (e) => e.child(note("No staged differences for this file.", t))))
         .child(codePreview(app, t, mono))));

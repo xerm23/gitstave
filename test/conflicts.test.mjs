@@ -1,15 +1,16 @@
-﻿import test, { after } from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanup, commit, initRepo, temp, write } from "./helpers.js";
 import { divergent, runGit, startOperation } from "./operation-fixtures.js";
+import { exec } from "./stubs/host.mjs";
 
 globalThis.__gcAppHome = temp("gitstave-conflict-patches-");
 const { conflictSideNames, readConflictText, readConflicts, startConflictPreview, writeConflict } = await import("../conflicts.js");
 const { parseConflictSlice } = await import("../conflict-blocks.js");
-const { readChanges } = await import("../changes.js");
+const { enqueueGit, gitQueueKey, readChanges } = await import("../changes.js");
 const { resolveRepo } = await import("../git.js");
 after(cleanup);
 
@@ -141,16 +142,38 @@ test("Undo restores a two-sided conflict that was resolved by deleting the file"
   assert.match(readFileSync(join(dir, path), "utf8"), /<<<<<<<[^\n]*\nstage 2/);
 });
 
-test("Git's configured merge tool resolves only the reviewed path", async () => {
+test("a queued Merge tool launch validates the review and releases its queue before the terminal exits", async () => {
   const { dir, repo, changes } = await fixture([1, 2, 3], "working\n");
   output(dir, "config", "merge.tool", "gitstave-fixture");
-  output(dir, "config", "mergetool.gitstave-fixture.cmd", 'printf "tool resolved\\n" > "$MERGED"');
+  output(dir, "config", "mergetool.gitstave-fixture.cmd",
+    'n=0; while test "$n" -lt 600 && ! test -f release-tool; do n=$((n+1)); sleep 0.05; done; test -f release-tool && printf "tool resolved\\n" > "$MERGED"');
   output(dir, "config", "mergetool.gitstave-fixture.trustExitCode", "true");
   output(dir, "config", "mergetool.keepBackup", "false");
-  const result = await writeConflict(repo, changes.review, path, "tool");
-  assert.equal(result.code, "ok", result.message);
-  assert.equal(result.changes.conflictCount, 0);
+  let terminal;
+  const openTool = (argv) => {
+    assert.deepEqual(argv, ["git", "--literal-pathspecs", "mergetool", "--no-prompt", "--", path]);
+    terminal = exec(argv[0], argv.slice(1), { cwd: repo.root });
+    return terminal;
+  };
+  const stale = await writeConflict(repo, { ...changes.review, staged: "" }, path, "tool", { openTool });
+  assert.equal(stale.code, "stale");
+  assert.equal(terminal, undefined);
+  let checks = 0;
+  const moved = await writeConflict(repo, changes.review, path, "tool", { openTool }, () => ++checks === 1);
+  assert.equal(moved.code, "stale");
+  assert.equal(terminal, undefined);
+  const launch = writeConflict(repo, changes.review, path, "tool", { openTool });
+  try {
+    const result = await launch;
+    assert.equal(result.code, "ok", result.message);
+    assert.ok(terminal);
+    assert.equal(await enqueueGit(gitQueueKey(repo), async () => (await readChanges(repo)).conflictCount), 1);
+  } finally {
+    write(dir, "release-tool", "");
+    if (terminal) assert.equal((await terminal).code, 0);
+  }
   assert.equal(readFileSync(join(dir, path), "utf8"), "tool resolved\n");
+  assert.equal((await readChanges(repo)).conflictCount, 0);
 });
 
 test("a submodule is listed and cannot be written, and a queued write can lose its workspace", async () => {

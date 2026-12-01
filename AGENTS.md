@@ -78,7 +78,7 @@ The header comments of `history.js`, `changes.js` and `stashes.js` are the contr
 
 **Commit menu.** `ui/commit-menu.js` derives the split button's mode and label and draws the menu after the body. The controller captures the visible unstaged rows when Commit all is selected, and `writeChanges` stages and commits in one queue entry. Sign off is stored by common Git directory. Recent messages are read only when requested.
 
-**Conflict workspace.** `ui/conflict-workspace.js` claims the popup once per worktree operation in `shared("gitstave.prompted")`. Manual mode replaces Changes through `ui/conflict-view.js`, locks the controller and queued write callbacks, and scopes resolve-undo to paths seen in this step. The workspace parses and colors selected conflict blocks across timer turns outside render.
+**Conflict workspace.** `ui/conflict-workspace.js` claims the popup once per worktree operation in `shared("gitstave.prompted")`. Manual mode replaces Changes through `ui/conflict-view.js`, locks worktree writes at the controller and queued callbacks, and scopes resolve-undo to paths seen in this step. Fetch stays available. Merge tool opens a Herdr terminal after the queued review recheck. The launch releases the queue and the folder watch picks up the result. The workspace parses and colors selected conflict blocks across timer turns outside render.
 
 **Theme.** Views take colors from the palette `t` in `ui/theme.js`, not from Herdr's `theme()`. Both built-in palettes must have the same keys, so a new color goes into both.
 

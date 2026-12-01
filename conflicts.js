@@ -1,9 +1,9 @@
-﻿// Uses the Changes queue and review token for index and worktree edits.
+// Uses the Changes queue and review token for index and worktree edits.
 // A conflict workspace remembers its paths, but Git owns their stages and Undo.
 import { readTextFile, window } from "herdr";
 import { mkdir, unlink, writeFile } from "fs/promises";
 import { currentCheck, enqueueGit, gitQueueKey, MAX_DIFF_BYTES, MAX_DIFF_LINES, operationKey, PATCH_DIR, readChanges, staleReason, validPath } from "./changes.js";
-import { git, gitError, HOOK_TIMEOUT_MS, READ } from "./git.js";
+import { git, gitError, READ } from "./git.js";
 import { replaceConflictBlock, startConflictParse } from "./conflict-blocks.js";
 
 const oid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
@@ -133,6 +133,7 @@ async function conflictMarkers(repo, path) {
 /** Writes only the reviewed path, and only while the workspace still owns it.
  *  Undo restores index stages before recreating the worktree conflict.
  *  A block write changes the worktree alone and refuses a changed worktree file.
+ *  For Merge tool, the queue covers review and terminal launch only.
  */
 export function writeConflict(repo, reviewed, path, action, options, isCurrent) {
   const result = (code, message, changes, extra) => ({ ok: code === "ok", code, message, changes, ...extra });
@@ -157,9 +158,9 @@ export function writeConflict(repo, reviewed, path, action, options, isCurrent) 
     const checkout = (side) => exec(["checkout-index", "-f", `--stage=${side}`, "--", path]);
     const add = () => exec(["add", "--", path]);
     const remove = () => exec(["rm", "-f", "--", path]);
-    async function exec(args, opts) {
+    async function exec(args) {
       if (!current()) throw moved;
-      const res = await git(repo.root, [...flags, ...args], opts);
+      const res = await git(repo.root, [...flags, ...args]);
       if (res.code !== 0) throw new Error(gitError(res));
     }
     try {
@@ -176,7 +177,10 @@ export function writeConflict(repo, reviewed, path, action, options, isCurrent) 
         const next = block && replaceConflictBlock(text, block, choice);
         if (typeof next !== "string" || !await applyBlock(repo, path, text, next, current)) return stale(before);
       } else if (action === "tool") {
-        await exec(["mergetool", "--no-prompt", "--", path], { timeout: HOOK_TIMEOUT_MS });
+        if (typeof options?.openTool !== "function") return result("invalid", "A Herdr terminal is needed to open Merge tool.", before);
+        if (!current()) return stale(before, moved.message);
+        options.openTool(["git", "--literal-pathspecs", "mergetool", "--no-prompt", "--", path]);
+        return result("ok", "", null);
       } else if (action === "delete" && !(side2 && side3)) {
         await remove();
       } else if (action === "keep" && side2 !== side3) {
