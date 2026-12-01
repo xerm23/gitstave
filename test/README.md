@@ -6,8 +6,8 @@ mod's `herdr` import to a small host that runs `git` with `execFile`.
 From the repository root:
 
 ```sh
-node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs test/search.test.mjs test/commit-extras.test.js test/operations.test.js test/conflicts.test.mjs test/remote.test.js
-node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-refresh.test.js test/ui-cache.test.js test/ui-held.test.js test/ui-search.test.js test/ui-operations.test.js test/ui-commit.test.js test/ui-conflicts.test.js test/ui-remote.test.js
+node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs test/search.test.mjs test/commit-extras.test.js test/operations.test.js test/conflicts.test.mjs test/remote.test.js test/branches.test.mjs
+node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-refresh.test.js test/ui-cache.test.js test/ui-held.test.js test/ui-search.test.js test/ui-operations.test.js test/ui-commit.test.js test/ui-conflicts.test.js test/ui-remote.test.js test/ui-branches.test.js
 node --test test/diff-rows.test.mjs test/cache.test.mjs test/conflict-blocks.test.mjs
 ```
 
@@ -54,6 +54,11 @@ node --test test/diff-rows.test.mjs test/cache.test.mjs test/conflict-blocks.tes
   review and broken leases, staging during a pre-push hook, and conflicts
   after a divergent pull.
 - `ui-remote.test.js` drives the header and dialogs through the real Git layer.
+- `branches.test.mjs` uses disposable checkouts and bare remotes for branch,
+  tag and remote actions, including stale refs and destinations, checkout
+  hooks, worktree holds, and signed tags verified with OpenSSH.
+- `ui-branches.test.js` drives the branch badge, search, History entry points,
+  checkout and deletion confirmations, and the conflict lock through real Git.
   It covers Publish and explicit destination names, narrow-menu Fetch and
   counts, rejected pushes and force-push review, Pull cancellation and
   remembered choice, conflicts, and visible progress and timeout warnings.

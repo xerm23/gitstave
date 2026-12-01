@@ -35,6 +35,8 @@ import { canSkipOperation, operationDialog } from "./operations-view.js";
 import { ConflictWorkspace, conflictLockReason } from "./conflict-workspace.js";
 import { conflictConfirmation, conflictPrompt, conflictView } from "./conflict-view.js";
 import { pullPreference, remoteDialog, remoteProgress } from "./remote-view.js";
+import { Branches } from "./branches.js";
+import { branchBackdrop, renderBranches, renderBranchAsk } from "./branches-view.js";
 import { amendBlock, commitBlock, commitButtonState, commitSignOff, FOOTER_HEIGHT, rememberCommitSignOff, renderCommitMenu, renderRecentAsk } from "./commit-menu.js";
 import { renderStashes } from "./stashes-view.js";
 import { renderFileHistory } from "./file-history-view.js";
@@ -443,6 +445,7 @@ export default class Gitstave extends View {
     this.commitSubject = InputState.new({ placeholder: "Commit subject" });
     this.commitBody = TextareaState.new({ placeholder: "Description", rows: 2 });
     this.searchField = InputState.new({ placeholder: "Search files…" });
+    this.branches = new Branches(this);
     this.stashMessage = InputState.new({ placeholder: "Optional stash message" });
     // The History search field (`/` focuses it) and the diff-find strip's
     // field. Both are view-only: never cached, cleared on switches.
@@ -574,6 +577,7 @@ export default class Gitstave extends View {
   }
 
   resetLoads() {
+    this.branches.reset();
     this.rowMenu = null;
     this.rowMenuItem = null;
     this.commitMenu = null;
@@ -2209,6 +2213,12 @@ export default class Gitstave extends View {
     groups.push([
       { id: "branch", label: "New branch…", glyph: "branch" },
       { id: "tag", label: "New tag…", glyph: "tag" },
+      ...m.sources.map((ref, i) => ({
+        id: `branch-checkout-${i}`,
+        label: m.worktrees?.some((wt) => wt.branch === ref.name && wt.prunable === null && !sameWorktreePath(wt.path, m.root))
+          ? `Open that worktree · ${ref.name}` : `Checkout branch ${ref.name}`,
+        glyph: "branch", disabled: this.repo?.bare || this.conflict.locked() || Boolean(marked > 1),
+      })),
     ]);
     if (m.branch && m.sources.length && m.hash !== m.head) {
       groups.push([{ id: "merge", label: `Merge into ${m.branch}…`, glyph: "merge" }]);
@@ -2300,6 +2310,13 @@ export default class Gitstave extends View {
     const m = this.rowMenu;
     if (!m) return;
     this.rowMenu = null;
+    const branchCheckout = /^branch-checkout-(\d+)$/.exec(id);
+    if (branchCheckout) {
+      const source = m.sources[Number(branchCheckout[1])];
+      if (source && !this.repo?.bare && !(m.marks?.length > 1)) this.branches.historyCheckout(m, source, cx);
+      cx.notify();
+      return;
+    }
     const worktreeAction = /^worktree-(open|space)-(\d+)$/.exec(id);
     if (worktreeAction) {
       const wt = m.worktrees[Number(worktreeAction[2])];
@@ -2414,6 +2431,11 @@ export default class Gitstave extends View {
     if (ask.kind === "branch" || ask.kind === "tag") {
       const name = String(this.rowInput?.value() ?? "").trim();
       if (!name) { ask.error = "Enter a name."; cx.notify(); return; }
+      if (ask.kind === "branch" && ask.switchTo) {
+        if (!this.validated || this.writing || this.branches.job) return;
+        this.branches.historyCreate(ask, name, cx);
+        return;
+      }
       plan.name = name;
     }
     if (ask.kind === "merge") {
@@ -4126,9 +4148,15 @@ export default class Gitstave extends View {
               .text_color(t.foreground).bg(t.input).border_1().border_color(t.border).rounded(5).px(7)),
           div().text_size(9.5).text_color(t.dim)
             .child(ask.kind === "branch"
-              ? "Creates the branch at this commit and keeps the current checkout. Git reports a duplicate name."
-              : "Creates a lightweight tag at this commit. Git reports a duplicate name."),
-        ], [cancel(), run(ask.kind === "branch" ? "Create branch" : "Create tag", (cx) => this.commitAskExec(cx))]));
+              ? "Creates the branch at this commit."
+              : "Creates a lightweight tag at this commit."),
+          ask.kind === "branch" && !this.repo?.bare && actionButton("gch-ask-switch",
+            ask.switchTo ? "✓ Switch to it" : "Switch to it", (cx) => {
+              ask.switchTo = !ask.switchTo;
+              cx.notify();
+            }, t, { active: ask.switchTo, disabled: ask.busy, compact: true }),
+        ], [cancel(), run(ask.kind === "branch" ? (ask.switchTo ? "Create and switch" : "Create branch") : "Create tag",
+          (cx) => this.commitAskExec(cx))]));
     }
 
     if (ask.kind === "merge") {
@@ -5220,6 +5248,7 @@ export default class Gitstave extends View {
       .child(this.body(t, mono, cx))
       .child(this.footer(t))
       .when(Boolean(this.commitMenu), (e) => e.child(renderCommitMenu(this, t)))
+      .when(this.branches.open, (e) => e.child(branchBackdrop(this.branches)).child(renderBranches(this.branches, t)))
       // The confirmations paint last of all: children paint in order, and a
       // dialog added before the body is painted over by it — present in the
       // tree, freezing the pane's handlers, and invisible.
@@ -5233,6 +5262,7 @@ export default class Gitstave extends View {
       .when(Boolean(this.recentCommitAsk), (e) => e.child(renderRecentAsk(this, t)))
       .when(Boolean(this.remoteAsk), (e) => e.child(remoteDialog(this, t)))
       .when(Boolean(this.operationAsk), (e) => e.child(operationDialog(this, t)))
+      .when(Boolean(this.branches.ask), (e) => e.child(renderBranchAsk(this.branches, t)))
       .when(Boolean(this.conflict.ask), (e) => e.child(conflictConfirmation(this, t)))
       .when(Boolean(this.conflict.prompt), (e) => e.child(conflictPrompt(this, t)));
   }
@@ -5410,7 +5440,10 @@ export default class Gitstave extends View {
         detached: Boolean(repo?.head && !repo?.branch),
         ahead: tracked ? this.changes.ahead : 0, behind: tracked ? this.changes.behind : 0,
         maxWidth: this.narrow ? 108 : 200,
-      })
+      }).when(!target && this.readable(), (e) => e.id("gc-branches").cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => this.branches.toggle(cx)))
       : null;
     const close = this.overlay
       ? div().id("gc-close").h(24).px(7).rounded(5).text_size(14).text_color(t.muted).cursor_pointer()
@@ -5567,6 +5600,14 @@ export default class Gitstave extends View {
     if (this.remoteAsk) {
       if (key === "escape") this.chooseRemote(cx, this.remoteAsk);
       cx.stop_propagation();
+      return;
+    }
+    if (this.branches.ask || this.branches.open) {
+      if (key === "escape") {
+        if (this.branches.ask) this.branches.cancel(cx);
+        else this.branches.close(cx);
+        cx.stop_propagation();
+      }
       return;
     }
     if (this.operationAsk) {
@@ -5851,6 +5892,7 @@ export default class Gitstave extends View {
     if (this.menuMode) { this.closed = true; return; }
     this.closed = true;
     this.dismissCommitDialog();
+    this.branches?.release();
     this.gen++;
     this.watch.cancel();
     try { this.historyScroll.release(); } catch {}

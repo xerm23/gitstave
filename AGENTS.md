@@ -18,10 +18,10 @@ Run from the repository root. The suites need different import hooks, so a bare 
 
 ```sh
 # Git-backed suites, real git in temp repositories (about 60 s)
-node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs test/search.test.mjs test/commit-extras.test.js test/operations.test.js test/conflicts.test.mjs test/remote.test.js
+node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs test/search.test.mjs test/commit-extras.test.js test/operations.test.js test/conflicts.test.mjs test/remote.test.js test/branches.test.mjs
 
 # UI suites, real controller and views on a stub host (about 20 s)
-node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-refresh.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-cache.test.js test/ui-held.test.js test/ui-search.test.js test/ui-operations.test.js test/ui-commit.test.js test/ui-conflicts.test.js test/ui-remote.test.js
+node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-refresh.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-cache.test.js test/ui-held.test.js test/ui-search.test.js test/ui-operations.test.js test/ui-commit.test.js test/ui-conflicts.test.js test/ui-remote.test.js test/ui-branches.test.js
 
 # Pure modules, no hooks
 node --test test/diff-rows.test.mjs test/cache.test.mjs test/conflict-blocks.test.mjs
@@ -58,6 +58,7 @@ herdr-app check .
 - `search.js`: flat paged commit searches over Git history, optionally scoped to selected branches.
 - `commit-extras.js`: commit permalinks, patch export and detached worktree creation.
 - `stashes.js`: the stash stack, built on `changes.js` queues and checks.
+- `branches.js`: reads the branch, tag and remote list on demand and reviews branch, tag and remote mutations. Shared ref writes take the common queue before the worktree queue. Remote actions use the fetch and push helpers in `remote.js` and release the queues before Git contacts the remote.
 - `remote.js` handles fetch, pull, push, publish and force push. Pull owns the Git-directory queue. Fetch and push release it after their checks. Push target resolution is shared with other callers, and a force push uses the one ref and OID in its review.
 - `watch.js`: turns folder events into changes, refs, meta and stash invalidations, sorting `worktrees/` paths so a sibling checkout's own writes wake nothing. Directory reports — a bare entry name, a bare `refs/heads` — wake nothing either: a real change always reports the file itself, and Windows flushes directory mtimes late.
   Git configuration edits wake History and Changes so the remote header picks up changes to upstream tracking.
@@ -77,6 +78,8 @@ The header comments of `history.js`, `changes.js` and `stashes.js` are the contr
 **Two kinds of menu.** History's row menu is drawn inside the view (`rowMenu`). The Changes row menu is a popup overlay, which is a separate instance of this mod running with `mode: "menu"`. It gets plain-data props and sends its command back through `shared("gitstave.menu.<token>")`; the owner rechecks everything before acting. Anything in `init`, `render` or `close` has to handle `menuMode`.
 
 **Commit menu.** `ui/commit-menu.js` derives the split button's mode and label and draws the menu after the body. The controller captures the visible unstaged rows when Commit all is selected, and `writeChanges` stages and commits in one queue entry. Sign off is stored by common Git directory. Recent messages are read only when requested.
+
+**Branches popup.** `ui/branches.js` owns the popup state and handles checkout from History. Loading the popup takes five parallel Git reads, including the fetch refspecs that identify remote branches, and runs only on demand. `ui/branches-view.js` draws the filtered list with a virtual list and paints confirmations above the body.
 
 **Conflict workspace.** `ui/conflict-workspace.js` claims the popup once per worktree operation in `shared("gitstave.prompted")`. Manual mode replaces Changes through `ui/conflict-view.js`, locks worktree writes at the controller and queued callbacks, and scopes resolve-undo to paths seen in this step. Fetch stays available. Merge tool opens a Herdr terminal after the queued review recheck. The launch releases the queue and the folder watch picks up the result. The workspace parses and colors selected conflict blocks across timer turns outside render.
 

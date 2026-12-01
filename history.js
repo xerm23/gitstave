@@ -335,7 +335,7 @@ function pageSizeOf(snapshot) {
 // HEAD in one process. Attached prints the sha and refs/heads/<branch>,
 // detached the sha and "HEAD". Unborn fails, and only then is the branch name
 // read from the symbolic ref; head is null.
-async function readHead(root) {
+export async function readHead(root) {
   const result = await git(root, ["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"]);
   if (result.code === 0) {
     const [sha, full] = result.stdout.split(/\r?\n/).map((line) => line.trim());

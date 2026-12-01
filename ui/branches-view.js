@@ -1,0 +1,251 @@
+// Branch popup and confirmations. The grouped list uses the same virtual
+// list as History so opening a repository with many refs stays cheap.
+import { div, svg } from "gpui-kit";
+import { h_flex, v_flex, v_virtual_list, Input } from "gpui-base";
+import { asPath } from "../git.js";
+import { icon } from "./icons.js";
+import { actionButton, chip } from "./chrome.js";
+
+const ROW = 24;
+const compact = { compact: true };
+const folderName = (path) => asPath(path).split("/").at(-1);
+const displayRef = (ref) => ref.replace(/^refs\/(heads|remotes)\//, "");
+
+function branchRow(panel, item, t) {
+  if (!item.row) {
+    const disabled = Boolean(panel.job || panel.app.writing || panel.app.conflict.locked());
+    return h_flex().h(ROW).flex_none().px(6).items_center().text_size(10)
+      .child(div().flex_1().text_color(t.dim).child(item.label))
+      .when(Boolean(item.button), (e) => e.child(actionButton(`gbr-${item.kind}`, item.button,
+        (cx) => panel.openAsk(item.kind, null, cx), t, { ...compact, disabled: disabled
+          || (item.kind === "new-tag" && !panel.list?.head)
+          || (item.kind === "new-branch" && !panel.list?.head && panel.app.repo.bare) })));
+  }
+  const { group, row } = item;
+  const active = panel.selected === item;
+  const glyph = group === "local" ? row.worktree ? "folder" : row.head ? "check" : "branch"
+    : group === "tag" ? "tag" : "cloud";
+  const right = group === "local" ? [row.worktree && `in ${folderName(row.worktree)}`,
+    row.upstream && displayRef(row.upstream), row.track].filter(Boolean).join(" ? ")
+    : group === "remote" ? row.sha.slice(0, 7)
+    : group === "tag" ? row.annotated ? "annotated" : "lightweight" : row.url;
+  return h_flex().id(`gbr-row-${group}-${row.name}`).h(ROW).flex_none().px(6).gap(6).items_center().rounded(5)
+    .text_size(11).cursor_pointer().when(active, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
+    .on_click((_e, cx) => panel.select(item, cx))
+    .child(svg(icon(glyph)).size(11).flex_none().text_color(active ? t.accent : t.muted))
+    .child(div().min_w(0).flex_1().truncate().text_color(active ? t.accent : t.foreground).child(row.name))
+    .when(Boolean(right), (e) => e.child(div().max_w(155).truncate().text_size(9.5).text_color(t.dim).child(right)));
+}
+
+export function renderBranches(panel, t) {
+  const { app, rows, selected } = panel;
+  const top = app.narrow ? 68 : 46;
+  return v_flex().id("gbranches").absolute().left(6).top(top)
+    .w(Math.max(1, Math.min(360, (app.width || 360) - 12)))
+    .max_h(Math.max(1, (app.height || 480) - top - 6))
+    .p(6).gap(5).rounded(7).border_1().border_color(t.border).bg(t.popover).shadow_md()
+    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+    .on_mouse_down("right", (_e, cx) => cx.stop_propagation())
+    .child(h_flex().flex_none().px(6).gap(6).items_center().text_size(10)
+      .child(div().flex_1().font_semibold().text_color(t.foreground).child("Branches"))
+      .when(Boolean(panel.job), (e) => e.child(div().text_color(t.dim).child("Running?"))))
+    .child(h_flex().id("gbr-search").h(26).flex_none().px(6).gap(5).items_center()
+      .rounded(5).bg(t.input).border_1().border_color(t.border)
+      .child(svg(icon("search")).size(11).flex_none().text_color(t.dim))
+      .child(Input.new(panel.field).id("gbr-search-input").flex_1().min_w(0).h(22)
+        .text_size(11).text_color(t.foreground)))
+    .when(Boolean(panel.error), (e) => e.child(div().id("gbr-error").px(6).text_size(10.5)
+      .text_color(t.ansi1).child(panel.error)))
+    .when(panel.loading, (e) => e.child(div().px(6).text_size(10.5).text_color(t.dim).child("Reading branches…")))
+    .when(rows.length > 0, (e) => e.child(v_virtual_list("gbr-list", rows.length, ROW, (i) => rows[i].key,
+      ({ start, end }) => rows.slice(start, end).map((item) => branchRow(panel, item, t)))
+      .h(Math.min(260, rows.length * ROW)).min_h(0).w_full()))
+    .when(Boolean(selected), (e) => e.child(v_flex().id("gbr-actions").flex_none().gap(4).p(6)
+      .rounded(6).bg(t.surface).border_1().border_color(t.border)
+      .child(div().w_full().truncate().text_size(10).text_color(t.dim).child(selected.row.name))
+      .child(h_flex().flex_wrap().gap(5).children(actionsFor(panel, selected, t)))));
+}
+
+export function branchBackdrop(panel) {
+  const close = (_e, cx) => {
+    cx.stop_propagation();
+    if (!panel.ask) panel.close(cx);
+  };
+  return div().id("gbr-backdrop").absolute().inset_0().top(panel.app.narrow ? 68 : 38)
+    .on_mouse_down("left", close)
+    .on_mouse_down("right", close);
+}
+
+function actionsFor(panel, { group, row }, t) {
+  const { app } = panel;
+  const busy = Boolean(panel.job || app.writing);
+  const act = (id, label, callback, opts = {}) => actionButton(`gbr-${id}`, label, callback, t,
+    { ...compact, ...opts, disabled: !opts.navigation
+      && (busy || opts.disabled || (!opts.fetch && app.conflict.locked())) });
+  const ask = (id, label, kind, opts) => act(id, label, (cx) => panel.openAsk(kind, row, cx), opts);
+  const run = (id, label, action, opts) => act(id, label, (cx) => panel.act(action, cx), opts);
+  if (group === "local" || group === "remote") {
+    const checkout = row.worktree
+      ? act("open-worktree", "Open that worktree", (cx) => app.selectWorktree(row.worktree, cx), { primary: true, navigation: true })
+      : run("checkout", "Checkout", "checkout", { primary: true,
+        disabled: row.head || app.repo.bare || (group === "remote" && !row.branch) });
+    const create = ask("new-from-row", "New branch…", "new-branch");
+    const rebase = ask("rebase", "Rebase onto it…", "rebase", { disabled: row.head || !panel.list.branch || app.repo.bare });
+    if (group === "remote") return [checkout, create, rebase,
+      ...(row.remote ? [ask("delete-remote-branch", `Delete on ${row.remote}…`, "delete-remote-branch")] : [])];
+    return [checkout, create, rebase, ask("rename", "Rename…", "rename"),
+      ask("delete", "Delete…", "delete", { disabled: row.head || Boolean(row.worktree) }),
+      run("ff", "Fast-forward", "fast-forward", { disabled: row.head || Boolean(row.worktree)
+        || !row.upstream || !/behind/.test(row.track) || /ahead/.test(row.track) }),
+      ask("upstream", "Upstream…", "upstream"),
+      ...(row.upstream ? [run("unset-upstream", "Unset upstream", "unset-upstream")] : [])];
+  }
+  if (group === "tag") return [
+    ask("push-tag", "Push…", "tag-push", { disabled: !panel.list.remotes.length }),
+    ask("delete-tag", "Delete locally…", "tag-delete"),
+    ask("delete-remote-tag", "Delete on remote…", "tag-remote-delete", { disabled: !panel.list.remotes.length }),
+  ];
+  return [
+    run("fetch", "Fetch", "fetch", { primary: true, fetch: true }),
+    run("prune", "Fetch with prune", "prune", { fetch: true }),
+    ask("remote-url", "Edit URL…", "remote-url"),
+    ask("remote-rename", "Rename…", "remote-rename"),
+    ask("remote-remove", "Remove…", "remote-remove"),
+  ];
+}
+
+function tagModeRow(panel, mode, label, t) {
+  const { ask } = panel;
+  return actionButton(`gbr-tag-${mode}`, label, (cx) => {
+    ask.tagMode = mode;
+    cx.notify();
+  }, t, { ...compact, active: ask.tagMode === mode, disabled: ask.busy });
+}
+
+/** The branches dialogs: one card whose body and buttons follow `ask.kind`. */
+export function renderBranchAsk(panel, t) {
+  const { app, ask } = panel;
+  if (!ask) return null;
+  const remotes = ask.remotes ?? [];
+  const input = (state, id, label) => h_flex().gap(8).items_center().text_size(11)
+    .child(div().w(52).flex_none().text_color(t.dim).child(label))
+    .child(Input.new(state).id(id).flex_1().h(26).text_size(11)
+      .text_color(t.foreground).bg(t.input).border_1().border_color(t.border).rounded(5).px(7));
+  const pick = (list, picked, onPick, label) => (list.length > 1 ? [
+    div().text_size(10).text_color(t.dim).child(label),
+    ...list.map((item) => h_flex().id(`gbr-pick-${item.name}`)
+      .h(24).px(8).items_center().rounded(5).cursor_pointer()
+      .bg(picked === item.name ? t.selected : t.raised)
+      .hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => { if (!ask.busy && !ask.finished) onPick(item.name, cx); })
+      .child(chip(item.name, t.ansi4, t, { colored: true, glyph: "cloud" }))),
+  ] : []);
+  // The bodies and buttons per kind. `ok` is the confirming button; every
+  // write runs through the controller, which rechecks what this captured.
+  const body = [], ok = { label: "OK", danger: false };
+  if (ask.kind === "stash-switch") {
+    body.push(div().text_size(11).text_color(t.muted)
+      .child("Switching would overwrite local changes. Stash tracked and untracked changes before switching."));
+    ok.label = "Stash and switch";
+  } else if (ask.kind === "checked-out") {
+    body.push(div().text_size(11).text_color(t.muted)
+      .child(`${ask.name} is checked out in another worktree. Git refuses to check it out here twice.`));
+    body.push(div().text_size(10).text_color(t.dim).font_family("mono").child(ask.worktree));
+    ok.label = "Open that worktree";
+  } else if (ask.kind === "new-branch") {
+    body.push(input(panel.input, "gbr-ask-input", "Name"));
+    body.push(div().text_size(11).text_color(t.muted).child(`Creates the branch at ${ask.startLabel}.`));
+    if (!app.repo.bare) body.push(actionButton("gbr-switch-to", ask.switchTo ? "✓ Switch to it" : "Switch to it",
+      (cx) => { ask.switchTo = !ask.switchTo; cx.notify(); }, t,
+      { ...compact, active: ask.switchTo, disabled: ask.busy }));
+    ok.label = ask.switchTo ? "Create and switch" : "Create branch";
+  } else if (ask.kind === "rename") {
+    body.push(input(panel.input, "gbr-ask-input", "Rename"));
+    body.push(div().text_size(9.5).text_color(t.dim)
+      .child("Renames the branch everywhere Git knows it: the ref, and the checkout when it is the one here."));
+    ok.label = "Rename branch";
+  } else if (ask.kind === "upstream") {
+    body.push(input(panel.input, "gbr-ask-input", "Upstream"));
+    body.push(div().text_size(9.5).text_color(t.dim)
+      .child("Enter a local branch or a remote-tracking branch such as origin/main."));
+    ok.label = "Set upstream";
+  } else if (ask.kind === "delete") {
+    body.push(div().text_size(11).text_color(t.muted)
+      .child(ask.force
+        ? `${ask.row.name} has unmerged commits. Deleting it can make those commits hard to recover.`
+        : `Delete the local branch ${ask.row.name}?`));
+    ok.label = ask.force ? "Delete anyway" : "Delete branch";
+    ok.danger = true;
+  } else if (ask.kind === "rebase") {
+    body.push(div().text_size(11).text_color(t.muted)
+      .child(`Rebase ${ask.state.branch} onto ${ask.row.name}?`));
+    ok.label = "Rebase";
+  } else if (ask.kind === "new-tag") {
+    body.push(input(panel.input, "gbr-ask-input", "Name"));
+    body.push(input(panel.message, "gbr-ask-message", "Message"));
+    body.push(h_flex().flex_wrap().gap(5).children([
+      tagModeRow(panel, "light", "Lightweight", t),
+      tagModeRow(panel, "annotated", "Annotated", t),
+      tagModeRow(panel, "signed", "Signed", t),
+    ]));
+    body.push(div().text_size(9.5).text_color(t.dim).child(`Tags HEAD at ${(ask.state.head ?? "").slice(0, 10)}.`));
+    ok.label = "Create tag";
+  } else if (ask.kind === "tag-delete") {
+    body.push(div().text_size(11).text_color(t.muted)
+      .child(`Delete the local tag ${ask.row.name}?`));
+    ok.label = "Delete tag";
+    ok.danger = true;
+  } else if (ask.kind === "tag-push") {
+    body.push(...pick(remotes, ask.remote, (name, cx) => { ask.remote = name; cx.notify(); }, "Several remotes are configured — pick one:"));
+    body.push(div().text_size(11).text_color(t.muted)
+      .child(`Pushes refs/tags/${ask.row.name} to ${ask.remote ?? remotes[0]?.name}.`));
+    ok.label = `Push to ${ask.remote ?? remotes[0]?.name ?? "remote"}`;
+  } else if (ask.kind === "tag-remote-delete") {
+    body.push(...pick(remotes, ask.remote, (name, cx) => { ask.remote = name; cx.notify(); }, "Several remotes are configured — pick one:"));
+    body.push(div().text_size(11).text_color(t.muted)
+      .child(`Delete the tag ${ask.row.name} on ${ask.remote}?`));
+    ok.label = `Delete on ${ask.remote ?? remotes[0]?.name ?? "remote"}`;
+    ok.danger = true;
+  } else if (ask.kind === "remote-add") {
+    body.push(input(panel.input, "gbr-ask-input", "Name"));
+    body.push(input(panel.message, "gbr-ask-message", "URL"));
+    ok.label = "Add remote";
+  } else if (ask.kind === "remote-url") {
+    body.push(input(panel.input, "gbr-ask-input", "URL"));
+    ok.label = "Save URL";
+  } else if (ask.kind === "remote-rename") {
+    body.push(input(panel.input, "gbr-ask-input", "Rename"));
+    body.push(div().text_size(9.5).text_color(t.dim)
+      .child("Renames the remote; its tracking refs move with it (origin/… becomes <new>/…)."));
+    ok.label = "Rename remote";
+  } else if (ask.kind === "remote-remove") {
+    body.push(div().text_size(11).text_color(t.muted)
+      .child(`Removes the remote ${ask.row.name} and every tracking ref of it. Local branches stay; their upstreams that pointed there go blank.`));
+    body.push(div().text_size(10).text_color(t.dim).font_family("mono").child(ask.row.url));
+    ok.label = "Remove remote";
+    ok.danger = true;
+  } else if (ask.kind === "delete-remote-branch") {
+    body.push(div().text_size(11).text_color(t.muted)
+      .child(`Delete branch ${ask.row.branch} on ${ask.row.remote}?`));
+    ok.label = `Delete on ${ask.row.remote}`;
+    ok.danger = true;
+  }
+
+  return v_flex().id("gbr-ask").absolute().inset_0().items_center().justify_center()
+    .bg(`${t.background}e6`)
+    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+    .child(v_flex().w(Math.max(1, Math.min(440, (app.width || 440) - 12))).flex_none()
+      .max_h(Math.max(1, Math.min(480, (app.height || 480) - 12))).overflow_y_scrollbar().p(16).gap(10).rounded(8)
+      .bg(t.surface).border_1().border_color(t.border)
+      .child(div().id("gbr-ask-title").text_size(13).font_semibold().text_color(t.foreground).child(ask.title))
+      .children(body.filter(Boolean))
+      .when(Boolean(ask.error), (e) => e.child(div().id("gbr-ask-error").text_size(10.5)
+        .text_color(t.ansi1).child(ask.error)))
+      .child(h_flex().gap(7).items_center()
+        .when(ask.busy, (e) => e.child(div().text_size(10).text_color(t.dim).child("running…")))
+        .child(div().flex_1())
+        .child(actionButton("gbr-ask-cancel", ask.finished ? "Close" : "Cancel", (cx) => panel.cancel(cx), t,
+          { ...compact, disabled: ask.busy }))
+        .when(!ask.finished, (e) => e.child(actionButton("gbr-ask-ok", ok.label,
+          (cx) => panel.confirm(cx), t, { ...compact, primary: !ok.danger, disabled: ask.busy })))));
+}

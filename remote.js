@@ -18,6 +18,23 @@ async function read(repo, args) {
   return result.stdout;
 }
 
+export async function readRemotes(repo) {
+  const stdout = await read(repo, ["remote", "-v"]);
+  const remotes = new Map();
+  for (const line of stdout.split(/\r?\n/)) {
+    const match = /^(.+?)\t(.*?) \((fetch|push)\)$/.exec(line);
+    if (!match) continue;
+    const [, name, url, kind] = match;
+    if (!remotes.has(name)) remotes.set(name, { name, url: null, pushUrl: null, urls: [], pushUrls: [] });
+    remotes.get(name)[kind === "fetch" ? "urls" : "pushUrls"].push(url);
+  }
+  for (const remote of remotes.values()) {
+    remote.url = remote.urls[0] ?? "";
+    remote.pushUrl = remote.pushUrls[0] === remote.url ? null : remote.pushUrls[0] ?? null;
+  }
+  return [...remotes.values()];
+}
+
 async function remoteConfig(repo) {
   const result = await git(repo.root, [...READ, "config", "--null", "--get-regexp", "^(branch|push|remote)\\."]);
   if (result.code !== 0 && result.code !== 1) throw new Error(gitError(result));
@@ -30,6 +47,37 @@ async function remoteConfig(repo) {
     config.set(key, values);
   }
   return config;
+}
+
+// Invert configured fetch refspecs to find the branch represented by a
+// tracking ref. A destructive action needs a single unambiguous mapping.
+export async function remoteTracking(repo) {
+  const config = await remoteConfig(repo);
+  const remotes = [...config.keys()].filter((key) => /^remote\..+\.fetch$/.test(key));
+  const match = (pattern, ref) => {
+    if (pattern === ref) return "";
+    const star = pattern.indexOf("*");
+    if (star < 0) return null;
+    const prefix = pattern.slice(0, star), suffix = pattern.slice(star + 1);
+    return ref.startsWith(prefix) && ref.endsWith(suffix) && ref.length >= prefix.length + suffix.length
+      ? ref.slice(prefix.length, ref.length - suffix.length) : null;
+  };
+  return (trackingRef) => {
+    const targets = new Map();
+    for (const key of remotes) {
+      const remote = key.slice(7, -6), specs = config.get(key);
+      for (const spec of specs) {
+        const [from, to] = spec.replace(/^\+/, "").split(":");
+        if (!from.startsWith(HEADS) || !to) continue;
+        const glob = match(to, trackingRef);
+        if (glob === null) continue;
+        const ref = from.replace("*", glob);
+        if (specs.some((negative) => negative.startsWith("^") && match(negative.slice(1), ref) !== null)) continue;
+        targets.set(`${remote}\0${ref}`, { remote, ref });
+      }
+    }
+    return targets.size === 1 ? targets.values().next().value : null;
+  };
 }
 
 const last = (config, key) => config.get(key)?.at(-1);
@@ -153,6 +201,51 @@ async function reviewForce(repo, target, plan) {
 
 const freshChanges = (repo) => repo.bare ? null : readChanges(repo).catch(() => null);
 const unknown = (action, changes) => reply("unknown", `Git may still be running. The ${action} result is unknown.`, changes);
+
+export async function fetchRemote(repo, current, { remote, prune } = {}) {
+  if (!current()) return cancelled();
+  let result;
+  try {
+    const args = ["fetch", ...(prune ? ["--prune"] : []), ...(remote ? ["--", remote] : [])];
+    result = await git(repo.root, args, { timeout: HOOK_TIMEOUT_MS });
+  } catch {
+    return unknown(remote ? `fetch from ${remote}` : "fetch", await freshChanges(repo));
+  }
+  const changes = await freshChanges(repo);
+  return result.code === 0 ? reply("ok", remote ? `Fetched ${remote}.` : "Fetch complete.", changes)
+    : reply("git-error", gitError(result, "Fetch failed"), changes);
+}
+
+// Push a reviewed tag or remove exactly the branch/tag tip the user reviewed.
+// As with branch pushes, the network command runs after releasing the queue.
+export async function pushRemoteRef(repo, target, source, expected, current) {
+  const { ref, remote, urls } = target;
+  const deleting = source === null;
+  if (deleting && !oid(expected)) return stale();
+  if (!current()) return cancelled();
+  const args = ["push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no"];
+  if (deleting) args.push(`--force-with-lease=${ref}:${expected}`);
+  args.push("--", remote, `${source ?? ""}:${ref}`);
+  const verb = deleting ? "delete" : "push";
+  const success = (changes) => reply("ok", `${deleting ? "Deleted" : "Pushed"} ${ref} on ${remote}.`, changes);
+  let result;
+  try {
+    result = await git(repo.root, args, { timeout: HOOK_TIMEOUT_MS });
+  } catch {
+    const changes = await freshChanges(repo);
+    try {
+      const tips = await Promise.all(urls.map((url) => remoteTip(repo, url, ref)));
+      if (tips.length && tips.every((tip) => tip === source)) return success(changes);
+    } catch { /* The destination could not be verified. */ }
+    return unknown(`${verb} on ${remote}`, changes);
+  }
+  const changes = await freshChanges(repo);
+  if (result.code === 0) return success(changes);
+  if (/^!\t[^\r\n]*\t\[rejected\] \(stale info\)/m.test(result.stdout)) {
+    return reply("stale", `${ref} on ${remote} changed. Fetch and review it again.`, changes);
+  }
+  return reply("git-error", `${remote}: ${gitError(result, `Git ${verb} failed`)}`, changes);
+}
 
 async function executePush(repo, action, plan, prepared, current) {
   const { target, publish } = prepared;
@@ -288,15 +381,7 @@ export async function writeRemote(repo, action, plan = {}, isCurrent = () => tru
     });
     if (checked.code) return checked;
     if (!checked.fetch) return await executePush(repo, action, plan, checked, current);
-    if (!current()) return cancelled();
-    let result;
-    try {
-      result = await git(repo.root, ["fetch"], { timeout: HOOK_TIMEOUT_MS });
-    } catch {
-      return unknown("fetch", await freshChanges(repo));
-    }
-    return result.code === 0 ? reply("ok", "Fetch complete.", await freshChanges(repo))
-      : reply("git-error", gitError(result, "Fetch failed"), await freshChanges(repo));
+    return await fetchRemote(repo, current);
   } catch (error) {
     return reply("git-error", String(error?.message ?? error));
   }

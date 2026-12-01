@@ -44,6 +44,15 @@ Ctrl-click commits to select several. Exactly two selections open a
 comparison in click order. Open the row menu on a selected commit to
 cherry-pick the selection oldest first or revert it newest first.
 
+## Branches, tags and remotes
+
+Click the branch badge to open Branches. Search local branches, remote-tracking branches, tags and remotes. Select a row to see its actions.
+
+- Check out a local branch or create a tracking branch from a remote-tracking branch. For a branch checked out elsewhere, choose **Open that worktree**. If local edits block checkout, choose **Stash and switch** to save tracked and untracked changes, or **Cancel**.
+- Use **Checkout branch** from a commit's History menu, or select **Switch to it** when creating a branch at that commit. A differently named branch created from a remote-tracking branch has no upstream by default.
+- Rename or delete branches, set or unset an upstream, fast-forward a branch that is free in all worktrees, or rebase the current branch onto a selected branch. Rebases that stop on conflicts open the Changes conflict workspace. Deleting an unmerged branch takes a second confirmation.
+- Create lightweight, annotated or signed tags, push them to a selected remote, or delete them locally or on a remote. Add, edit, rename or remove remotes, and fetch a remote with optional pruning. Deleting a branch or tag on a remote requires confirmation that names the remote.
+
 ## Git operations
 
 The bar at the top of Local Changes shows an active merge, rebase, cherry-pick, revert, or mail patch application. It shows progress for a rebase or mail patch series and explains when continuing an edit stop will amend the current commit. Stage resolutions before clicking **Continue**. Gitstave asks before continuing with leftover conflict markers or binary resolutions it could not check. Use **Skip** where Git supports it, including when a cherry-pick or mail patch has nothing left to commit. Gitstave asks before skipping a step with local changes and before aborting an operation.
