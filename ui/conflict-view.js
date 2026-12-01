@@ -64,12 +64,18 @@ export function conflictPrompt(app, t) {
 
 export function conflictConfirmation(app, t) {
   const workspace = app.conflict, { action, file } = workspace.ask, undo = action === "undo";
+  const overwrite = action === "side2" || action === "side3" || action === "delete";
+  const title = undo ? "Undo this resolution?" : overwrite ? `Overwrite changes to ${file.path}?` : "Mark resolved with conflict markers?";
+  const description = undo ? `Git will overwrite ${file.path} when it restores the conflict.`
+    : overwrite ? "The working copy differs from Git's original conflict."
+      : `${file.path} still contains conflict markers.`;
+  const confirm = undo ? "Undo" : overwrite ? (action === "delete" ? "Delete file" : "Use selected side") : "Mark resolved";
   return dialog("confirm", [
-    header(undo ? "Undo this resolution?" : "Mark resolved with conflict markers?", t),
-    note(undo ? `Git will overwrite ${file.path} when it restores the conflict.` : `${file.path} still contains conflict markers.`, t),
+    header(title, t),
+    note(description, t),
     h_flex().gap(6).justify_end()
       .child(button("cancel", "Cancel", (cx) => workspace.confirm(false, cx), t))
-      .child(button("confirm-write", undo ? "Undo" : "Mark resolved", (cx) => workspace.confirm(true, cx), t, { primary: true })),
+      .child(button("confirm-write", confirm, (cx) => workspace.confirm(true, cx), t, { primary: true })),
   ], t);
 }
 
@@ -111,6 +117,8 @@ export function conflictView(app, t, mono) {
   const sides = workspace.sideNames();
   const isStaged = !remaining && staged.some((entry) => entry.path === manual.selected);
   const blocked = app.writing || manual.loading;
+  const worktreeReviewed = manual.preview?.path === file?.path && manual.preview && "digest" in manual.preview;
+  const overwrites = { disabled: blocked || !worktreeReviewed };
   const total = manual.paths.length, done = Math.max(0, total - remaining);
   const run = (action, label, opts) => button(action, label, (cx) => workspace.run(action, cx), t, {
     disabled: blocked, ...opts,
@@ -151,9 +159,10 @@ export function conflictView(app, t, mono) {
           .when(Boolean(file?.submodule), (e) => e.child(note("Resolve this submodule in the terminal.", t)))
           .when(Boolean(file?.resolved && file.undo && !file.submodule), (e) => e.child(run("undo", "Undo…")))
           .when(Boolean(file && !file.resolved && !file.submodule), (e) => e
-            .when(Boolean(side2 && side3), (b) => b.child(run("side2", `Use ${sides[0]}`)).child(run("side3", `Use ${sides[1]}`)))
-            .when(side2 !== side3, (b) => b.child(run("keep", "Keep file")))
-            .when(!(side2 && side3), (b) => b.child(run("delete", "Delete file")))
+            .when(Boolean(side2 && side3), (b) => b.child(run("side2", `Use ${sides[0]}`, overwrites))
+              .child(run("side3", `Use ${sides[1]}`, overwrites)))
+            .when(side2 !== side3, (b) => b.child(run("keep", "Keep file", file.fileMode === "000000" ? overwrites : undefined)))
+            .when(!(side2 && side3), (b) => b.child(run("delete", "Delete file", overwrites)))
             .when(Boolean(file.fileMode && file.fileMode !== "000000"), (b) => b.child(run("open", "Open")))
             .child(run("tool", "Merge tool", { disabled: blocked || !app.canLaunchTerminal() }))
             .child(run("mark", "Mark resolved", { primary: true })))

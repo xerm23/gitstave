@@ -1,14 +1,14 @@
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { cleanup, commit, initRepo, temp, write } from "./helpers.js";
 import { divergent, runGit, startOperation } from "./operation-fixtures.js";
 import { exec } from "./stubs/host.mjs";
 
 globalThis.__gcAppHome = temp("gitstave-conflict-patches-");
-const { conflictSideNames, readConflictText, readConflicts, startConflictPreview, writeConflict } = await import("../conflicts.js");
+const { conflictSideNames, readConflictDigest, readConflictPreview, readConflictText, readConflicts, startConflictPreview, writeConflict } = await import("../conflicts.js");
 const { parseConflictSlice } = await import("../conflict-blocks.js");
 const { enqueueGit, gitQueueKey, readChanges } = await import("../changes.js");
 const { resolveRepo } = await import("../git.js");
@@ -17,20 +17,23 @@ after(cleanup);
 const output = (dir, ...args) => runGit(dir, args);
 const path = "é space [literal].txt";
 const zero = "0".repeat(40);
-async function fixture(stages, text = null, mode = "100644") {
+async function fixture(stages, text = null, mode = "100644", filePath = path) {
   const dir = initRepo(temp("gitstave-conflicts-"));
   const head = commit(dir, "base", { files: { keep: "base\n" } });
   const repo = await resolveRepo(dir);
   const entries = stages.map((stage) => {
     write(dir, "keep", "stage " + stage + "\n");
     const id = mode === "160000" ? head : output(dir, "hash-object", "-w", "keep").trim();
-    return `${mode} ${id} ${stage}\t${path}\0`;
+    return `${mode} ${id} ${stage}\t${filePath}\0`;
   }).join("");
   write(dir, "keep", "base\n");
-  execFileSync("git", ["update-index", "-z", "--index-info"], { cwd: dir, input: `0 ${zero}\t${path}\0` + entries });
-  if (text !== null) write(dir, path, text);
+  execFileSync("git", ["update-index", "-z", "--index-info"], { cwd: dir, input: `0 ${zero}\t${filePath}\0` + entries });
+  if (text !== null) write(dir, filePath, text);
   return { dir, repo, entries, changes: await readChanges(repo) };
 }
+
+const undoConflict = async (repo, review) =>
+  writeConflict(repo, review, path, "undo", { confirmed: await readConflictDigest(repo, { path }) });
 
 for (const [code, stages, action, text, expected] of [
   ["DD", [1], "delete", null, null],
@@ -48,13 +51,18 @@ for (const [code, stages, action, text, expected] of [
     const [file] = await readConflicts(repo, changes, []);
     assert.equal(file.code, code);
     assert.deepEqual(file.stages.map(({ stage }) => stage), stages);
-    const resolved = await writeConflict(repo, changes.review, path, action);
+    const snapshot = await readConflictPreview(repo, file);
+    let resolved = await writeConflict(repo, changes.review, path, action, { digest: snapshot.digest });
+    if (action.startsWith("side")) {
+      assert.equal(resolved.code, "overwrite");
+      resolved = await writeConflict(repo, changes.review, path, action, { confirmed: resolved.digest });
+    }
     assert.equal(resolved.code, "ok", resolved.message);
     assert.equal(resolved.changes.conflictCount, 0);
     assert.equal(existsSync(join(dir, path)) ? readFileSync(join(dir, path), "utf8") : null, expected);
     const [undo] = await readConflicts(repo, resolved.changes, [path]);
     assert.equal(undo.undo, true);
-    const reopened = await writeConflict(repo, resolved.changes.review, path, "undo");
+    const reopened = await undoConflict(repo, resolved.changes.review);
     assert.equal(reopened.code, "ok", reopened.message);
     assert.equal(reopened.changes.conflictCount, 1);
     assert.equal(output(dir, "ls-files", "-u", "-z"), entries);
@@ -136,10 +144,61 @@ test("Undo restores a two-sided conflict that was resolved by deleting the file"
   output(dir, "--literal-pathspecs", "rm", "-f", "--", path);
   const resolved = await readChanges(repo);
   assert.equal(existsSync(join(dir, path)), false);
-  const undone = await writeConflict(repo, resolved.review, path, "undo");
+  const undone = await undoConflict(repo, resolved.review);
   assert.equal(undone.code, "ok", undone.message);
   assert.equal(output(dir, "ls-files", "-u", "-z"), entries);
   assert.match(readFileSync(join(dir, path), "utf8"), /<<<<<<<[^\n]*\nstage 2/);
+});
+
+test("conflict Undo refuses an obstructed parent before reopening index stages", async () => {
+  const nested = "a/" + path;
+  const { dir, repo } = await fixture([2, 3], "working\n", "100644", nested);
+  output(dir, "--literal-pathspecs", "rm", "-f", "--", nested);
+  const before = await readChanges(repo);
+  write(dir, "a", "keep this file\n");
+  const result = await writeConflict(repo, before.review, nested, "undo");
+  assert.equal(result.code, "stale", result.message);
+  assert.match(result.message, /parent/);
+  assert.equal(readFileSync(join(dir, "a"), "utf8"), "keep this file\n");
+  assert.equal(output(dir, "ls-files", "-u", "-z"), "");
+});
+
+for (const [label, stages, action, original] of [
+  ["text side", [1, 2, 3], "side2", "<<<<<<< A\na\n=======\nb\n>>>>>>> B\n"],
+  ["binary side", [1, 2, 3], "side3", Buffer.from([0, 1, 2])],
+  ["large delete", [1, 2], "delete", "x".repeat(2 * 1024 * 1024)],
+]) {
+  test(`a ${label} action refuses edits since the worktree preview`, async () => {
+    const { dir, repo, changes, entries } = await fixture(stages, original);
+    const [file] = await readConflicts(repo, changes, []);
+    const { digest, text } = await readConflictPreview(repo, file);
+    const parse = startConflictPreview(text);
+    parseConflictSlice(parse, Infinity);
+    if (label !== "text side") assert.equal(parse.unsupported, true);
+    const edited = Buffer.concat([Buffer.from(original), Buffer.from("editor changes\n")]);
+    write(dir, path, edited);
+    const result = await writeConflict(repo, changes.review, path, action, { digest });
+    assert.equal(result.code, "stale", result.message);
+    assert.deepEqual(readFileSync(join(dir, path)), edited);
+    assert.equal(output(dir, "ls-files", "-u", "-z"), entries);
+  });
+}
+
+test("conflict Undo uses the long timeout for its post-checkout hook", async () => {
+  const { dir, repo } = await fixture([2, 3], "working\n");
+  output(dir, "--literal-pathspecs", "rm", "-f", "--", path);
+  write(dir, ".git/hooks/post-checkout", "#!/bin/sh\nprintf '%s' \"$3\" > checkout-hook-ran\n");
+  chmodSync(join(dir, ".git/hooks/post-checkout"), 0o755);
+  const before = await readChanges(repo);
+  globalThis.__gcExecCalls = [];
+  try {
+    const undone = await undoConflict(repo, before.review);
+    assert.equal(undone.code, "ok", undone.message);
+    assert.equal(readFileSync(join(dir, "checkout-hook-ran"), "utf8"), "0");
+    assert.equal(globalThis.__gcExecCalls.find((call) => call.args.includes("checkout"))?.options.timeout, 600_000);
+  } finally {
+    delete globalThis.__gcExecCalls;
+  }
 });
 
 test("a queued Merge tool launch validates the review and releases its queue before the terminal exits", async () => {
@@ -186,4 +245,87 @@ test("a submodule is listed and cannot be written, and a queued write can lose i
   const result = await writeConflict(normal.repo, normal.changes.review, path, "side2", {}, () => ++checks === 1);
   assert.match(result.message, /workspace changed/);
   assert.equal(readFileSync(join(normal.dir, path), "utf8"), "working\n");
+});
+
+test("conflict Undo refuses edits made after its confirmation opened", async () => {
+  const { dir, repo } = await fixture([2, 3], "working\n");
+  output(dir, "--literal-pathspecs", "add", "--", path);
+  const before = await readChanges(repo);
+  const confirmed = await readConflictDigest(repo, { path });
+  write(dir, path, "newer work\n");
+  const refused = await writeConflict(repo, before.review, path, "undo", { confirmed });
+  assert.equal(refused.code, "stale", refused.message);
+  assert.equal(readFileSync(join(dir, path), "utf8"), "newer work\n");
+  assert.equal(output(dir, "ls-files", "-u", "-z"), "");
+  assert.equal((await undoConflict(repo, before.review)).code, "ok");
+});
+
+for (const action of ["side2", "side3"]) {
+  test(`${action} refuses a parent that became a file and a path that became a folder`, async () => {
+    const nested = "a/" + path;
+    const { dir, repo, entries, changes } = await fixture([2, 3], "working\n", "100644", nested);
+    const [file] = await readConflicts(repo, changes, []);
+    const { digest } = await readConflictPreview(repo, file);
+    rmSync(join(dir, "a"), { recursive: true });
+    write(dir, ".git/info/exclude", "/a\n");
+    write(dir, "a", "local work\n");
+    const blocked = await readChanges(repo);
+    const parent = await writeConflict(repo, blocked.review, nested, action, { digest });
+    assert.equal(parent.code, "stale", parent.message);
+    assert.match(parent.message, /parent/);
+    assert.equal(readFileSync(join(dir, "a"), "utf8"), "local work\n");
+    rmSync(join(dir, "a"));
+    write(dir, nested + "/inside", "local work\n");
+    const folder = await writeConflict(repo, (await readChanges(repo)).review, nested, action, { digest });
+    assert.equal(folder.code, "stale", folder.message);
+    assert.match(folder.message, /folder/);
+    assert.equal(readFileSync(join(dir, nested, "inside"), "utf8"), "local work\n");
+    assert.equal(output(dir, "ls-files", "-u", "-z"), entries);
+  });
+}
+
+test("a conflict file Git generated is replaced without asking, an edited one is not", async () => {
+  for (const [name, text] of [
+    ["one.txt", (side) => `line ${side}\n`],
+    ["one.bin", (side) => Buffer.from([0, side, 13, 10, 0])],
+    ["one.sh", (side) => `#!/bin/sh\necho ${side}\n`],
+  ]) {
+    for (const edited of [false, true]) {
+      const dir = initRepo(temp("gitstave-generated-"));
+      output(dir, "config", "core.autocrlf", "true");
+      const save = (side) => {
+        write(dir, name, text(side));
+        output(dir, "add", "--", name);
+        output(dir, "commit", "-qm", "side " + side);
+      };
+      save(1);
+      output(dir, "checkout", "-qb", "topic");
+      save(2);
+      output(dir, "checkout", "-q", "-");
+      save(3);
+      try { output(dir, "merge", "topic"); } catch {}
+      if (edited) write(dir, name, Buffer.concat([readFileSync(join(dir, name)), Buffer.from("mine\n")]));
+      const repo = await resolveRepo(dir);
+      const changes = await readChanges(repo);
+      const [file] = await readConflicts(repo, changes, []);
+      const { digest } = await readConflictPreview(repo, file);
+      const result = await writeConflict(repo, changes.review, name, "side3", { digest });
+      assert.equal(result.code, edited ? "overwrite" : "ok", `${name} ${edited}: ${result.message}`);
+    }
+  }
+});
+
+test("a conflict write whose index hook outlives the host is reported as unknown", async () => {
+  const { dir, repo, changes } = await fixture([1, 2], "working\n");
+  write(dir, ".git/hooks/post-index-change", "#!/bin/sh\nsleep 8\n");
+  chmodSync(join(dir, ".git/hooks/post-index-change"), 0o755);
+  globalThis.__gcExecTimeoutCap = 5_000;
+  try {
+    const result = await writeConflict(repo, changes.review, path, "keep");
+    assert.equal(result.code, "unknown", result.message);
+    assert.ok(result.changes);
+  } finally {
+    delete globalThis.__gcExecTimeoutCap;
+    await new Promise((resolve) => setTimeout(resolve, 4000));
+  }
 });

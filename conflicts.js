@@ -2,8 +2,8 @@
 // A conflict workspace remembers its paths, but Git owns their stages and Undo.
 import { readTextFile, window } from "herdr";
 import { mkdir, unlink, writeFile } from "fs/promises";
-import { currentCheck, enqueueGit, gitQueueKey, MAX_DIFF_BYTES, MAX_DIFF_LINES, operationKey, PATCH_DIR, readChanges, staleReason, validPath } from "./changes.js";
-import { git, gitError, READ } from "./git.js";
+import { currentCheck, enqueueGit, gitQueueKey, MAX_DIFF_BYTES, MAX_DIFF_LINES, operationKey, PATCH_DIR, readChanges, staleReason, validPath, worktreePathProblem, worktreeState } from "./changes.js";
+import { git, gitError, HOOK_TIMEOUT_MS, READ } from "./git.js";
 import { replaceConflictBlock, startConflictParse } from "./conflict-blocks.js";
 
 const oid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
@@ -81,6 +81,27 @@ export async function readConflictText(repo, file) {
   return readTextFile(filePath(repo, file.path)).catch(() => null);
 }
 
+/** The selected worktree file has a digest even if it has no text preview.
+ *  Pair the displayed text with the bytes reviewed by whole-file actions. */
+export async function readConflictPreview(repo, file) {
+  if (!safePath(file.path) || file.resolved || file.submodule) return null;
+  const problem = await worktreePathProblem(repo, [file.path]);
+  if (problem) throw new Error(problem);
+  const digest = (await worktreeState(repo, [file.path]))[file.path];
+  const text = digest && !digest.startsWith("link:") ? await readConflictText(repo, file) : null;
+  if (text !== null && (await worktreeState(repo, [file.path]))[file.path] !== digest) {
+    throw new Error("The conflict changed while opening its preview. Select the file again.");
+  }
+  return { digest, text };
+}
+
+/** The digest an Undo confirmation is about: the file it will overwrite. */
+export async function readConflictDigest(repo, file) {
+  const problem = await worktreePathProblem(repo, [file.path]);
+  if (problem) throw new Error(problem);
+  return (await worktreeState(repo, [file.path]))[file.path];
+}
+
 export function startConflictPreview(text) {
   return startConflictParse(text, { maxBytes: MAX_DIFF_BYTES, maxLines: MAX_DIFF_LINES });
 }
@@ -108,6 +129,7 @@ async function applyBlock(repo, path, before, after, current) {
   try {
     await mkdir(PATCH_DIR, { recursive: true });
     await writeFile(file, patch, "utf8");
+    if (await worktreePathProblem(repo, [path])) return false;
     if (!current()) return false;
     const res = await git(repo.root, [...flags, "-c", "apply.ignoreWhitespace=no", "apply", "--whitespace=nowarn", file]);
     if (res.code !== 0) return false;
@@ -123,6 +145,24 @@ async function workingDigest(repo, path) {
   return res.stdout.trim();
 }
 
+async function generatedConflict(repo, file, digest, hasBothSides) {
+  if (digest === null) return true;
+  // Changing the executable bit alone is not an edit of the content.
+  digest = digest.replace(/^executable:/, "");
+  // ort records the original conflicted worktree in AUTO_MERGE. In a
+  // one-sided conflict Git leaves the surviving side in the worktree.
+  const source = hasBothSides ? `AUTO_MERGE:${file.path}`
+    : file.stages.find(({ stage }) => stage !== 1)?.id;
+  if (!source || !present(digest)) return false;
+  // Compare the exact bytes after checkout filters, including CRLF. A clean
+  // filter on the working copy could hide edits the user wants to keep.
+  const command = 'alias.gitstave-conflict-digest=!f() { '
+    + '{ git cat-file --filters "--path=$1" "$2" || printf "Cannot read the conflict source.\\n" >&2; } '
+    + '| git hash-object --stdin; }; f';
+  const res = await git(repo.root, [...flags, "-c", command, "gitstave-conflict-digest", file.path, source]);
+  return res.code === 0 && !res.stderr && res.stdout.trim() === digest;
+}
+
 async function conflictMarkers(repo, path) {
   const res = await git(repo.root, [...flags, "grep", "--no-index", "--no-exclude-standard", "-I", "-l",
     "-E", "-e", markerPattern, "--", path]);
@@ -131,7 +171,11 @@ async function conflictMarkers(repo, path) {
 }
 
 /** Writes only the reviewed path, and only while the workspace still owns it.
- *  Undo restores index stages before recreating the worktree conflict.
+ *  File writes refuse obstructed parents and directory targets. Undo checks
+ *  this before restoring index stages as well as before recreating the file.
+ *  Whole-file replacements require the preview digest, and ask before
+ *  overwriting content that differs from Git's generated file. Undo always
+ *  asks, and takes the digest its confirmation was about.
  *  A block write changes the worktree alone and refuses a changed worktree file.
  *  For Merge tool, the queue covers review and terminal launch only.
  */
@@ -155,22 +199,55 @@ export function writeConflict(repo, reviewed, path, action, options, isCurrent) 
     if (action === "undo" ? !file.undo : file.resolved) return stale(before);
     const side2 = file.stages.some(({ stage }) => stage === 2);
     const side3 = file.stages.some(({ stage }) => stage === 3);
-    const checkout = (side) => exec(["checkout-index", "-f", `--stage=${side}`, "--", path]);
-    const add = () => exec(["add", "--", path]);
-    const remove = () => exec(["rm", "-f", "--", path]);
-    async function exec(args) {
+    const checkout = (side) => exec(["checkout-index", "-f", `--stage=${side}`, "--", path], { fileWrite: true });
+    const add = () => exec(["add", "--", path], { fileWrite: true });
+    const remove = () => exec(["rm", "-f", "--", path], { fileWrite: true });
+    let obstruction, rejected;
+    async function checkPath() {
       if (!current()) throw moved;
-      const res = await git(repo.root, [...flags, ...args]);
+      obstruction = await worktreePathProblem(repo, [path]);
+      if (obstruction) throw new Error(obstruction);
+    }
+    // Every one of these writes the index, which runs post-index-change.
+    async function exec(args, { fileWrite = false } = {}) {
+      if (fileWrite) await checkPath();
+      if (!current()) throw moved;
+      let res;
+      try {
+        res = await git(repo.root, [...flags, ...args], { timeout: HOOK_TIMEOUT_MS });
+      } catch (error) {
+        rejected = true;
+        throw error;
+      }
       if (res.code !== 0) throw new Error(gitError(res));
     }
     try {
+      const replacesFile = (action === "delete" && !(side2 && side3))
+        || (action === "side2" && side2) || (action === "side3" && side3);
+      const recreatesFile = action === "keep" && side2 !== side3 && file.fileMode === "000000";
+      if (replacesFile || recreatesFile) {
+        await checkPath();
+        const confirmed = options && Object.prototype.hasOwnProperty.call(options, "confirmed");
+        const now = (await worktreeState(repo, [path]))[path];
+        if (now !== (confirmed ? options.confirmed : options?.digest)) return stale(before);
+        if (!confirmed && replacesFile && now !== null) {
+          if (!await generatedConflict(repo, file, now, side2 && side3)) {
+            return result("overwrite", `${path} differs from Git's original conflict.`, before, { digest: now });
+          }
+          await checkPath();
+          if ((await worktreeState(repo, [path]))[path] !== now) return stale(before);
+        }
+      }
       if (action === "undo") {
+        await checkPath();
+        if ((await worktreeState(repo, [path]))[path] !== options?.confirmed) return stale(before);
         const zero = "0".repeat(file.stages[0].id.length);
         await exec(["-c", undoAlias, "gitstave-undo", `0 ${zero}\t${path}`,
           ...file.stages.map(({ mode, id, stage }) => `${mode} ${id} ${stage}\t${path}`)]);
-        if (side2 && side3) await exec(["checkout", "-m", "--", path]);
+        if (side2 && side3) await exec(["checkout", "-m", "--", path], { fileWrite: true });
         else if (side2 || side3) await checkout(side2 ? 2 : 3);
       } else if (action === "block") {
+        await checkPath();
         const text = await readConflictText(repo, file);
         if (text === null || text !== options?.text) return stale(before);
         const { block, choice } = options;
@@ -178,7 +255,8 @@ export function writeConflict(repo, reviewed, path, action, options, isCurrent) 
         if (typeof next !== "string" || !await applyBlock(repo, path, text, next, current)) return stale(before);
       } else if (action === "tool") {
         if (typeof options?.openTool !== "function") return result("invalid", "A Herdr terminal is needed to open Merge tool.", before);
-        if (!current()) return stale(before, moved.message);
+        await checkPath();
+        if (!current()) throw moved;
         options.openTool(["git", "--literal-pathspecs", "mergetool", "--no-prompt", "--", path]);
         return result("ok", "", null);
       } else if (action === "delete" && !(side2 && side3)) {
@@ -190,6 +268,7 @@ export function writeConflict(repo, reviewed, path, action, options, isCurrent) 
         await checkout(action === "side2" ? 2 : 3);
         await add();
       } else if (action === "mark") {
+        await checkPath();
         const confirmed = options?.confirmed;
         if (confirmed !== undefined) {
           if (!/^100/.test(file.fileMode) || confirmed !== await workingDigest(repo, path)) return stale(before);
@@ -205,7 +284,9 @@ export function writeConflict(repo, reviewed, path, action, options, isCurrent) 
       return result("ok", "", await readChanges(repo));
     } catch (error) {
       const after = await readChanges(repo).catch(() => null);
-      return error === moved ? stale(after, moved.message) : result("git-error", String(error?.message ?? error), after);
+      if (error === moved || obstruction) return stale(after, obstruction ?? moved.message);
+      if (rejected) return result("unknown", "The conflict action result is unknown. Git may still be running.", after);
+      return result("git-error", String(error?.message ?? error), after);
     }
   });
 }

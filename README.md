@@ -39,6 +39,9 @@ The commit drawer offers these actions too. Choose **Restore a file** from
 the menu or drawer and pick a file. You can also right-click a file in the
 drawer to restore its working copy from that commit. Gitstave asks before
 overwriting local changes.
+Restore, Discard and conflict file actions refuse a file path blocked by a
+parent file or link, or replaced by a folder. Stash save and Apply refuse to
+overwrite ignored files that the stash does not save.
 
 Ctrl-click commits to select several. Exactly two selections open a
 comparison in click order. Open the row menu on a selected commit to
@@ -78,6 +81,8 @@ The bisect bar has its own **Reset** control, which is available once active ope
 Gitstave prompts once when it sees a conflicted operation. Choose **Start** to resolve files manually, or **Decide later** to keep using Local Changes. **Resolve…** in the operation bar reopens the choices. Subsequent steps of a rebase or cherry-pick use the same choice.
 
 The manual workspace lists conflicted files alongside their named Git sides. Use a whole side, keep or delete a file where one side removed it, or open the working copy. **Merge tool** opens Git's configured tool in a Herdr terminal tab. Gitstave picks up the resolution through its folder watch. For text conflicts, the rows above each block offer either side or both in either order. Diff3 and zdiff3 conflicts also show the base. **Mark resolved** stages your edited file and asks before staging leftover conflict markers. **Undo…** restores a resolved file's conflict from Git's saved index stages and confirms before overwriting the working copy. Resolve submodule conflicts in a terminal.
+
+Choosing a side or deleting a conflict asks before replacing edits to Git's generated file. If the file changes after the preview or while the confirmation is open, review it again. This also protects binary and large files.
 
 While the workspace is active, other Gitstave writes to that worktree are locked. Fetch, History, Stashes and the worktree picker remain available. When the last conflict is resolved, review the staged diff and click **Continue** to advance the operation. Conflicts without an operation offer **Leave** to return to the regular Changes view.
 
@@ -120,6 +125,8 @@ Press and drag over the rows to select a range instead: the buttons then act on 
 ## Commits, hooks and remote actions
 
 The arrow beside **Commit** opens commit options, even when the main button is disabled. **Amend last commit** fills an empty form from HEAD and warns when HEAD is already on the upstream. **Commit all changes** stages the unstaged rows shown in Changes and commits them together with the index. The menu counts the included files and shows how many are untracked. If a hook rejects the commit, the files remain staged.
+
+When a reviewed row is a rename, Stage and **Commit all changes** stage both the destination and the source deletion.
 
 Choosing a mode updates the main button. Press it to commit, or use the chip's **×** to clear that mode. **Skip hooks** uses Git's `--no-verify` for the commit. Modes and Skip hooks reset after a successful commit or a worktree switch. **Sign off** adds Git's `Signed-off-by` trailer and is remembered across the repository's worktrees. **Recent messages** shows up to eight messages from the current branch's first-parent history and asks before replacing a draft.
 

@@ -5,14 +5,14 @@
 // Run: node --import ./test/stubs/hooks.mjs --test test/commit-extras.test.js
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 
 import { cleanup, commit, initRepo, sh, temp, write } from "./helpers.js";
 
 globalThis.__gcAppHome = temp("gitstave-line-patch-");
 const { remoteCommitUrl, saveCommitPatch, createWorktreeAt } = await import("../commit-extras.js");
-const { changeDiff, readChanges, writeDiffLines, writeRestoreFile, restoreFileState } = await import("../changes.js");
+const { changeDiff, readChanges, writeChanges, writeDiffLines, writeRestoreFile, restoreFileState, worktreeState } = await import("../changes.js");
 const { resolveRepo } = await import("../history.js");
 
 after(cleanup);
@@ -185,6 +185,60 @@ test("restoring a historical path requires confirmation before overwriting an ig
   assert.equal((await writeRestoreFile(repo, review, first, "f.txt", null, { force: true, fingerprint })).ok, true);
   assert.equal(readFileSync(join(dir, "f.txt"), "utf8"), "one\n");
 });
+
+for (const obstruction of ["ignored parent", "untracked parent", "modified tracked parent", "linked parent", "populated target"]) {
+  test(`historical Restore refuses the ${obstruction} even when forced`, async () => {
+    const dir = initRepo(temp("gitstave-restore-obstruction-"));
+    const path = "a/nested/b.txt";
+    const target = commit(dir, "nested file", { files: { [path]: "old\n", keep: "keep\n" } });
+    sh(dir, ["rm", "--", path]);
+    const files = obstruction === "ignored parent" ? { ".gitignore": "/a\n" }
+      : obstruction === "modified tracked parent" ? { a: "committed\n" } : {};
+    commit(dir, "remove nested file", { files });
+    const repo = await resolveRepo(dir);
+    const review = (await readChanges(repo)).review;
+    const kept = obstruction === "linked parent" ? "other/nested/b.txt"
+      : obstruction === "populated target" ? path + "/local.txt" : "a";
+    write(dir, kept, "preserve me\n");
+    if (obstruction === "linked parent") symlinkSync(join(dir, "other"), join(dir, "a"), "junction");
+    await assert.rejects(restoreFileState(repo, path), /parent|folder/);
+    const refused = await writeRestoreFile(repo, review, target, path, null, { force: true });
+    assert.equal(refused.code, "stale", refused.message);
+    assert.match(refused.message, /parent|folder/);
+    assert.equal(readFileSync(join(dir, kept), "utf8"), "preserve me\n");
+    if (obstruction === "linked parent") assert.equal(readFileSync(join(dir, path), "utf8"), "preserve me\n");
+  });
+}
+
+for (const action of ["historical restore", "row discard"]) {
+  test(`${action} returns fresh changes when its post-checkout hook times out`, async () => {
+    const { dir, repo, first } = await fresh();
+    write(dir, "f.txt", "local edits\n");
+    write(dir, "untracked.txt", "keep this\n");
+    const before = await readChanges(repo);
+    const expected = await worktreeState(repo, ["f.txt", "untracked.txt"]);
+    write(dir, ".git/hooks/post-checkout", "#!/bin/sh\nsleep 8\n");
+    chmodSync(join(dir, ".git/hooks/post-checkout"), 0o755);
+    globalThis.__gcExecCalls = [];
+    globalThis.__gcExecTimeoutCap = 5_000;
+    try {
+      const result = action === "historical restore"
+        ? await writeRestoreFile(repo, before.review, first, "f.txt", null, { force: true, fingerprint: expected["f.txt"] })
+        : await writeChanges(repo, before.review, "discard", before.groups.unstaged, "", null, { expected });
+      assert.equal(result.code, "unknown");
+      assert.match(result.message, /may still be running/);
+      assert.ok(result.changes);
+      assert.notEqual(readFileSync(join(dir, "f.txt"), "utf8"), "local edits\n");
+      assert.equal(readFileSync(join(dir, "untracked.txt"), "utf8"), "keep this\n");
+      assert.equal(globalThis.__gcExecCalls.find((call) => call.args.includes("restore"))?.options.timeout, 600_000);
+    } finally {
+      delete globalThis.__gcExecCalls;
+      delete globalThis.__gcExecTimeoutCap;
+      // Git for Windows can hold the checkout open until the hook exits.
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+    }
+  });
+}
 
 test("line staging revalidates the diff at the chosen context", async () => {
   const { dir, repo } = await fresh();

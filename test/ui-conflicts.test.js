@@ -246,10 +246,37 @@ test("block controls, marker confirmation and Undo are connected to the real wor
   click(client, ui, "gc-conflict-mark");
   await ui.settled();
   click(client, ui, "gc-conflict-undo");
+  await ui.settled();
   assert.match(content(element(client, ui, "gc-conflict-confirm")), /Git will overwrite one.txt/);
   click(client, ui, "gc-conflict-confirm-write");
   await ui.settled();
   assert.match(runGit(fixture.dir, ["status", "--short"]), /UU one.txt/);
+});
+
+test("Use side asks about an edited conflict and refuses a newer edit after confirmation", async (t) => {
+  const fixture = divergent();
+  startOperation(fixture, "merge");
+  write(fixture.dir, "one.txt", "editor resolution\n");
+  const ui = await harness(t, fixture.dir);
+  const client = await ui.open();
+  click(client, ui, "gc-conflict-start");
+  await ui.settled();
+  click(client, ui, "gc-conflict-side2");
+  await ui.settled();
+  assert.match(content(element(client, ui, "gc-conflict-confirm")), /Overwrite.*one.txt/);
+  assert.match(runGit(fixture.dir, ["status", "--short"]), /UU one.txt/);
+  write(fixture.dir, "one.txt", "newer editor resolution\n");
+  click(client, ui, "gc-conflict-confirm-write");
+  await ui.settled();
+  assert.match(content(element(client, ui, "gc-conflict-workspace")), /changed.*Review/i);
+  assert.match(runGit(fixture.dir, ["status", "--short"]), /UU one.txt/);
+  click(client, ui, "gc-conflict-side2");
+  await ui.settled();
+  assert.ok(element(client, ui, "gc-conflict-confirm"));
+  click(client, ui, "gc-conflict-confirm-write");
+  await ui.settled();
+  assert.equal(client.changes.conflictCount, 0);
+  assert.equal(runGit(fixture.dir, ["show", ":one.txt"]), "main\n");
 });
 
 test("Fetch updates remote refs while the manual workspace keeps Pull and Push locked", async (t) => {

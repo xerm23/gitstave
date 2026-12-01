@@ -10,8 +10,9 @@ export function exec(command, args = [], options = {}) {
   // one; the process-count list above holds only argv.
   globalThis.__gcExecCalls?.push({ command, args, options: { ...options } });
   // A test may lower the cap so a command the host would time out after ten
-  // minutes is cut off in seconds instead, and the rejection is real.
-  const timeout = Math.min(options.timeout ?? 60_000, globalThis.__gcExecTimeoutCap ?? Number.POSITIVE_INFINITY);
+  // minutes is cut off in seconds instead, and the rejection is real. Reads,
+  // which set no timeout, keep theirs: a loaded machine must not cut them.
+  const timeout = Math.min(options.timeout ?? 60_000, options.timeout ? globalThis.__gcExecTimeoutCap ?? Infinity : Infinity);
   return new Promise((resolve, reject) => {
     execFile(command, args, {
       cwd: options.cwd,

@@ -2,7 +2,7 @@
 // is claimed in one script turn, before painting the prompt in its owner.
 import { panes, run, shared, setShared } from "herdr";
 import { changeDiff } from "../changes.js";
-import { readConflicts, conflictSideNames, readConflictText, startConflictPreview, writeConflict } from "../conflicts.js";
+import { readConflicts, conflictSideNames, readConflictDigest, readConflictPreview, startConflictPreview, writeConflict } from "../conflicts.js";
 import { parseConflictSlice } from "../conflict-blocks.js";
 import { asPath } from "../git.js";
 import { parseDiffRows } from "./diff-rows.js";
@@ -296,20 +296,20 @@ export class ConflictWorkspace {
             cx.notify();
           }
         } else {
-          const text = await readConflictText(repo, file);
-          if (!current() || file.resolved || file.submodule) return;
-          const parse = startConflictPreview(text), language = languageOf(path);
+          const snapshot = await readConflictPreview(repo, file);
+          if (!current() || !snapshot) return;
+          const parse = startConflictPreview(snapshot.text), language = languageOf(path);
           const turn = (cx) => {
             if (!current()) return;
             parseConflictSlice(parse, Date.now() + 4);
             if (!parse.done) { cx.timer.after(1, turn); return; }
             if (parse.unsupported) {
-              manual.preview = { unsupported: true };
+              manual.preview = { path, digest: snapshot.digest, unsupported: true };
               cx.notify();
               return;
             }
             const incoming = operation ? null : parse.blocks[0]?.incoming?.slice(0, 64);
-            this.color(parse, path, language, incoming, current, cx);
+            this.color(parse, path, snapshot.digest, language, incoming, current, cx);
           };
           turn(cx);
         }
@@ -319,7 +319,7 @@ export class ConflictWorkspace {
     });
   }
 
-  color(parse, path, language, incoming, current, cx) {
+  color(parse, path, digest, language, incoming, current, cx) {
     const sides = ["a", "base", "b"];
     const rows = [], heights = [];
     const push = (row, height = 20) => { rows.push(row); heights.push(height); };
@@ -347,7 +347,7 @@ export class ConflictWorkspace {
         }
       }
       if (index < parse.blocks.length) cx.timer.after(1, turn);
-      else { this.manual.preview = { path, text: parse.text, rows, heights, incoming }; cx.notify(); }
+      else { this.manual.preview = { path, digest, text: parse.text, rows, heights, incoming }; cx.notify(); }
     };
     turn(cx);
   }
@@ -369,6 +369,11 @@ export class ConflictWorkspace {
     const { repo, gen } = app, root = repo.root;
     const review = checked?.review ?? manual.review;
     if (!review) return;
+    if (!checked && (action === "side2" || action === "side3" || action === "delete" ||
+      (action === "keep" && file.fileMode === "000000"))) {
+      if (manual.loading || manual.preview?.path !== file.path || !("digest" in manual.preview)) return;
+      options = { digest: manual.preview.digest };
+    }
     if (action === "tool") {
       if (!app.canLaunchTerminal()) return;
       options = { openTool: (argv) => run("terminal.open", { place: "tab", folder: root, argv }) };
@@ -381,9 +386,21 @@ export class ConflictWorkspace {
       return;
     }
     if (action === "undo" && !checked) {
-      this.ask = { action, review, file };
-      app.handle.focus();
-      cx.notify();
+      const ticket = manual.undoTicket = {};
+      cx.spawn(async (cx) => {
+        const current = () => this.manual === manual && manual.undoTicket === ticket && app.current(gen, root)
+          && !this.ask && !app.writing;
+        try {
+          const confirmed = await readConflictDigest(repo, file);
+          if (!current() || manual.selected !== file.path) return;
+          this.ask = { action, review, file, confirmed };
+          app.handle.focus();
+        } catch (error) {
+          if (!current()) return;
+          manual.error = String(error?.message ?? error);
+        }
+        cx.notify();
+      });
       return;
     }
     app.pendingWrites++;
@@ -399,7 +416,7 @@ export class ConflictWorkspace {
       app.pendingWrites = Math.max(0, app.pendingWrites - 1);
       app.writing = app.pendingWrites > 0;
       if (!current()) { cx.notify(); return; }
-      if (result.code === "markers") {
+      if (result.code === "markers" || result.code === "overwrite") {
         this.ask = { action, review: result.changes.review, file, confirmed: result.digest };
         app.handle.focus();
       } else if (action !== "tool" || !result.ok) {

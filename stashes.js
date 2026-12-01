@@ -11,6 +11,11 @@
 // (common-directory) queue, then the active worktree's, so it cannot interleave
 // with a stage or commit racing in either place. A successful drop records
 // the removed object and remaining stack for ref-only Undo.
+// Saving and applying refuse when Git would delete an ignored or unselected
+// file that took the place of a path they write.
+// Saving or dropping a stash can run reference-transaction hooks, and saving
+// or applying one the post-index-change hook. A host
+// rejection returns "unknown" with a fresh read of the affected state.
 //
 // Shapes
 //
@@ -26,10 +31,11 @@
 //   removed, truncated, note } — bounded the way the Changes preview is.
 //
 // Write results follow changes.js: { ok, action, code, message, changes }.
-import { git, gitError, READ } from "./git.js";
+import { git, gitError, HOOK_TIMEOUT_MS, READ } from "./git.js";
 import { recordDroppedStash } from "./undo-record.js";
 import {
   commonQueueKey, gitQueueKey, enqueueGit, readChanges, staleReason, validPath,
+  inPathGroups, worktreeObstructions,
   MAX_DIFF_LINES, MAX_DIFF_BYTES,
 } from "./changes.js";
 
@@ -87,6 +93,37 @@ export function stashRestriction(groups, entries) {
     }
   }
   return "";
+}
+
+// Stashing restores the selected paths, and Git then deletes whatever took
+// their place, ignored files included. Only a selected obstruction is saved.
+async function unsavedInTheWay(repo, selected) {
+  const found = await worktreeObstructions(repo, [...selected]);
+  const parent = found.find(({ kind, at }) => kind === "parent" && !selected.has(at));
+  if (parent) return parent.at;
+  let unsaved = null;
+  await inPathGroups(found.filter(({ kind }) => kind === "folder").map(({ at }) => at), async (folders) => {
+    const inside = await git(repo.root, [...READ, LITERAL, "ls-files", "--others", "-z", "--", ...folders]);
+    if (inside.code !== 0) throw new Error(gitError(inside));
+    unsaved ??= inside.stdout.split("\0").find((path) => path && !selected.has(path)) ?? null;
+  });
+  return unsaved;
+}
+
+// Git keeps untracked files it would overwrite, but not ignored ones: at a
+// path the stash writes, in a folder of that name, or in place of a parent.
+async function ignoredInTheWay(repo, oid) {
+  const names = await git(repo.root, [...READ, "diff", "--name-only", "--no-renames", "--diff-filter=d", "-z", `${oid}^1`, oid]);
+  if (names.code !== 0) throw new Error(gitError(names));
+  const paths = names.stdout.split("\0").filter(Boolean);
+  const parents = (await worktreeObstructions(repo, paths)).map(({ at }) => at);
+  let ignored = null;
+  await inPathGroups([...new Set([...paths, ...parents])], async (group) => {
+    const found = await git(repo.root, [...READ, LITERAL, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", ...group]);
+    if (found.code !== 0) throw new Error(gitError(found));
+    ignored ??= found.stdout.split("\0").find(Boolean) ?? null;
+  });
+  return ignored;
 }
 
 /**
@@ -156,7 +193,19 @@ export async function createStash(repo, reviewed, entries, message = "", isCurre
     if (!missing) args.push("--", ...selected);
     else if (!before.groups.unstaged.some(e => selected.has(e.path))) args.push("--staged");
     if (!current()) return result(act, "cancelled", "The worktree is no longer the selected one.", before);
-    const push = await git(root, args);
+    const blocked = await unsavedInTheWay(repo, selected).catch((error) => error);
+    if (blocked instanceof Error) return result(act, "git-error", blocked.message, before);
+    if (blocked) {
+      return result(act, "stale", `Stashing would overwrite ${blocked}, which the stash does not save. Move it away first.`, before);
+    }
+    if (!current()) return result(act, "cancelled", "The worktree is no longer the selected one.", before);
+    let push;
+    try {
+      push = await git(root, args, { timeout: HOOK_TIMEOUT_MS });
+    } catch {
+      return result(act, "unknown", "The stash save result is unknown. Git may still be running.",
+        await readChanges(repo).catch(() => null));
+    }
     if (push.code !== 0) {
       return result(act, "git-error", gitError(push, "git stash failed"), await readChanges(repo).catch(() => null));
     }
@@ -323,7 +372,19 @@ export async function applyStash(repo, { oid, restoreIndex = false }, isCurrent)
     if (restoreIndex) args.push("--index");
     args.push(oid);
     if (!current()) return result(act, "cancelled", "The worktree is no longer the selected one.");
-    const applied = await git(root, args);
+    const covered = await ignoredInTheWay(repo, oid).catch((error) => error);
+    if (covered instanceof Error) return result(act, "git-error", covered.message);
+    if (covered) {
+      return result(act, "stale", `Applying this stash would overwrite the ignored ${covered}. Move it away first.`);
+    }
+    if (!current()) return result(act, "cancelled", "The worktree is no longer the selected one.");
+    let applied;
+    try {
+      applied = await git(root, args, { timeout: HOOK_TIMEOUT_MS });
+    } catch {
+      return result(act, "unknown", "The stash apply result is unknown. Git may still be running.",
+        await readChanges(repo).catch(() => null));
+    }
     const changes = await readChanges(repo).catch(() => null);
     if (applied.code === 0) {
       return result(act, "ok", "Applied the stash; it stays on the stack.", changes);
@@ -365,7 +426,14 @@ export async function dropStash(repo, { index, oid, stack }, isCurrent) {
         { list: fresh.list });
     }
     if (!current()) return result(act, "cancelled", "The worktree is no longer the selected one.");
-    const dropped = await git(root, [...READ, "stash", "drop", `stash@{${index}}`]);
+    let dropped;
+    try {
+      dropped = await git(root, [...READ, "stash", "drop", `stash@{${index}}`], { timeout: HOOK_TIMEOUT_MS });
+    } catch {
+      const current = await listStashes(repo).catch(() => null);
+      return result(act, "unknown", "The stash drop result is unknown. Git may still be running.", null,
+        { list: current?.list });
+    }
     const next = await listStashes(repo);
     if (dropped.code !== 0) {
       return result(act, "git-error", gitError(dropped, "git stash drop failed"), null, { list: next.list });

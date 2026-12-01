@@ -38,7 +38,10 @@ node --test test/runtime-render.test.mjs
   operations in disposable Git repositories. The Changes checks include
   Amend, Skip hooks, Sign off, and Commit all's reviewed paths, queue, and
   staged files after hook failure. They also cover staged changes carried to a
-  new branch, hook failure there, fixup, and Undo recording.
+  new branch, hook failure there, fixup, and Undo recording. Regression cases
+  cover obstructed Discard paths, both names of a reviewed intent-to-add
+  rename, a changed rename source, reference-transaction hooks on stashes, and
+  ignored files in the way of a stash save or apply.
 - `operations.test.js` drives Continue, Skip and Abort with a failing inherited
   editor across merge, both rebase backends, cherry-pick, revert and am. It also
   covers later rebase conflicts, aborting during a replayed merge, empty picks
@@ -243,11 +246,15 @@ Fixtures live in the system temp folder and are removed when each file ends.
   side choices and Undo, branch names during merge and rebase, externally
   resolved paths, marker confirmation, CRLF block patches and stale writes,
   submodule and queue guards, and Merge tool launch checks and queue release.
+  It also covers obstructed side choices and Undo, edits behind an open Undo
+  confirmation, Undo's post-checkout hook, slow index hooks, changed text, binary
+  and oversized previews, and replacing Git's own conflict files without asking.
 - `ui-conflicts.test.js` uses real Git with the UI harness to exercise prompt
   visibility and persistence across copies, restarts and operation steps,
   retrying a merge, the working-agent note and disabled handoff, worktree
   write locks, Fetch during manual resolution, Merge tool launching a terminal
-  and refreshing through the watch, Leave, staged review, marker confirmation and Undo.
+  and refreshing through the watch, Leave, staged review, marker confirmation,
+  edited-file overwrite confirmation and Undo.
 - `ui-agent-job.test.js` uses real Git and replaces only the Herdr terminal
   calls. It covers agent discovery and selection, launch and tab fallback, an
   atomic claim across copies, live progress, all repository outcomes, status
@@ -260,7 +267,8 @@ Fixtures live in the system temp folder and are removed when each file ends.
   literal paths, option-like queries, branch scope, commit IDs and pagination.
 - `commit-extras.test.js` exercises remote permalinks, user-selected patch
   export, merge refusal, detached worktrees, and queued file restores with
-  index, HEAD, ignored-file and working-copy guards.
+  index, HEAD, ignored-file, working-copy and path obstruction guards. It uses
+  real post-checkout hooks to exercise timeouts on file Restore and Discard.
 - `ui-search.test.js` covers the History toolbar, keyboard focus, content
   submission, branch scope, paging, timeouts and invalidated queries.
 - Phase 9 additions to `commit-actions.test.js` exercise batch cherry-pick and

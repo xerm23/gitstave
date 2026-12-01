@@ -386,6 +386,51 @@ test("a slow pre-commit hook gets the host's maximum timeout", async () => {
   }
 });
 
+test("a timed-out post-checkout hook stops Commit to a new branch with fresh changes", async () => {
+  const { dir, repo } = await fresh();
+  write(dir, "shared.txt", "staged work\n");
+  sh(dir, ["add", "-A"]);
+  slowHook(dir, "post-checkout", 8);
+  globalThis.__gcExecCalls = [];
+  globalThis.__gcExecTimeoutCap = 5_000;
+  try {
+    const result = await writeChanges(repo, null, "commit", [], "keep staged", null, { newBranch: "topic" });
+    assert.equal(result.code, "unknown");
+    assert.match(result.message, /may still be running/);
+    assert.equal(result.changes.branch, "topic");
+    assert.equal(result.changes.head, repo.head);
+    assert.equal(result.changes.stagedCount, 1);
+    assert.equal(globalThis.__gcExecCalls.find((call) => call.args.includes("switch"))?.options.timeout, 600_000);
+    assert.equal(headOf(dir), repo.head);
+  } finally {
+    delete globalThis.__gcExecCalls;
+    delete globalThis.__gcExecTimeoutCap;
+    await waitHook();
+  }
+});
+
+test("Commit all stops before committing when its post-index-change hook times out", async () => {
+  const { dir, repo } = await fresh();
+  write(dir, "shared.txt", "work to stage\n");
+  const { readChanges } = await import("../changes.js");
+  const before = await readChanges(repo);
+  slowHook(dir, "post-index-change", 8);
+  globalThis.__gcExecCalls = [];
+  globalThis.__gcExecTimeoutCap = 5_000;
+  try {
+    const result = await writeChanges(repo, before.review, "commit", before.groups.unstaged, "keep staged", null, { all: true });
+    assert.equal(result.code, "unknown");
+    assert.equal(result.changes.stagedCount, 1);
+    assert.equal(headOf(dir), repo.head);
+    assert.equal(globalThis.__gcExecCalls.find((call) => call.args.includes("add"))?.options.timeout, 600_000);
+    assert.ok(!globalThis.__gcExecCalls.some((call) => call.args.includes("commit")));
+  } finally {
+    delete globalThis.__gcExecCalls;
+    delete globalThis.__gcExecTimeoutCap;
+    await waitHook();
+  }
+});
+
 test("a commit the host rejected that was made is not reported as failed", async () => {
   const { dir, repo } = await fresh();
   write(dir, "shared.txt", "hooked\n");

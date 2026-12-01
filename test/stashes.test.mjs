@@ -8,7 +8,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import {
-  cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync,
+  chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -58,6 +58,40 @@ export function run(command, args, options = {}) {
 const { readChanges } = await import(pathToFileURL(join(harness, "changes.js")).href);
 const { listStashes, createStash, applyStash, dropStash, stashFiles, stashFileDiff } =
   await import(pathToFileURL(join(harness, "stashes.js")).href);
+
+test("stash save, apply and last drop use the maximum timeout for their hooks", async () => {
+  const dir = newRepo("reference-hook");
+  const repo = repoOf(dir);
+  const stashes = await import("../stashes.js");
+  const changes = await import("../changes.js");
+  const hook = ".git/hooks/reference-transaction";
+  write(dir, hook, "#!/bin/sh\nprintf '%s\\n' \"$1\" >> .git/ran-ref-hook\n");
+  chmodSync(join(dir, hook), 0o755);
+  write(dir, "base.txt", "local edits\n");
+  const before = await changes.readChanges(repo);
+  globalThis.__gcExecCalls = [];
+  try {
+    const saved = await stashes.createStash(repo, before.review, before.groups.unstaged);
+    assert.equal(saved.code, "ok", saved.message);
+    assert.match(readFileSync(join(dir, ".git", "ran-ref-hook"), "utf8"), /committed/);
+    rmSync(join(dir, ".git", "ran-ref-hook"));
+    const { list: [entry] } = await stashes.listStashes(repo);
+    const indexHook = ".git/hooks/post-index-change";
+    write(dir, indexHook, "#!/bin/sh\nprintf 'ran\\n' > .git/ran-index-hook\n");
+    chmodSync(join(dir, indexHook), 0o755);
+    const applied = await stashes.applyStash(repo, entry);
+    assert.equal(applied.code, "ok", applied.message);
+    assert.equal(readFileSync(join(dir, ".git", "ran-index-hook"), "utf8"), "ran\n");
+    const dropped = await stashes.dropStash(repo, entry);
+    assert.equal(dropped.code, "ok", dropped.message);
+    assert.match(readFileSync(join(dir, ".git", "ran-ref-hook"), "utf8"), /committed/);
+    for (const subcommand of ["push", "apply", "drop"]) {
+      assert.equal(globalThis.__gcExecCalls.find((call) => call.args.includes(subcommand))?.options.timeout, 600_000);
+    }
+  } finally {
+    delete globalThis.__gcExecCalls;
+  }
+});
 
 const fixtures = mkdtempSync(join(tmpdir(), "gc-stashes-fixtures-"));
 process.on("exit", () => {
@@ -496,3 +530,60 @@ test("drop validates the captured selector against the re-read stack and rejects
   assert.equal((await listStashes(repo)).list.some((entry) => entry.oid === reviewed.oid), false);
   assert.equal((await listStashes(repo)).list.length, 1);
 });
+
+for (const [kind, place] of [["parent", "a"], ["folder", "a/b.txt/inside"], ["staged rename's parent", "a"]]) {
+  test(`stash save refuses to delete an ignored file in place of a ${kind}`, async () => {
+    const dir = newRepo("save-obstructed");
+    write(dir, "a/b.txt", "tracked\n");
+    write(dir, ".gitignore", "/a\n");
+    run(dir, "add", "-f", ".");
+    run(dir, "commit", "-qm", "nested");
+    if (kind.startsWith("staged")) run(dir, "mv", "a/b.txt", "moved.txt");
+    else run(dir, "rm", "-q", "--cached", "base.txt");
+    rmSync(join(dir, "a"), { recursive: true, force: true });
+    write(dir, place, "ignored work\n");
+    const repo = repoOf(dir);
+    const before = await readChanges(repo);
+    const saved = await createStash(repo, before.review, before.entries);
+    assert.equal(saved.code, "stale", saved.message);
+    assert.equal(readFileSync(join(dir, place), "utf8"), "ignored work\n");
+    assert.equal((await listStashes(repo)).list.length, 0);
+  });
+}
+
+test("stash save still takes a folder replaced by a selected file", async () => {
+  const dir = newRepo("save-replaced");
+  write(dir, "a/b.txt", "tracked\n");
+  run(dir, "add", ".");
+  run(dir, "commit", "-qm", "nested");
+  rmSync(join(dir, "a"), { recursive: true });
+  write(dir, "a", "now a file\n");
+  run(dir, "add", "-A");
+  const repo = repoOf(dir);
+  const before = await readChanges(repo);
+  const saved = await createStash(repo, before.review, before.entries);
+  assert.equal(saved.code, "ok", saved.message);
+  assert.equal(readFileSync(join(dir, "a/b.txt"), "utf8"), "tracked\n");
+});
+
+for (const [kind, place] of [["parent", "a"], ["folder", "a/b.txt/inside"], ["path", "a/b.txt"]]) {
+  test(`stash apply refuses to overwrite an ignored file at its ${kind}`, async () => {
+    const dir = newRepo("apply-obstructed");
+    write(dir, "a/b.txt", "tracked\n");
+    write(dir, ".gitignore", "/a\n");
+    run(dir, "add", "-f", ".");
+    run(dir, "commit", "-qm", "nested");
+    write(dir, "a/b.txt", "stashed\n");
+    const repo = repoOf(dir);
+    const before = await readChanges(repo);
+    assert.equal((await createStash(repo, before.review, before.entries)).code, "ok");
+    run(dir, "rm", "-q", "a/b.txt");
+    run(dir, "commit", "-qm", "gone");
+    write(dir, place, "ignored work\n");
+    const { list: [entry] } = await listStashes(repo);
+    const applied = await applyStash(repo, entry);
+    assert.equal(applied.code, "stale", applied.message);
+    assert.equal(readFileSync(join(dir, place), "utf8"), "ignored work\n");
+    assert.equal(run(dir, "status", "--porcelain").trim(), "");
+  });
+}

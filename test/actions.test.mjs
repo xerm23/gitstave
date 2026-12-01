@@ -146,6 +146,24 @@ test("discard restores a tracked unstaged file from the index and keeps the stag
   assert.equal(entryOf(result.changes, "unstaged:a.txt"), undefined);
 });
 
+test("row Discard refuses a tracked deletion whose parent became an ignored file", async () => {
+  const dir = newRepo("discard-parent");
+  write(dir, "a/b.txt", "tracked\n");
+  write(dir, ".gitignore", "/a\n");
+  run(dir, "add", "--force", "--", ".gitignore", "a/b.txt");
+  run(dir, "commit", "-qm", "nested");
+  const repo = repoOf(dir);
+  rmSync(join(dir, "a"), { recursive: true });
+  const expected = await worktreeState(repo, ["a/b.txt"]);
+  write(dir, "a", "ignored local work\n");
+  const before = await readChanges(repo);
+  const row = entryOf(before, "unstaged:a/b.txt");
+  const refused = await writeChanges(repo, before.review, "discard", [row], "", null, { expected });
+  assert.equal(refused.code, "stale", refused.message);
+  assert.match(refused.message, /parent/);
+  assert.equal(readFileSync(join(dir, "a"), "utf8"), "ignored local work\n");
+});
+
 test("discard deletes an untracked file by name and revives an unstaged deletion", async () => {
   const dir = newRepo("discard-untracked");
   write(dir, "gone.txt", "gone\n");
@@ -409,6 +427,53 @@ test("Commit all stages the reviewed tracked and untracked paths and leaves late
   assert.equal(run(dir, "show", "HEAD:base.txt").trim(), "final content");
   assert.equal(run(dir, "show", "HEAD:new[1].txt").trim(), "untracked");
   assert.equal(run(dir, "status", "--porcelain").trim(), "?? later.txt");
+});
+
+test("Commit all on the reviewed intent-to-add rename includes the source deletion", async () => {
+  const dir = newRepo("commit-all-rename");
+  run(dir, "mv", "base.txt", "new name.txt");
+  run(dir, "reset", "-q", "HEAD", "--", "base.txt", "new name.txt");
+  run(dir, "add", "-N", "--", "new name.txt");
+  const repo = repoOf(dir);
+  const before = await readChanges(repo);
+  const rename = entryOf(before, "unstaged:new name.txt");
+  assert.equal(rename.origPath, "base.txt");
+  const result = await writeChanges(repo, before.review, "commit", [rename], "rename", null, { all: true });
+  assert.equal(result.code, "ok", result.message);
+  assert.equal(run(dir, "diff-tree", "--no-commit-id", "-r", "-M", "--name-status", "HEAD").trim(),
+    "R100\tbase.txt\tnew name.txt");
+  assert.equal(result.changes.entries.length, 0);
+});
+
+test("Stage on an intent-to-add rename includes the source deletion and refuses a new source", async () => {
+  const dir = newRepo("stage-rename");
+  write(dir, "new.txt", "base\n");
+  run(dir, "add", "-N", "--", "new.txt");
+  const repo = repoOf(dir);
+  const old = await readChanges(repo);
+  rmSync(join(dir, "base.txt"));
+  const refused = await writeChanges(repo, old.review, "stage", ["unstaged:new.txt"]);
+  assert.equal(refused.code, "stale", refused.message);
+  const before = await readChanges(repo);
+  const staged = await writeChanges(repo, before.review, "stage", ["unstaged:new.txt"]);
+  assert.equal(staged.code, "ok", staged.message);
+  assert.equal(run(dir, "diff", "--cached", "-M", "--name-status").trim(), "R100\tbase.txt\tnew.txt");
+  assert.equal(staged.changes.unstagedCount, 0);
+});
+
+test("Commit all refuses a newly detected rename source for a reviewed intent-to-add row", async () => {
+  const dir = newRepo("commit-all-changed-rename");
+  write(dir, "new.txt", "base\n");
+  run(dir, "add", "-N", "--", "new.txt");
+  const repo = repoOf(dir);
+  const reviewed = await readChanges(repo);
+  const dest = entryOf(reviewed, "unstaged:new.txt");
+  assert.equal(dest.origPath, null);
+  rmSync(join(dir, "base.txt"));
+  assert.equal(entryOf(await readChanges(repo), dest.key).origPath, "base.txt");
+  const result = await writeChanges(repo, reviewed.review, "commit", [dest.key], "no unseen deletions", null, { all: true });
+  assert.equal(result.code, "stale", result.message);
+  assert.equal(run(dir, "rev-parse", "HEAD").trim(), repo.head);
 });
 
 test("a failing hook on Commit all leaves the captured files staged and reports it", async () => {

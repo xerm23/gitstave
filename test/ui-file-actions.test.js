@@ -570,6 +570,8 @@ function scriptGit(bench, log) {
     if (joined.includes("stash apply")) return Promise.resolve(ok("On branch main\n", 0));
     if (joined.includes("stash drop")) return Promise.resolve(ok("Dropped stash@{0}"));
     if (joined.includes("rev-parse --verify")) return Promise.resolve(ok(STASH_A));
+    // Apply looks for ignored files in the way of the stashed ones; none here.
+    if (/diff --name-only|gitstave-file-paths|ls-files/.test(joined)) return Promise.resolve(ok(joined.includes("name-only") ? "a.txt " : ""));
     return Promise.resolve(ok("", 1));
   };
 }

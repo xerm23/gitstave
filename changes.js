@@ -54,7 +54,8 @@
 //   }
 //
 // Review (readChanges -> writeChanges):
-//   { version: 1, root, gitDir, head, staged, keys: string[], operation, bisect }
+//   { version: 1, root, gitDir, head, staged, keys: string[], operation, bisect,
+//     unstagedRenames: { [key]: string } }
 //   `head` and `staged` (a plain string built from HEAD and the index side of
 //   the staged and unmerged status records; it can be long, so it is kept out
 //   of the persisted cache and a review restored from it is always stale) must still
@@ -134,6 +135,7 @@
 //   exists and still holds the file, and compares the fingerprint captured
 //   for the dialog when supplied. It refuses as "dirty" when the path has
 //   local changes and the caller did not pass opts.force after asking.
+//   File restores and discards refuse obstructed parents and directory targets.
 //
 // - Before touching Git it re-reads HEAD, the index and the selected entries.
 //   A changed HEAD/index (or selected content) returns "stale" without writing.
@@ -153,7 +155,8 @@
 //   instead: the message always comes from the form (no editor), the tree is
 //   rewritten from the index, and an empty index rewrites only the message.
 //   Commit to a new branch checks the source branch and HEAD, switches with
-//   the index intact, and uses the shared ref queue for branch creation. Fixup
+//   the index intact, and uses the shared ref queue for branch creation. A
+//   host rejection during the switch returns "unknown" without committing. Fixup
 //   checks the same source and lets Git generate the message for the picked OID.
 // - Discard (action "discard") restores tracked unstaged rows from the index
 //   with `git restore --worktree`, leaving the staged side alone, and deletes
@@ -689,10 +692,14 @@ export async function readChanges(repo) {
   const bisect = bisectLog !== null;
 
   const groups = { unstaged: [], staged: [], conflicts: [] };
+  const unstagedRenames = Object.create(null);
   for (const entry of parsed.entries) {
     if (entry.group === "conflict") groups.conflicts.push(entry);
     else if (entry.group === "staged") groups.staged.push(entry);
-    else groups.unstaged.push(entry);
+    else {
+      groups.unstaged.push(entry);
+      if (entry.worktreeCode === "R" && entry.origPath) unstagedRenames[entry.key] = entry.origPath;
+    }
   }
 
   const stagedCount = groups.staged.length;
@@ -730,6 +737,7 @@ export async function readChanges(repo) {
       head: parsed.head,
       staged,
       keys: parsed.entries.map((entry) => entry.key),
+      unstagedRenames,
       operation, bisect,
     },
   };
@@ -1236,6 +1244,58 @@ export async function recentFixupTargets(repo) {
 
 // ---- working-copy fingerprints ---------------------------------------------
 
+/** Calls `read` with the paths in groups that fit a Windows command line. */
+export async function inPathGroups(paths, read) {
+  for (let i = 0; i < paths.length;) {
+    const group = [];
+    for (let size = 0; i < paths.length && (!group.length || size + paths[i].length * 4 + 3 < 20_000); i++) {
+      size += paths[i].length * 4 + 3;
+      group.push(paths[i]);
+    }
+    await read(group);
+  }
+}
+
+/** Where the filesystem does not have room for these paths as files:
+ *  { kind: "parent" | "folder", at, path } for a parent that is a file or
+ *  link, or a path that is now a folder. Looks from the root down without
+ *  following links: an obstruction can be ignored or absent from the status. */
+export async function worktreeObstructions(repo, paths) {
+  if (!paths.every(validPath)) throw new Error("Invalid working-copy path.");
+  // As in worktreeState, Git supplies the shell and paths are argv data.
+  const command = 'alias.gitstave-file-paths=!f() { for path do '
+    + 'rest=$path; p=.; bad=; while test "${rest#*/}" != "$rest"; do '
+    + 'p="$p/${rest%%/*}"; rest=${rest#*/}; '
+    + 'if test -L "$p" || { test -e "$p" && ! test -d "$p"; }; then '
+    + 'printf "parent\\0%s\\0%s\\0" "${p#./}" "$path"; bad=1; break; fi; '
+    + 'done; p="./$path"; if test -z "$bad" && ! test -L "$p" && test -d "$p"; then '
+    + 'printf "folder\\0%s\\0%s\\0" "$path" "$path"; fi; '
+    + 'done; }; f';
+  const found = [];
+  await inPathGroups(paths, async (group) => {
+    const result = await git(rootOf(repo), [...READ, "-c", command, "gitstave-file-paths", ...group]);
+    if (result.code !== 0) throw new Error(gitMessage(result));
+    const fields = result.stdout.split("\0");
+    for (let i = 0; i + 2 < fields.length; i += 3) found.push({ kind: fields[i], at: fields[i + 1], path: fields[i + 2] });
+  });
+  return found;
+}
+
+/** Why a Git command must not write these paths as individual files, or null.
+ *  Checked right before each such command. A failed check is a reason too,
+ *  so it never escapes a write. */
+export async function worktreePathProblem(repo, paths) {
+  try {
+    const [first] = await worktreeObstructions(repo, paths);
+    if (!first) return null;
+    return first.kind === "parent"
+      ? `The parent ${first.at} of ${first.path} is not a real folder. Review the path again.`
+      : `${first.path} is now a folder. Review the path again.`;
+  } catch (error) {
+    return error?.message || "Could not check the selected paths.";
+  }
+}
+
 /** The current content digest of each path's working-copy file, by path:
  *  a blob id, or null when the file is absent from disk. The discard
  *  confirmation captures these, and the write refuses as stale when they no
@@ -1284,19 +1344,27 @@ export function ignoreRule(path) {
   return `/${rule}`;
 }
 
+class PathListError extends Error {}
+
 // Keep bulk staging to one index write even when the paths cannot fit in
 // a Windows command line. The path list uses the same grant as hunk files.
 async function stageCommitPaths(root, paths, current) {
   const args = [...READ, LITERAL, "add", "-A"];
   const bytes = paths.reduce((size, path) => size + path.length * 4 + 3, 0);
-  if (bytes < 24_000) return current() ? git(root, [...args, "--", ...paths]) : null;
-  if (!PATCH_DIR) throw new Error("The app home could not be resolved for the staging path list.");
+  // Writing the index runs the post-index-change hook.
+  const options = { timeout: HOOK_TIMEOUT_MS };
+  if (bytes < 24_000) return current() ? git(root, [...args, "--", ...paths], options) : null;
+  if (!PATCH_DIR) throw new PathListError("The app home could not be resolved for the staging path list.");
   const name = `gitstave-paths-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   const file = `${PATCH_DIR}/${name}`;
   try {
-    await mkdir(PATCH_DIR, { recursive: true });
-    await writeFile(file, paths.join("\0") + "\0", "utf8");
-    return current() ? await git(root, [...args, `--pathspec-from-file=${file}`, "--pathspec-file-nul"]) : null;
+    try {
+      await mkdir(PATCH_DIR, { recursive: true });
+      await writeFile(file, paths.join("\0") + "\0", "utf8");
+    } catch (error) {
+      throw new PathListError(error?.message ?? "Could not write the staging path list.");
+    }
+    return current() ? await git(root, [...args, `--pathspec-from-file=${file}`, "--pathspec-file-nul"], options) : null;
   } finally {
     try { await unlink(file); } catch {}
   }
@@ -1390,10 +1458,18 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
       }
       let stagedMessage = all ? " The files remain staged." : "";
       if (newBranch) {
-        const switched = await git(root, ["switch", "--no-track", "-c", newBranch]);
+        let switched;
+        try {
+          switched = await git(root, ["switch", "--no-track", "-c", newBranch], { timeout: HOOK_TIMEOUT_MS });
+        } catch {
+          return writeResult(act, "unknown",
+            "The branch switch result is unknown. Git may still be running — check the repository before trying again.",
+            await refresh(repo));
+        }
         if (switched.code !== 0) return writeResult(act, "git-error", gitMessage(switched), await refresh(repo), switched.stderr);
         stagedMessage = ` Switched to ${newBranch}. The files remain staged.`;
-        const afterSwitch = await readChanges(repo);
+        const afterSwitch = await refresh(repo);
+        if (!afterSwitch) return writeResult(act, "git-error", "Could not read the worktree." + stagedMessage, null);
         const moved = staleReason(repo, reviewed ?? before.review, afterSwitch, []);
         if (moved || afterSwitch.branch !== newBranch) {
           return writeResult(act, "stale", (moved || "The branch changed before committing.") + stagedMessage, afterSwitch);
@@ -1403,11 +1479,16 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
       }
       if (all && keys.length) {
         const selected = new Set(keys);
-        const paths = before.groups.unstaged.filter((entry) => selected.has(entry.key)).map((entry) => entry.path);
+        const rows = before.groups.unstaged.filter((entry) => selected.has(entry.key));
+        const renames = before.review.unstagedRenames;
+        const paths = [...new Set(rows.flatMap(({ key, path }) => renames[key] ? [path, renames[key]] : [path]))];
         const reviewedKeys = new Set(reviewed?.keys ?? []);
-        if (paths.length !== selected.size || keys.some((key) => !reviewedKeys.has(key))
+        if (rows.length !== selected.size || keys.some((key) => !reviewedKeys.has(key))
           || paths.some((path) => !validPath(path))) {
           return writeResult(act, "invalid", "Commit all needs reviewed unstaged files.", before);
+        }
+        if (rows.some(({ key }) => reviewed.unstagedRenames?.[key] !== renames[key])) {
+          return writeResult(act, "stale", "A selected rename changed. Review the changes again.", before);
         }
         // Literal Git pathspecs still recurse into directories. Refuse if
         // a reviewed file was replaced by a folder with unreviewed changes.
@@ -1424,13 +1505,17 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
         try {
           staged = await stageCommitPaths(root, paths, current);
         } catch (error) {
-          return writeResult(act, "git-error", error?.message ?? "Could not stage the reviewed files.", await refresh(repo));
+          if (error instanceof PathListError) return writeResult(act, "git-error", error.message, await refresh(repo));
+          return writeResult(act, "unknown",
+            "The staging result is unknown. Git may still be running — check the repository before trying again.",
+            await refresh(repo));
         }
         if (!staged) return writeResult(act, "cancelled", "The worktree is no longer the selected one.", before);
         if (staged.code !== 0) {
           return writeResult(act, "git-error", gitMessage(staged), await refresh(repo), staged.stderr);
         }
-        const stagedChanges = await readChanges(repo);
+        const stagedChanges = await refresh(repo);
+        if (!stagedChanges) return writeResult(act, "git-error", "Could not read the worktree." + stagedMessage, null);
         if (stagedChanges.branch !== before.branch || stagedChanges.head !== before.head) {
           return writeResult(act, "stale", "The branch or HEAD changed. Review the commit again." + stagedMessage, stagedChanges);
         }
@@ -1512,15 +1597,20 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
       if (!expected || [...paths, ...untracked].some(path => !Object.prototype.hasOwnProperty.call(expected, path))) {
         return writeResult(act, "stale", "Review every working copy before discarding.", before);
       }
-      {
-        const now = await worktreeState(repo, [...paths, ...untracked]);
-        for (const path of [...paths, ...untracked]) {
+      const allPaths = [...paths, ...untracked];
+      try {
+        const problem = await worktreePathProblem(repo, allPaths);
+        if (problem) return writeResult(act, "stale", problem, before);
+        const now = await worktreeState(repo, allPaths);
+        for (const path of allPaths) {
           const want = expected[path];
           const have = Object.prototype.hasOwnProperty.call(now, path) ? now[path] : undefined;
           if ((want ?? null) !== (have ?? null)) {
             return writeResult(act, "stale", `${path} changed since the discard was confirmed. Review it again.`, before);
           }
         }
+      } catch (error) {
+        return writeResult(act, "git-error", error?.message ?? "Could not check the selected paths.", before);
       }
       if (!paths.length && !untracked.length) {
         return writeResult(act, "nothing", "Nothing to discard.", before);
@@ -1532,12 +1622,25 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
       // Tracked unstaged rows go back to their index content; the index and
       // the staged side are never touched by a worktree-only restore.
       if (paths.length) {
-        results.push(await git(root, [...READ, LITERAL, "restore", "--worktree", "--", ...paths]));
+        const problem = await worktreePathProblem(repo, paths);
+        if (problem) return writeResult(act, "stale", problem, before);
+        if (!current()) return writeResult(act, "cancelled", "The selected worktree changed.", before);
+        try {
+          results.push(await git(root, [...READ, LITERAL, "restore", "--worktree", "--", ...paths], { timeout: HOOK_TIMEOUT_MS }));
+        } catch {
+          return writeResult(act, "unknown", "The restore result is unknown. Git may still be running.", await refresh(repo));
+        }
       }
       // An untracked row's discard is the file's deletion, by name.
       if (untracked.length && results.every(r => r.code === 0)) {
+        const problem = await worktreePathProblem(repo, untracked);
+        if (problem) return writeResult(act, "stale", problem, await refresh(repo));
         if (!current()) return writeResult(act, "cancelled", "The selected worktree changed.", await refresh(repo));
-        results.push(await git(root, [...READ, LITERAL, "clean", "-f", "--", ...untracked]));
+        try {
+          results.push(await git(root, [...READ, LITERAL, "clean", "-f", "--", ...untracked]));
+        } catch {
+          return writeResult(act, "unknown", "The discard result is unknown. Git may still be running.", await refresh(repo));
+        }
       }
       const failed = results.find((result) => result.code !== 0);
       const changes = await refresh(repo);
@@ -1567,7 +1670,11 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
 
     const paths = [];
     for (const entry of targets) {
-      for (const path of pathsOf(entry)) {
+      const paired = act === "stage" ? before.review.unstagedRenames[entry.key] : undefined;
+      if (act === "stage" && reviewed && reviewed.unstagedRenames?.[entry.key] !== paired) {
+        return writeResult(act, "stale", "A selected rename changed. Review the changes again.", before);
+      }
+      for (const path of paired ? [entry.path, paired] : pathsOf(entry)) {
         if (!validPath(path)) {
           return writeResult(act, "invalid", "A selected path is not a repository-relative path.", before);
         }
@@ -1595,7 +1702,12 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
     if (!current()) {
       return writeResult(act, "cancelled", "The worktree is no longer the selected one.", before);
     }
-    const result = await git(root, args);
+    let result;
+    try {
+      result = await git(root, args, { timeout: HOOK_TIMEOUT_MS });
+    } catch {
+      return writeResult(act, "unknown", `The ${act} result is unknown. Git may still be running.`, await refresh(repo));
+    }
     const changes = await refresh(repo);
     if (result.code === 0) return writeResult(act, "ok", "", changes);
     return writeResult(act, "git-error", gitMessage(result), changes, result.stderr);
@@ -1853,6 +1965,10 @@ export async function writeCommitAction(repo, action, plan = {}, isCurrent, open
 // status letters unchanged. Ignored files are absent from readChanges but
 // Git can still overwrite them when restoring a path tracked in an old tree.
 export async function restoreFileState(repo, path, before = null) {
+  if (!before) {
+    const problem = await worktreePathProblem(repo, [path]);
+    if (problem) throw new Error(problem);
+  }
   const changes = before ?? await readChanges(repo);
   const fingerprint = (await worktreeState(repo, [path]))[path];
   let dirty = changes.entries.some((entry) => entry.path === path);
@@ -1917,7 +2033,11 @@ export async function writeRestoreFile(repo, reviewed, sha, path, isCurrent, opt
       return writeResult(act, "stale", `${path} is not in ${sha.slice(0, 8)} anymore. Open the row again.`, before);
     }
     let state;
-    try { state = await restoreFileState(repo, path, before); }
+    try {
+      const problem = await worktreePathProblem(repo, [path]);
+      if (problem) return writeResult(act, "stale", problem, before);
+      state = await restoreFileState(repo, path, before);
+    }
     catch (error) { return writeResult(act, "git-error", error?.message ?? "Could not review the file.", before); }
     if ("fingerprint" in opts && opts.fingerprint !== state.fingerprint) {
       return writeResult(act, "stale", `${path} changed since the dialog opened. Review it again.`, before);
@@ -1925,10 +2045,17 @@ export async function writeRestoreFile(repo, reviewed, sha, path, isCurrent, opt
     if (state.dirty && !opts.force) {
       return writeResult(act, "dirty", `${path} has local changes. Review it and restore with them overwritten.`, before);
     }
+    const problem = await worktreePathProblem(repo, [path]);
+    if (problem) return writeResult(act, "stale", problem, before);
     if (!current()) {
       return writeResult(act, "cancelled", "The worktree is no longer the selected one.", before);
     }
-    const result = await git(root, [...READ, LITERAL, "restore", "--worktree", `--source=${sha}`, "--", path]);
+    let result;
+    try {
+      result = await git(root, [...READ, LITERAL, "restore", "--worktree", `--source=${sha}`, "--", path], { timeout: HOOK_TIMEOUT_MS });
+    } catch {
+      return writeResult(act, "unknown", "The restore result is unknown. Git may still be running.", await refresh(repo));
+    }
     const changes = await refresh(repo);
     if (result.code === 0) {
       return writeResult(act, "ok", `Restored ${path} from ${sha.slice(0, 8)}.`, changes);
@@ -2125,12 +2252,19 @@ export async function writeDiffLines(repo, reviewed, entry, action, patch, picke
     if (act === "stage") args.push("--cached", file);
     else if (act === "unstage") args.push("--cached", "--reverse", file);
     else args.push("--reverse", file);
-    let result;
+    let result, started = false;
     try {
       await mkdir(PATCH_DIR, { recursive: true });
       await writeFile(file, filtered, "utf8");
-      result = await git(root, args);
+      if (act === "discard") {
+        const problem = await worktreePathProblem(repo, [entry.path]);
+        if (problem) return writeResult(act, "stale", problem, before);
+      }
+      if (!current()) return writeResult(act, "cancelled", "The selected worktree changed.", before);
+      started = true;
+      result = await git(root, args, { timeout: HOOK_TIMEOUT_MS });
     } catch (error) {
+      if (started) return writeResult(act, "unknown", `The ${act} result is unknown. Git may still be running.`, await refresh(repo));
       return writeResult(act, "git-error", error?.message ?? "Could not write the patch.", before);
     } finally {
       try { await unlink(file); } catch {}

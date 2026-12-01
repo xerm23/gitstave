@@ -193,6 +193,10 @@ export const cases = {
   "Conflict action confirmation": overlay("conflictConfirmation", "gc-conflict-confirm", (app) => {
     app.conflict.ask = { action: "undo", file: conflictFile };
   }),
+  "Edited conflict confirmation": overlay("conflictConfirmation", "gc-conflict-confirm", (app) => {
+    manual(app, { path, digest: head, unsupported: true });
+    app.conflict.ask = { action: "side2", file: conflictFile, confirmed: head };
+  }, { expect: ["Overwrite changes to", "Use selected side"], narrow: true }),
   "Conflict prompt and agent picker": overlay("conflictPrompt", "gc-conflict-agent-0", (app) => {
     conflicted(app);
     const agent = { name: "Example Agent" };
