@@ -157,7 +157,7 @@ async function generatedConflict(repo, file, digest, hasBothSides) {
   // Compare the exact bytes after checkout filters, including CRLF. A clean
   // filter on the working copy could hide edits the user wants to keep.
   const command = 'alias.gitstave-conflict-digest=!f() { '
-    + '{ git cat-file --filters "--path=$1" "$2" || printf "Cannot read the conflict source.\\n" >&2; } '
+    + '{ MSYS2_ARG_CONV_EXCL="--path=;AUTO_MERGE:" git cat-file --filters "--path=$1" "$2" || printf "Cannot read the conflict source.\\n" >&2; } '
     + '| git hash-object --stdin; }; f';
   const res = await git(repo.root, [...flags, "-c", command, "gitstave-conflict-digest", file.path, source]);
   return res.code === 0 && !res.stderr && res.stdout.trim() === digest;

@@ -572,7 +572,7 @@ function scriptGit(bench, log) {
     if (joined.includes("rev-parse --verify")) return Promise.resolve(ok(STASH_A));
     // Apply looks for ignored files in the way of the stashed ones; none here.
     if (joined.includes("gitstave-file-paths")) return Promise.resolve(ok("./.:\na.txt\n//\n"));
-    if (/diff --name-only|ls-files/.test(joined)) return Promise.resolve(ok(joined.includes("name-only") ? "a.txt\0" : ""));
+    if (/diff --raw|ls-files/.test(joined)) return Promise.resolve(ok(joined.includes("--raw") ? ":100644 100644 a b M\0a.txt\0" : ""));
     return Promise.resolve(ok("", 1));
   };
 }

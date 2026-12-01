@@ -138,9 +138,8 @@
 //   File restores and discards refuse obstructed parents and directory targets.
 //   A discard and a conflict write also refuse a file on disk whose name
 //   differs in case and belongs to another path; a restore asks about it.
-// - Commands that check files out (checkout, merge, cherry-pick, revert, hard
-//   reset, and in their own modules switch, rebase, pull and stash apply)
-//   refuse through overwriteProblem when Git would replace an ignored file.
+//   A hard reset refuses while an assume-unchanged file has edits, which no
+//   row shows.
 //
 // - Before touching Git it re-reads HEAD, the index and the selected entries.
 //   A changed HEAD/index (or selected content) returns "stale" without writing.
@@ -1271,9 +1270,12 @@ const foldName = (name) => name.normalize("NFC").toUpperCase().toLowerCase();
 // Every folder is listed once, in one process for the whole group. `ls -p`
 // marks real folders with a slash and leaves links alone. A folder's heading
 // is its "./" path and a colon, which no entry can look like. The last line
-// proves that the output is complete. Git supplies ls on Windows as well.
+// proves that the output is complete. Settings that color or quote names are
+// unset, not empty: some systems only look whether they are there. Git
+// supplies ls on Windows as well.
 async function listFolders(repo, folders) {
-  const command = 'alias.gitstave-file-paths=!f() { ls -1Ap -- "$@" 2>/dev/null; echo //; }; f';
+  const command = 'alias.gitstave-file-paths=!f() { unset CLICOLOR CLICOLOR_FORCE COLORTERM LS_COLORS QUOTING_STYLE; '
+    + 'LC_ALL=C ls -1Ap -- "$@" 2>/dev/null; echo //; }; f';
   const listings = new Map();
   await inPathGroups(["./.", ...folders], async (group) => {
     const result = await git(rootOf(repo), [...READ, "-c", command, "gitstave-file-paths", "./.", ...group]);
@@ -1300,7 +1302,9 @@ async function listFolders(repo, folders) {
 /** What is on disk at each path, following neither links nor the spelling:
  *  { path, kind, at } with `at` spelled as on disk. "file" is a file or link
  *  at the path, "folder" a folder there, "parent" a file or link in place of
- *  one of its parent folders. Paths with nothing on disk are left out. */
+ *  one of its parent folders. `nested` tells that a folder above it, below the
+ *  root, is a repository of its own. Paths with nothing on disk are left out,
+ *  in a folder that cannot be listed as well. */
 async function worktreeLayout(repo, paths) {
   if (!paths.length) return [];
   // A line break cannot be told apart in the listing, so refuse the check.
@@ -1317,15 +1321,16 @@ async function worktreeLayout(repo, paths) {
   const found = [], uncertain = [];
   for (const path of paths) {
     const parts = path.split("/");
-    let at = "", asked = ".", folded = false;
+    let at = "", asked = ".", folded = false, nested = false;
     for (let i = 0; i < parts.length; i++) {
       const listing = listings.get(i ? asked : "./.");
       if (!listing) {
-        // Seen through a name that only folds to this one, on a filesystem
-        // that keeps the two apart.
-        if (folded) break;
-        throw new Error(`Could not list ${at}.`);
+        // Unlistable, or seen through a name that only folds to this one on
+        // a filesystem that keeps the two apart.
+        uncertain.push({ asked: asked + "/" + parts[i], unlisted: at });
+        break;
       }
+      nested ||= i > 0 && listing.folded.has(".git");
       let name = parts[i];
       if (!listing.names.has(name)) {
         name = listing.folded.get(foldName(name));
@@ -1339,22 +1344,28 @@ async function worktreeLayout(repo, paths) {
       asked += "/" + parts[i];
       const last = i === parts.length - 1;
       if (isFolder && !last) continue;
-      const item = { path, kind: !last ? "parent" : isFolder ? "folder" : "file", at };
+      const item = { path, kind: !last ? "parent" : isFolder ? "folder" : "file", at, nested };
       if (folded) uncertain.push({ item, asked });
       else found.push(item);
       break;
     }
   }
   // Whether the path as spelled reaches that file is up to the filesystem.
-  const present = new Set();
   const command = 'alias.gitstave-present=!f() { for p do '
-    + 'if test -e "$p" || test -L "$p"; then printf "%s\\0" "$p"; fi; done; }; f';
+    + 'if test -e "$p" || test -L "$p"; then echo 1; else echo 0; fi; done; }; f';
+  const present = new Set();
   await inPathGroups([...new Set(uncertain.map(({ asked }) => asked))], async (group) => {
     const result = await git(rootOf(repo), [...READ, "-c", command, "gitstave-present", ...group]);
-    if (result.code !== 0) throw new Error(gitMessage(result));
-    for (const path of result.stdout.split("\0")) present.add(path);
+    const answers = result.stdout.trim().split("\n");
+    if (result.code !== 0 || answers.length !== group.length) throw new Error(gitMessage(result));
+    group.forEach((path, i) => { if (answers[i] === "1") present.add(path); });
   });
-  return [...found, ...uncertain.filter(({ asked }) => present.has(asked)).map(({ item }) => item)];
+  for (const { item, asked, unlisted } of uncertain) {
+    if (!present.has(asked)) continue;
+    if (!item) throw new Error(`Could not list ${unlisted}.`);
+    found.push(item);
+  }
+  return found;
 }
 
 /** Where the filesystem does not have room for these paths as files:
@@ -1399,38 +1410,119 @@ async function firstListed(repo, flags, paths, test) {
   return first;
 }
 
-/** The first ignored file that writing these paths would replace, or null:
- *  at a path, in a folder of that name, or in place of a parent, however it
- *  is spelled on disk. Git protects the ones that are not ignored, except
- *  from a hard reset, whose dialog is about the rows that show them. */
-async function ignoredInTheWay(repo, paths) {
-  const places = (await worktreeLayout(repo, paths)).flatMap(({ path, kind, at }) => kind === "parent" ? [at] : [path, at]);
-  return firstListed(repo, ["--others", "--ignored", "--exclude-standard"], places, () => true);
+/** The first of these folders that is a repository of its own, or else the
+ *  first one below them that Git lists as a folder. */
+async function firstNested(repo, folders) {
+  if (!folders.length) return null;
+  const listings = await listFolders(repo, folders.map((folder) => "./" + folder));
+  return folders.find((folder) => listings.get("./" + folder)?.folded.has(".git"))
+    ?? firstListed(repo, ["--others"], folders, (path) => path.endsWith("/"));
 }
 
-/** The paths a command writes, from Git's own name listing. */
-async function listedPaths(repo, args) {
-  const result = await git(rootOf(repo), [...READ, ...args]);
-  if (result.code !== 0) throw new Error(gitMessage(result));
-  return [...new Set(result.stdout.split("\0").map((path) => path.replace(/^\n+/, "")).filter(Boolean))];
+/** The first of these files on disk ({ path, mode, oid }) that differs from
+ *  its blob, as it is or as Git would check it out, or null. With `clean` a
+ *  file that Git would store as that blob counts as the same too. */
+async function firstDifferent(repo, files, clean) {
+  const root = rootOf(repo);
+  const state = await worktreeState(repo, files.map(({ path }) => path));
+  const now = ({ path }) => state[path]?.replace(/^executable:/, "") ?? "";
+  // A link is the same only as a link. Without links Git writes its text.
+  let rest = files.filter((file) => now(file) !== file.oid && !(file.mode === "120000" && now(file) === "link:" + file.oid));
+  const other = rest.find((file) => !file.mode.startsWith("100") || !/^[0-9a-f]+$/.test(now(file)));
+  if (other) return other.path;
+  // Git reads the names itself, so nothing rewrites them on the way.
+  const cleaned = new Map();
+  if (clean) {
+    const command = 'alias.gitstave-clean=!f() { printf "%s\\n" "$@" | git hash-object --stdin-paths; }; f';
+    await inPathGroups(rest.map(({ path }) => path), async (group) => {
+      const result = await git(root, [...READ, "-c", command, "gitstave-clean", ...group]);
+      const hashes = result.stdout.trim().split("\n");
+      if (result.code !== 0 || hashes.length !== group.length) throw new Error(gitMessage(result));
+      group.forEach((path, i) => cleaned.set(path, hashes[i]));
+    });
+    rest = rest.filter(({ path, oid }) => cleaned.get(path) !== oid);
+  }
+  // A blob that cannot be read ends in its name, so it equals no file.
+  const command = 'alias.gitstave-checked-out=!f() { '
+    + '{ MSYS2_ARG_CONV_EXCL=--path= git cat-file --filters "--path=$1" "$2" || printf %s "$2"; } '
+    + '| git hash-object --stdin; }; f';
+  for (const file of rest) {
+    const result = await git(root, [...READ, "-c", command, "gitstave-checked-out", file.path, file.oid]);
+    if (result.code !== 0) throw new Error(gitMessage(result));
+    if (result.stdout.trim() !== now(file)) return file.path;
+  }
+  return null;
 }
 
-/** What moving from one commit to another would write: the files that differ
- *  and that the target has. `range` is ["from", "to"] or ["from...to"], and no
- *  "from" stands for an unborn branch. */
-export function pathsWritten(repo, range) {
-  if (!range[0]) return listedPaths(repo, ["ls-tree", "-r", "--full-tree", "--name-only", "-z", range[1]]);
-  return listedPaths(repo, ["diff", "--name-only", "--no-renames", "--no-relative", "--diff-filter=d", "-z", ...range, "--"]);
-}
-
-/** Why a command that checks these files out must not run, or null. Called
- *  in the queue right before it. `paths` is a list or the promise of one, and
- *  `what` starts the sentence. A failed check is a reason too. */
-export async function overwriteProblem(repo, paths, what) {
+/** Why a command that resets every tracked file must not run, or null: an
+ *  assume-unchanged file with edits, which Git hides and would wipe. Files
+ *  marked skip-worktree it leaves alone, so those are fine. One process when
+ *  nothing is marked. `what` starts the sentence. */
+export async function hiddenEditProblem(repo, what) {
   try {
-    const covered = await ignoredInTheWay(repo, await paths);
-    if (!covered) return null;
-    return `${what} would overwrite the ignored ${covered}. Move it away first.`;
+    const listed = async (args) => {
+      const result = await git(rootOf(repo), [...READ, LITERAL, "ls-files", "-z", ...args]);
+      if (result.code !== 0) throw new Error(gitMessage(result));
+      return result.stdout.split("\0").filter(Boolean);
+    };
+    const marked = (await listed(["-v"])).filter((line) => line.startsWith("h ")).map((line) => line.slice(2));
+    if (!marked.length) return null;
+    const files = [];
+    await inPathGroups(marked, async (group) => {
+      for (const line of await listed(["-s", "--", ...group])) {
+        const [mode, oid] = line.split(" ");
+        // A reset does not enter submodules.
+        if (mode !== "160000") files.push({ path: line.slice(line.indexOf("\t") + 1), mode, oid });
+      }
+    });
+    const onDisk = new Set((await worktreeLayout(repo, files.map(({ path }) => path)))
+      .filter(({ kind }) => kind === "file").map(({ path }) => path));
+    const different = files.find(({ path }) => !onDisk.has(path))?.path ?? await firstDifferent(repo, files, true);
+    return different
+      ? `${what} would discard the edits of ${different}, which is marked assume-unchanged. Clear the mark or undo the edits first.` : null;
+  } catch (error) {
+    return error?.message || "Could not check the assume-unchanged files.";
+  }
+}
+
+/** Why a stash must not be applied, or null: the first file that applying it
+ *  would replace and Git does not protect. That is an ignored file at a path,
+ *  in a folder of that name or in place of a parent, however it is spelled on
+ *  disk, and anything the index does not hold below a nested repository. A
+ *  file that already is what Git would write may stay, and so may the folder
+ *  of a submodule. Called in the queue right before the command. */
+export async function applyProblem(repo, oid) {
+  try {
+    const diff = await git(rootOf(repo), [...READ, "diff", "--raw", "--no-abbrev", "--no-renames", "--no-relative", "--diff-filter=d", "-z",
+      `${oid}^1`, oid, "--"]);
+    if (diff.code !== 0) throw new Error(gitMessage(diff));
+    const written = new Map(), fields = diff.stdout.split("\0");
+    for (let i = 0; i + 1 < fields.length; i += 2) {
+      const [, mode, , blob] = fields[i].split(" ");
+      written.set(fields[i + 1], { mode, oid: blob });
+    }
+    const places = (await worktreeLayout(repo, [...written.keys()]))
+      .filter(({ path, kind }) => kind !== "folder" || written.get(path).mode !== "160000");
+    const files = new Map(places.filter(({ kind }) => kind === "file").map((place) => [place.at, place]));
+    // Files go by their content; whatever else is listed is in the way.
+    const suspects = new Set();
+    let covered = await firstListed(repo, ["--others", "--ignored", "--exclude-standard"],
+      places.flatMap(({ path, kind, at }) => kind === "parent" ? [at] : [path, at]), (found) => {
+        if (files.has(found)) suspects.add(found);
+        return !files.has(found);
+      });
+    covered ??= await firstNested(repo, places.filter(({ kind }) => kind === "folder").map(({ at }) => at));
+    // Git lists nothing inside a nested repository.
+    const nested = [...new Set(places.filter((place) => place.nested).map(({ at }) => at))];
+    const held = new Set();
+    if (!covered) await firstListed(repo, ["--cached"], nested, (found) => { held.add(found); return false; });
+    for (const at of nested) {
+      if (held.has(at)) continue;
+      if (files.has(at)) suspects.add(at);
+      else covered ??= at;
+    }
+    covered ??= await firstDifferent(repo, [...suspects].map((at) => ({ ...written.get(files.get(at).path), path: at })), false);
+    return covered ? `Applying this stash would overwrite ${covered}, which Git does not protect. Move it away first.` : null;
   } catch (error) {
     return error?.message || "Could not check the files to write.";
   }
@@ -1446,8 +1538,8 @@ export async function unsavedInTheWay(repo, rows) {
   const parent = found.find(({ kind, at }) => kind === "parent" && !selected.has(at));
   if (parent) return parent.at;
   // A nested repository is listed as its folder, and no stash holds its files.
-  return firstListed(repo, ["--others"], found.filter(({ kind }) => kind === "folder").map(({ at }) => at),
-    (path) => path.endsWith("/") || !selected.has(path));
+  const folders = found.filter(({ kind }) => kind === "folder").map(({ at }) => at);
+  return await firstNested(repo, folders) ?? firstListed(repo, ["--others"], folders, (path) => !selected.has(path));
 }
 
 /** The current content digest of each path's working-copy file, by path:
@@ -1462,11 +1554,12 @@ export async function worktreeState(repo, paths) {
   // Git supplies a POSIX shell on Windows as well. Paths are positional
   // arguments, never interpolated into the script. Distinguish a link's
   // target text from regular-file bytes, and a missing file from a read error.
-  // The files are hashed together, by one process for the whole group.
+  // The files are hashed together, by one process for the whole group. Their
+  // names start with "./", or MSYS takes k=/y and -e/f for paths of its own.
   const command = 'alias.gitstave-state=!f() { for p do shift; '
     + 'if test -L "$p"; then link=$(readlink "./$p" && printf .) || exit 1; '
     + 'printf "link:"; printf %s "$link" | git hash-object --stdin || exit 1; '
-    + 'elif test -f "$p"; then set -- "$@" "$p"; if test -x "$p"; then echo executable:; else echo file; fi; '
+    + 'elif test -f "$p"; then set -- "$@" "./$p"; if test -x "$p"; then echo executable:; else echo file; fi; '
     + 'elif test -e "$p"; then exit 1; else echo missing; fi; done; '
     + 'echo; test $# -eq 0 || git hash-object --no-filters -- "$@"; }; f';
   await inPathGroups(all, async (list) => {
@@ -1916,25 +2009,6 @@ function validRefName(name) {
     && name.split("/").every((part) => part && !part.startsWith(".") && !part.endsWith(".lock"));
 }
 
-/** The files a commit action writes, for the check right before it. */
-async function actionPaths(repo, act, before, shas, plan) {
-  const [sha] = shas;
-  if (act === "merge" && before.head) return pathsWritten(repo, [`${before.head}...${sha}`]);
-  if (act === "cherry-pick" || act === "revert") {
-    const revert = act === "revert";
-    if (plan.mainline != null) {
-      const parent = `${sha}^${plan.mainline}`;
-      return pathsWritten(repo, revert ? [sha, parent] : [parent, sha]);
-    }
-    return listedPaths(repo, ["-c", "log.showRoot=true", "-c", "log.showSignature=false", "log", "--no-walk", "--format=", "--name-only",
-      "--no-renames", "--no-relative", `--diff-filter=${revert ? "a" : "d"}`, "-z", ...shas, "--"]);
-  }
-  const written = await pathsWritten(repo, [before.head, sha]);
-  // A hard reset also rewrites every tracked file that has a row.
-  const rows = act === "reset" ? before.entries.filter(({ untracked }) => !untracked) : [];
-  return [...new Set([...written, ...rows.flatMap(({ path, origPath }) => origPath ? [path, origPath] : [path])])];
-}
-
 const RESET_MODES = new Set(["soft", "mixed", "hard"]);
 
 /**
@@ -2103,7 +2177,7 @@ export async function writeCommitAction(repo, action, plan = {}, isCurrent, open
       args = act === "cherry-pick" ? ["cherry-pick", ...shas] : ["revert", "--no-edit", ...shas];
     } else if (act === "branch") args = ["branch", plan.name.trim(), sha];
     else if (act === "tag") args = ["tag", "--no-sign", plan.name.trim(), sha];
-    else if (act === "merge") args = ["merge", "--no-edit", "--no-autostash", sha];
+    else if (act === "merge") args = ["merge", "--no-edit", sha];
     else if (act === "reset") args = ["reset", `--${RESET_MODES.has(String(plan.mode)) ? plan.mode : "mixed"}`, sha];
     else if (act === "cherry-pick") {
       args = plan.mainline != null ? ["cherry-pick", "-m", String(plan.mainline), sha] : ["cherry-pick", sha];
@@ -2115,10 +2189,8 @@ export async function writeCommitAction(repo, action, plan = {}, isCurrent, open
         : ["revert", "--no-edit", sha];
     }
 
-    const hard = act === "reset" && plan.mode === "hard";
-    if (hard || ["merge", "cherry-pick", "checkout", "revert"].includes(act)) {
-      const label = { merge: "Merging", "cherry-pick": "Cherry-picking", checkout: "Checking out", revert: "Reverting" }[act] ?? "Resetting";
-      const problem = await overwriteProblem(repo, actionPaths(repo, act, before, multi ? shas : [sha], plan), label);
+    if (act === "reset" && plan.mode === "hard") {
+      const problem = await hiddenEditProblem(repo, "Resetting");
       if (problem) return writeResult(act, "stale", problem, before);
     }
     if (!current()) {

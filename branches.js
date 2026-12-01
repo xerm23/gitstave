@@ -36,7 +36,7 @@
 //   remote.
 import { git, gitError, gitInC, READ, HOOK_TIMEOUT_MS, listWorktrees, resolveRepo, samePath } from "./git.js";
 import { readHead, refName } from "./history.js";
-import { gitQueueKey, commonQueueKey, enqueueGit, overwriteProblem, pathsWritten, readChanges, staleReason } from "./changes.js";
+import { gitQueueKey, commonQueueKey, enqueueGit, readChanges, staleReason } from "./changes.js";
 import { stashProblem } from "./stashes.js";
 import { beginUndoPush, recordDeletedBranch, recordHeadUndo } from "./undo-record.js";
 import { fetchRemote, pushRemoteRef, readRemotes, remoteTracking } from "./remote.js";
@@ -260,16 +260,10 @@ export async function writeSwitch(repo, plan = {}, isCurrent) {
         }
         if (!current()) return result("switch", "cancelled", saved);
       } else if (!current()) return cancelled("switch");
-      // Neither the stash nor the switch may replace a file nobody reviewed.
-      // Both are checked before the stash, and the switch again behind it.
-      if (!stay) {
-        const target = plan.targetSha ?? await refAt(root, targetRef);
-        const problem = (command === args ? null : await stashProblem(repo, before.entries))
-          ?? (target && target !== before.head
-            ? await overwriteProblem(repo, pathsWritten(repo, [before.head, target]), "Switching") : null);
-        if (problem && stashed) return result("switch", "stale", `Local changes are in the stash. ${problem}`, await refresh(repo));
+      if (command !== args) {
+        const problem = await stashProblem(repo, before.entries, true);
         if (problem) return result("switch", "stale", problem, before);
-        if (!current()) return stashed ? result("switch", "cancelled", "Local changes are in the stash.") : cancelled("switch");
+        if (!current()) return cancelled("switch");
       }
       let outcome;
       try {
@@ -399,11 +393,6 @@ export async function writeBranch(repo, action, plan = {}, isCurrent) {
       "--no-write-fetch-head", "--recurse-submodules=no", ".", `${plan.sourceSha ?? plan.source}:refs/heads/${name}`];
     else args = ["-c", "rebase.updateRefs=false", "rebase", "--no-autostash", "--", onto];
 
-    if (act === "rebase") {
-      const problem = await overwriteProblem(repo, pathsWritten(repo, [before.head, onto]), "Rebasing");
-      if (problem) return result("branch", "stale", problem, before);
-      if (!current()) return cancelled("branch");
-    }
     let outcome;
     try {
       // A rebase replays commits and runs post-checkout hooks; the host's

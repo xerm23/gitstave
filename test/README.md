@@ -43,10 +43,11 @@ node --test test/runtime-render.test.mjs
   rename, a changed rename source, reference-transaction hooks on stashes, and
   ignored files in the way of a stash save or apply.
 - `unreviewed.test.mjs` checks that no write removes or overwrites a file nobody
-  reviewed: ignored files in the way of a stash, switch, checkout, merge, pull,
-  rebase, cherry-pick, revert or hard reset, names that differ only in case,
-  paths that became folders, and selections of 1,200 paths. The case tests
-  skip on a case-sensitive filesystem.
+  reviewed: ignored files in the way of a stash save or apply, nested
+  repositories, hidden edits of assume-unchanged files under a stash or hard
+  reset, names that differ only in case, names MSYS would rewrite, folders that
+  cannot be listed, paths that became folders, and selections of 1,200 paths.
+  The case tests skip on a case-sensitive filesystem.
 - `operations.test.js` drives Continue, Skip and Abort with a failing inherited
   editor across merge, both rebase backends, cherry-pick, revert and am. It also
   covers later rebase conflicts, aborting during a replayed merge, empty picks

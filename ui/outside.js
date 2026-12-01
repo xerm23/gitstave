@@ -61,11 +61,12 @@ export async function revealPaths(root, paths, { deleted = [] } = {}) {
 }
 
 // The shell supplied with Git on Windows receives paths as positional
-// arguments. cat-file streams binary blobs and link targets into regular files.
+// arguments. cat-file streams binary blobs and link targets into regular
+// files. "./" keeps MSYS from rewriting names such as k=/y.
 async function snapshot(repo, kind, name, target) {
   const script = 'alias.gitstave-snapshot=!f() { case "$1" in '
-    + 'empty) : > "$3";; index) git cat-file blob ":$2" > "$3";; '
-    + 'head) git cat-file blob "$4:$2" > "$3";; '
+    + 'empty) : > "$3";; index) git cat-file blob ":./$2" > "$3";; '
+    + 'head) git cat-file blob "$4:./$2" > "$3";; '
     + 'worktree) if test -L "$2"; then link=$(readlink "./$2" && printf .) || return 1; '
     + 'link=${link%?}; printf %s "${link%?}" > "$3"; else test -f "$2" && cat "./$2" > "$3"; fi;; esac; }; f';
   const res = await git(repo.root, ["-c", script, "gitstave-snapshot", kind, name, target, repo.head || ""]);

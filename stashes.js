@@ -11,8 +11,10 @@
 // (common-directory) queue, then the active worktree's, so it cannot interleave
 // with a stage or commit racing in either place. A successful drop records
 // the removed object and remaining stack for ref-only Undo.
-// Saving and applying refuse when Git would delete an ignored or unselected
-// file that took the place of a path they write.
+// Saving refuses when Git would delete an ignored or unselected file that took
+// the place of a path it restores, or the edits of an assume-unchanged file
+// when it resets the whole worktree. Applying refuses when Git would replace
+// an ignored file, or one in a nested repository, that differs from the stash.
 // Saving or dropping a stash can run reference-transaction hooks, and saving
 // or applying one the post-index-change hook. A host
 // rejection returns "unknown" with a fresh read of the affected state.
@@ -35,7 +37,7 @@ import { git, gitError, HOOK_TIMEOUT_MS, READ } from "./git.js";
 import { recordDroppedStash } from "./undo-record.js";
 import {
   commonQueueKey, gitQueueKey, enqueueGit, readChanges, staleReason, validPath,
-  gitWithPaths, overwriteProblem, PathListError, pathsWritten, unsavedInTheWay,
+  applyProblem, gitWithPaths, hiddenEditProblem, PathListError, unsavedInTheWay,
   MAX_DIFF_LINES, MAX_DIFF_BYTES,
 } from "./changes.js";
 
@@ -96,12 +98,14 @@ export function stashRestriction(groups, entries) {
 }
 
 /** The refusal shared by every `stash push`, or null: what it would delete
- *  without saving it. `rows` are all the rows the stash takes. Called in the
- *  queue right before the command. */
-export async function stashProblem(repo, rows) {
+ *  without saving it. `rows` are all the rows the stash takes, and
+ *  `whole` tells that it resets the whole worktree instead of those paths.
+ *  Called in the queue right before the command. */
+export async function stashProblem(repo, rows, whole) {
   try {
     const blocked = await unsavedInTheWay(repo, rows);
-    return blocked && `Stashing would overwrite ${blocked}, which the stash does not save. Move it away first.`;
+    if (blocked) return `Stashing would overwrite ${blocked}, which the stash does not save. Move it away first.`;
+    return whole ? await hiddenEditProblem(repo, "Stashing") : null;
   } catch (error) {
     return error?.message || "Could not check the files to stash.";
   }
@@ -202,9 +206,11 @@ export async function createStash(repo, reviewed, entries, message = "", isCurre
     }
     // A whole stash cleans with a magic pathspec, which must not be literal.
     args.unshift(...READ, ...(paths.length ? [LITERAL] : []));
-    if (missing && !before.groups.unstaged.some(e => selected.has(e.path))) args.push("--staged");
+    // A staged-only stash reverts its own patch and leaves the rest alone.
+    const staged = missing && !before.groups.unstaged.some(e => selected.has(e.path));
+    if (staged) args.push("--staged");
     if (!current()) return result(act, "cancelled", "The worktree is no longer the selected one.", before);
-    const blocked = await stashProblem(repo, targets);
+    const blocked = await stashProblem(repo, targets, !paths.length && !staged);
     if (blocked) return result(act, "stale", blocked, before);
     if (!current()) return result(act, "cancelled", "The worktree is no longer the selected one.", before);
     let push;
@@ -382,7 +388,7 @@ export async function applyStash(repo, { oid, restoreIndex = false }, isCurrent)
     if (restoreIndex) args.push("--index");
     args.push(oid);
     if (!current()) return result(act, "cancelled", "The worktree is no longer the selected one.");
-    const covered = await overwriteProblem(repo, pathsWritten(repo, [`${oid}^1`, oid]), "Applying this stash");
+    const covered = await applyProblem(repo, oid);
     if (covered) return result(act, "stale", covered);
     if (!current()) return result(act, "cancelled", "The worktree is no longer the selected one.");
     let applied;

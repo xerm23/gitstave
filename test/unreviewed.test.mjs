@@ -1,21 +1,23 @@
 // No write may remove or overwrite a file the person did not review. Real Git
-// in disposable repositories: ignored files in the way of a write, names that
-// differ only in case, paths that became folders, and selections too long
-// for a Windows command line.
+// in disposable repositories: ignored files in the way of a stash, edits that
+// assume-unchanged hides, nested repositories, names that differ only in
+// case, paths that became folders, odd names and settings, and selections
+// too long for a Windows command line.
 // Run: node --import ./test/stubs/hooks.mjs --test test/unreviewed.test.mjs
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, existsSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { cleanup, commit, initRepo, sh, temp, write } from "./helpers.js";
 
 globalThis.__gcAppHome = temp("gitstave-unreviewed-home-");
-const { readChanges, restoreFileState, worktreePathProblem, worktreeState, writeChanges, writeCommitAction, writeRestoreFile } =
+const { hiddenEditProblem, readChanges, restoreFileState, worktreePathProblem, worktreeState, writeChanges, writeCommitAction, writeRestoreFile } =
   await import("../changes.js");
 const { applyStash, createStash, listStashes } = await import("../stashes.js");
-const { writeBranch, writeSwitch } = await import("../branches.js");
-const { writeRemote } = await import("../remote.js");
+const { writeSwitch } = await import("../branches.js");
 const { readConflictDigest, readConflictPreview, readConflicts, writeConflict } = await import("../conflicts.js");
+const { externalDiff } = await import("../ui/outside.js");
 const { resolveRepo } = await import("../git.js");
 after(cleanup);
 
@@ -50,7 +52,7 @@ write(probe, "case", "");
 const foldsCase = existsSync(join(probe, "CASE"));
 const onFolding = { skip: foldsCase ? false : "a case-sensitive filesystem keeps both files" };
 
-// ---- Every stash, and every command that checks a tree out -----------------
+// ---- Files in the way of a stash --------------------------------------------
 
 const replaced = {
   "a tracked folder replaced by an ignored file": (dir) => {
@@ -113,120 +115,208 @@ test("Stash and switch still saves untracked files in place of a tracked folder 
   assert.equal(sh(dir, ["show", "stash@{0}^3:keep/new.txt"]), "new\n");
 });
 
-const toOther = (repo, sha, more) => writeSwitch(repo,
-  { mode: "switch", name: "other", targetSha: sha, head: repo.head, branch: repo.branch, ...more });
-const checkouts = {
-  "Switch": toOther,
-  "Stash and switch": (repo, sha) => toOther(repo, sha, { stash: true }),
-  "Switch to a new branch": (repo, sha) => toOther(repo, sha, { mode: "create", name: "fresh", start: sha }),
-  "Rebase onto": (repo) => writeBranch(repo, "rebase", { ontoRef: "refs/heads/other", head: repo.head, branch: repo.branch }),
-  "Checkout": (repo, sha) => writeCommitAction(repo, "checkout", { sha, head: repo.head }),
-  "Merge": (repo, sha) => writeCommitAction(repo, "merge", { sha, ref: "refs/heads/other", head: repo.head, branch: repo.branch }),
-  "Cherry-pick": (repo, sha) => writeCommitAction(repo, "cherry-pick", { sha, head: repo.head }),
-  "Hard reset": (repo, sha) => writeCommitAction(repo, "reset", { sha, mode: "hard", head: repo.head }),
+// Git alone decides here: the file may be one an earlier commit tracked.
+test("Switch replaces an ignored file that the target tracks, as Git does", async () => {
+  const { dir } = base();
+  const targetSha = other(dir, { new: "theirs\n" });
+  ignore(dir, "/new");
+  write(dir, "new", "generated\n");
+  const { repo } = await open(dir);
+  const result = await writeSwitch(repo, { mode: "switch", name: "other", targetSha, head: repo.head, branch: repo.branch });
+  assert.equal(result.code, "ok", result.message);
+  assert.equal(text(dir, "new"), "theirs\n");
+});
+
+// ---- Edits that assume-unchanged hides -------------------------------------
+
+const stashAll = (repo, changes) => createStash(repo, changes.review, keysOf(changes));
+const hardReset = (repo) => writeCommitAction(repo, "reset", { sha: repo.head, mode: "hard", head: repo.head });
+// A selection too long for a command line, with everything in it.
+const longRows = (dir) => {
+  const paths = many(700);
+  commit(dir, "many", { files: Object.fromEntries(paths.map((path) => [path, "a\n"])) });
+  for (const path of paths) write(dir, path, "b\n");
 };
-for (const [name, act] of Object.entries(checkouts)) {
-  for (const place of ["new/file", "new", "new/file/inside", ...(foldsCase ? ["new/FILE", "NEW/file"] : [])]) {
-    test(`${name} refuses to overwrite the ignored ${place}`, async () => {
+const resets = {
+  "a stash of a long selection": [longRows, stashAll],
+  "a stash with a staged deletion and working edits": [(dir) => {
+    sh(dir, ["rm", "-q", "z"]);
+    write(dir, "a/b.txt", "mine\n");
+  }, stashAll],
+  "Stash and switch": [(dir) => write(dir, "z", "mine\n"), (repo, changes, dir) => writeSwitch(repo,
+    { mode: "switch", name: "other", targetSha: sh(dir, ["rev-parse", "other"]).trim(), head: repo.head, branch: repo.branch,
+      review: changes.review, stash: true })],
+  "a hard reset": [(dir) => write(dir, "z", "mine\n"), hardReset],
+};
+for (const [name, [edit, run]] of Object.entries(resets)) {
+  for (const flag of ["--assume-unchanged", "--skip-worktree"]) {
+    test(`${name} keeps the edits that ${flag} hides`, async () => {
       const { dir } = base();
-      const sha = other(dir, { "new/file": "theirs\n", z: "theirs\n" });
-      commit(dir, "main moves", { files: { mine: "mine\n" } });
-      ignore(dir, "new*\nNEW*");
-      write(dir, place, "precious\n");
-      const { repo } = await open(dir);
-      const result = await act(repo, sha);
-      assert.equal(result.code, "stale", result.message);
-      assert.match(result.message, /Move it away first/);
-      assert.equal(text(dir, place), "precious\n");
-      remove(dir, "new");
-      const retried = await act(repo, sha);
+      other(dir, { other: "o\n" });
+      edit(dir);
+      sh(dir, ["update-index", flag, "keep"]);
+      write(dir, "keep", "precious\n");
+      const { repo, changes } = await open(dir);
+      const first = await run(repo, changes, dir);
+      assert.equal(first.code, flag === "--skip-worktree" ? "ok" : "stale", first.message);
+      assert.equal(text(dir, "keep"), "precious\n");
+      if (flag === "--skip-worktree") return;
+      assert.match(first.message, /keep/);
+      assert.equal((await listStashes(repo)).list.length, 0);
+      write(dir, "keep", "k\n");
+      const retried = await run(repo, changes, dir);
       assert.equal(retried.code, "ok", retried.message);
-      assert.equal(text(dir, "new/file"), "theirs\n");
     });
   }
 }
 
-for (const strategy of ["merge", "rebase", undefined]) {
-  test(`Pull (${strategy ?? "fast-forward"}) refuses to overwrite an ignored file`, async () => {
-    const origin = temp("gitstave-unreviewed-origin-");
-    sh(origin, ["init", "-q", "--bare", "-b", "main"]);
-    const { dir } = base();
-    sh(dir, ["remote", "add", "origin", origin]);
-    sh(dir, ["push", "-qu", "origin", "main"]);
-    const sha = other(dir, { new: "theirs\n" });
-    sh(dir, ["push", "-q", "origin", "other:main"]);
-    if (strategy) commit(dir, "main moves", { files: { mine: "mine\n" } });
-    ignore(dir, "/new");
-    write(dir, "new", "precious\n");
-    const { repo } = await open(dir);
-    let pulled = await writeRemote(repo, "pull", {});
-    if (strategy) {
-      assert.equal(pulled.code, "choose-pull", pulled.message);
-      pulled = await writeRemote(repo, "pull", { strategy, track: pulled.track, tip: sha, review: pulled.review });
-    }
-    assert.equal(pulled.code, "stale", pulled.message);
-    assert.equal(text(dir, "new"), "precious\n");
-  });
-}
-
-test("Merge runs no autostash, which would delete an ignored file in place of a folder", async () => {
+test("a stash of few paths, and a staged one, leave edits of assume-unchanged files alone", async () => {
   const { dir } = base();
-  const sha = other(dir, { new: "theirs\n" });
-  commit(dir, "main moves", { files: { mine: "mine\n" } });
-  sh(dir, ["config", "merge.autoStash", "true"]);
-  remove(dir, "a");
-  ignore(dir, "/a");
-  write(dir, "a", "precious\n");
-  const { repo } = await open(dir);
-  await writeCommitAction(repo, "merge", { sha, ref: "refs/heads/other", head: repo.head, branch: repo.branch });
-  assert.equal(text(dir, "a"), "precious\n");
+  sh(dir, ["update-index", "--assume-unchanged", "keep"]);
+  write(dir, "keep", "precious\n");
+  write(dir, "z", "mine\n");
+  let { repo, changes } = await open(dir);
+  let saved = await stashAll(repo, changes);
+  assert.equal(saved.code, "ok", saved.message);
+  sh(dir, ["rm", "-q", "z"]);
+  ({ repo, changes } = await open(dir));
+  saved = await stashAll(repo, changes);
+  assert.equal(saved.code, "ok", saved.message);
+  assert.equal(text(dir, "keep"), "precious\n");
+  assert.equal((await listStashes(repo)).list.length, 2);
 });
 
-for (const count of [1, 2]) {
-  test(`Revert of ${count} refuses to overwrite the ignored file it brings back`, async () => {
+for (const [name, change] of Object.entries({
+  "deleted": (dir) => remove(dir, "keep"),
+  "replaced by a folder": (dir) => { remove(dir, "keep"); write(dir, "keep/x", "precious\n"); },
+})) {
+  test(`a hard reset refuses an assume-unchanged file that was ${name}`, async () => {
     const { dir } = base();
-    const shas = [];
-    for (const path of ["keep", "z"].slice(0, count)) {
-      remove(dir, path);
-      shas.unshift(commit(dir, "remove " + path));
-    }
-    ignore(dir, "/keep");
-    write(dir, "keep", "precious\n");
+    sh(dir, ["update-index", "--assume-unchanged", "keep"]);
+    change(dir);
     const { repo } = await open(dir);
-    const result = await writeCommitAction(repo, "revert",
-      { ...(count === 1 ? { sha: shas[0] } : { shas }), head: repo.head });
-    assert.equal(result.code, "stale", result.message);
-    assert.equal(text(dir, "keep"), "precious\n");
+    const refused = await hardReset(repo);
+    assert.equal(refused.code, "stale", refused.message);
+    assert.match(refused.message, /keep/);
   });
 }
 
-test("a merge cherry-picked along one parent refuses to overwrite an ignored file", async () => {
-  const { dir } = base();
-  other(dir, { new: "theirs\n" });
-  sh(dir, ["merge", "-q", "--no-ff", "-m", "merge", "other"]);
-  const sha = sh(dir, ["rev-parse", "HEAD"]).trim();
-  sh(dir, ["reset", "-q", "--hard", "HEAD~"]);
-  ignore(dir, "/new");
-  write(dir, "new", "precious\n");
-  const { repo } = await open(dir);
-  const result = await writeCommitAction(repo, "cherry-pick", { sha, mainline: 1, head: repo.head });
-  assert.equal(result.code, "stale", result.message);
-  assert.equal(text(dir, "new"), "precious\n");
+test("the hidden-edit check takes one process without marked files, and knows line endings and odd names", async () => {
+  const { dir } = base({ "k=/y.txt": "y\n", crlf: "one\r\n", lf: "one\n" });
+  const repo = await resolveRepo(dir);
+  globalThis.__gcExecCalls = [];
+  try {
+    assert.equal(await hiddenEditProblem(repo, "Resetting"), null);
+    assert.equal(globalThis.__gcExecCalls.length, 1);
+  } finally {
+    delete globalThis.__gcExecCalls;
+  }
+  sh(dir, ["config", "core.autocrlf", "true"]);
+  sh(dir, ["update-index", "--assume-unchanged", "k=/y.txt", "crlf", "lf", "keep", "a/b.txt"]);
+  write(dir, "keep", "k\r\n");
+  write(dir, "k=/y.txt", "y\r\n");
+  assert.equal(await hiddenEditProblem(repo, "Resetting"), null);
+  write(dir, "k=/y.txt", "edited\r\n");
+  assert.match(await hiddenEditProblem(repo, "Resetting"), /k=\/y\.txt/);
 });
 
-for (const place of ["a", "keep/x.ign", "keep"]) {
-  test(`Hard reset refuses to overwrite the file at ${place} that no row shows`, async () => {
-    const { dir, sha } = base();
-    if (place === "keep") sh(dir, ["rm", "-q", "--cached", "keep"]);
-    remove(dir, place === "a" ? "a" : "keep");
-    ignore(dir, place === "a" ? "/a" : "*.ign\n" + (place === "keep" ? "/keep" : ""));
-    write(dir, place, "precious\n");
-    const { repo } = await open(dir);
-    const result = await writeCommitAction(repo, "reset", { sha, mode: "hard", head: repo.head });
-    assert.equal(result.code, "stale", result.message);
-    assert.equal(text(dir, place), "precious\n");
+// ---- What stash Apply replaces ---------------------------------------------
+
+/** A stash that writes `path`, which HEAD no longer has. */
+function stashed(path, content = "stashed\n", autocrlf = "false") {
+  const { dir } = base({ [path]: "before\n" });
+  sh(dir, ["config", "core.autocrlf", autocrlf]);
+  write(dir, path, content);
+  sh(dir, ["stash", "-q"]);
+  sh(dir, ["rm", "-q", path]);
+  commit(dir, "gone");
+  return dir;
+}
+async function apply(dir) {
+  const { repo } = await open(dir);
+  return applyStash(repo, (await listStashes(repo)).list[0]);
+}
+
+for (const [content, autocrlf] of [["stashed\n", "false"], ["stashed\r\n", "true"]]) {
+  test(`stash Apply takes an ignored file that already is what it writes (autocrlf ${autocrlf})`, async () => {
+    const dir = stashed("out/k=/y.txt", content, autocrlf);
+    ignore(dir, "/out");
+    write(dir, "out/k=/y.txt", content);
+    const result = await apply(dir);
+    assert.notEqual(result.code, "stale", result.message);
+    assert.equal(text(dir, "out/k=/y.txt"), content);
+    sh(dir, ["reset", "-q", "--hard"]);
+    write(dir, "out/k=/y.txt", "precious\n");
+    const refused = await apply(dir);
+    assert.equal(refused.code, "stale", refused.message);
+    assert.equal(text(dir, "out/k=/y.txt"), "precious\n");
   });
 }
+
+test("stash Apply takes the ignored folder of a gitlink it writes, but no file in its place", async () => {
+  const { dir } = base();
+  const inner = initRepo(join(dir, "ext/lib"));
+  commit(inner, "one", { files: { inner: "1\n" } });
+  sh(dir, ["add", "ext/lib"]);
+  sh(dir, ["commit", "-qm", "gitlink"]);
+  commit(inner, "two", { files: { inner: "2\n" } });
+  // Git stashes no gitlink alone.
+  write(dir, "z", "mine\n");
+  sh(dir, ["add", "ext/lib", "z"]);
+  sh(dir, ["stash", "-q"]);
+  sh(dir, ["rm", "-q", "--cached", "ext/lib"]);
+  sh(dir, ["commit", "-qm", "gone"]);
+  ignore(dir, "/ext");
+  const result = await apply(dir);
+  assert.notEqual(result.code, "stale", result.message);
+  assert.equal(text(dir, "ext/lib/inner"), "2\n");
+  sh(dir, ["reset", "-q", "--hard"]);
+  remove(dir, "ext/lib");
+  write(dir, "ext/lib", "precious\n");
+  const refused = await apply(dir);
+  assert.equal(refused.code, "stale", refused.message);
+  assert.equal(text(dir, "ext/lib"), "precious\n");
+});
+
+/** Puts a repository at "tool". */
+const nestedKinds = {
+  "clone": (dir) => commit(initRepo(join(dir, "tool")), "inner", { files: { inner: "1\n" } }),
+  "linked worktree": (dir) => sh(dir, ["worktree", "add", "-q", "--detach", "tool"]),
+  "repository without commits": (dir) => initRepo(join(dir, "tool")),
+};
+for (const [kind, nest] of Object.entries(nestedKinds)) {
+  for (const place of ["tool/.env", "tool/.env/file"]) {
+    test(`stash Apply refuses to overwrite ${place} in a nested ${kind}`, async () => {
+      const dir = stashed("tool/.env");
+      nest(dir);
+      ignore(dir, ".env");
+      write(dir, place, "precious\n");
+      const refused = await apply(dir);
+      assert.equal(refused.code, "stale", refused.message);
+      assert.equal(text(dir, place), "precious\n");
+    });
+  }
+}
+
+test("stash Apply takes a path below a nested repository with nothing there, or with its own content", async () => {
+  for (const content of [null, "stashed\n"]) {
+    const dir = stashed("tool/.env");
+    nestedKinds.clone(dir);
+    if (content) write(dir, "tool/.env", content);
+    const result = await apply(dir);
+    assert.notEqual(result.code, "stale", result.message);
+  }
+});
+
+test("stash Apply refuses a nested repository in place of a file it writes", async () => {
+  const dir = stashed("tool");
+  initRepo(join(dir, "tool"));
+  ignore(dir, ".env");
+  write(dir, "tool/.env", "precious\n");
+  const refused = await apply(dir);
+  assert.equal(refused.code, "stale", refused.message);
+  assert.equal(text(dir, "tool/.env"), "precious\n");
+});
 
 // ---- What is on disk, whatever the spelling --------------------------------
 
@@ -493,4 +583,86 @@ test("working-copy digests keep missing files and odd names apart, without a pro
   const id = (path) => sh(dir, ["hash-object", "--no-filters", "--", path]).trim();
   assert.deepEqual({ ...state }, { keep: id("keep"), gone: null, "-f": id("-f"), z: id("z"), "é x": id("keep") });
   await assert.rejects(worktreeState(repo, ["keep", "a"]));
+});
+
+test("names that MSYS would rewrite reach Git as they are", async () => {
+  const names = ["k=/y.txt", "-e/-f", "x=/usr/a", "-I/a"];
+  const { dir } = base(Object.fromEntries(names.map((name) => [name, name + "\n"])));
+  const repo = await resolveRepo(dir);
+  const state = await worktreeState(repo, names);
+  for (const name of names) assert.equal(state[name], sh(dir, ["rev-parse", ":" + name]).trim());
+  for (const name of names) write(dir, name, "edited\n");
+  const changes = await readChanges(repo);
+  const result = await writeChanges(repo, changes.review, "discard", changes.groups.unstaged, "", null,
+    { expected: await worktreeState(repo, names) });
+  assert.equal(result.code, "ok", result.message);
+  assert.equal(text(dir, "k=/y.txt"), "k=/y.txt\n");
+});
+
+for (const [name, files] of [["both sides", ["base\n", "theirs\n", "ours\n"]], ["one side", ["base\n", "theirs\n", null]]]) {
+  test(`a conflict with ${name} on a name that MSYS would rewrite is known as generated`, async () => {
+    const path = "k=/y.txt";
+    const { dir } = base({ [path]: files[0] });
+    other(dir, { [path]: files[1] });
+    if (files[2]) write(dir, path, files[2]);
+    else remove(dir, path);
+    commit(dir, "ours");
+    assert.throws(() => sh(dir, ["merge", "-q", "other"]));
+    const { repo, changes } = await open(dir);
+    const [file] = await readConflicts(repo, changes, []);
+    const { digest } = await readConflictPreview(repo, file);
+    const result = await writeConflict(repo, changes.review, path, "side3", { digest });
+    assert.equal(result.code, "ok", result.message);
+    assert.equal(text(dir, path), files[1]);
+  });
+}
+
+test("the external diff reads the versions of a name that MSYS would rewrite", async () => {
+  const { dir } = base({ "k=/y.txt": "y\n" });
+  write(dir, "k=/y.txt", "edited\n");
+  sh(dir, ["add", "-A"]);
+  write(globalThis.__gcAppHome, "mods/gitstave/mod.json", JSON.stringify({ settings: { diffTool: "gitstave-no-such-tool" } }));
+  const { repo, changes } = await open(dir);
+  // Both versions are read before the tool is looked for.
+  assert.match(await externalDiff(repo, changes.groups.staged[0]), /Could not find the configured|executable unavailable/);
+});
+
+// Stands in for an ls that goes by whether the variables are there. The shell
+// of Git for Windows takes it from the environment.
+test("the folder listing is read the same under settings that color or quote it", async () => {
+  const { dir } = base({ "s p/é x": "k\n" });
+  const repo = await resolveRepo(dir);
+  remove(dir, "s p/é x");
+  write(dir, "s p/é x/inside", "i\n");
+  const env = { CLICOLOR: "1", CLICOLOR_FORCE: "1", COLORTERM: "truecolor", LS_COLORS: "di=1", QUOTING_STYLE: "shell",
+    "BASH_FUNC_ls%%": '() { if test -n "${CLICOLOR+x}${CLICOLOR_FORCE+x}${COLORTERM+x}${LS_COLORS+x}" || test "$LC_ALL" != C; '
+      + 'then echo colored; else command ls "$@"; fi; }' };
+  const saved = { ...process.env };
+  Object.assign(process.env, env);
+  try {
+    assert.match(await worktreePathProblem(repo, ["s p/é x"]), /now a folder/);
+  } finally {
+    for (const key of Object.keys(env)) {
+      if (key in saved) process.env[key] = saved[key];
+      else delete process.env[key];
+    }
+  }
+});
+
+test("a folder that cannot be listed refuses only the paths that exist in it", async () => {
+  const { dir } = base({ "locked/file": "f\n" });
+  const repo = await resolveRepo(dir);
+  const folder = join(dir, "locked");
+  const windows = process.platform === "win32";
+  const user = `${process.env.USERDOMAIN}\\${process.env.USERNAME}`;
+  if (windows) execFileSync("icacls", [folder, "/deny", user + ":(RD)"]);
+  else chmodSync(folder, 0o300);
+  try {
+    assert.throws(() => readdirSync(folder));
+    assert.equal(await worktreePathProblem(repo, ["keep", "locked/new", "locked/a/b"]), null);
+    assert.match(await worktreePathProblem(repo, ["keep", "locked/file"]), /Could not list locked/);
+  } finally {
+    if (windows) execFileSync("icacls", [folder, "/remove:d", user]);
+    else chmodSync(folder, 0o700);
+  }
 });
