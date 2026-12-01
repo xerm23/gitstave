@@ -103,9 +103,10 @@ export const PathBuilder = {
 function virtualList(id, count, rowH, keyFn, renderFn) {
   const bench = globalThis.__bench;
   const height = bench?.viewportHeight ?? 760;
+  const size = Array.isArray(rowH) ? rowH.reduce((a, b) => Math.min(a, b), Infinity) : rowH;
   const asked = bench?.virtualRange;
   const start = Math.max(0, Math.min(count, asked?.start ?? 0));
-  const end = Math.max(start, Math.min(count, asked?.end ?? Math.min(count, Math.ceil(height / Math.max(1, rowH)) + 4)));
+  const end = Math.max(start, Math.min(count, asked?.end ?? Math.min(count, Math.ceil(height / Math.max(1, size)) + 4)));
   const range = { start, end };
   const root = make("virtual_list").set("id", id).set("count", count).set("range", range);
   const rows = renderFn(range, bench?.cx);
@@ -124,6 +125,22 @@ export function clickListItem(list, target, cx) {
   const index = list._children.findIndex(contains);
   if (index < 0) throw new Error("The row is outside the list");
   list.attrs.on_item_click(list.attrs.keys[index], cx);
+}
+
+// The list under `root` whose built rows hold the element with this id.
+export function clickListRow(root, id, cx) {
+  const has = (el) => el?.attrs?.id === id || el?._children?.some(has);
+  const list = (el) => {
+    if (el?.attrs?.on_item_click && el._children.some(has)) return el;
+    for (const child of el?._children ?? []) {
+      const found = list(child);
+      if (found) return found;
+    }
+    return null;
+  };
+  const owner = list(root);
+  if (!owner) throw new Error(`No list draws ${id}`);
+  clickListItem(owner, owner._children.find(has), cx);
 }
 
 export const Scrollbar = {

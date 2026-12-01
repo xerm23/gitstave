@@ -2,7 +2,7 @@
 // worktree, the cached history and changes snapshots, the folder watches, and
 // the keyboard focus. Views under ui/ only draw what this object exposes.
 import { View, div, svg } from "gpui-kit";
-import { h_flex, v_flex, ScrollHandle, VirtualListScrollHandle, InputState, TextareaState, Input } from "gpui-base";
+import { h_flex, v_flex, v_virtual_list, VirtualListScrollHandle, InputState, TextareaState, Input } from "gpui-base";
 import {
   checking, closeOverlay, focused, nextCommand, notify, openOverlay, shared, setShared, panes, pickFolder, props, settings, spaces, run, commands,
   window as hostWindow,
@@ -99,6 +99,8 @@ const samePath = (a, b) => norm(a).toLowerCase() === norm(b).toLowerCase();
 const insidePath = (dir, rel) => `${String(dir).replace(/[\\/]+$/, "")}/${rel}`;
 const baseName = (p) => { const parts = norm(p).split("/"); return parts[parts.length - 1] || norm(p); };
 const shortSha = (sha) => String(sha ?? "").slice(0, 8);
+// The search branch picker's names, keyed by the snapshot's refs.
+const NO_REFS = [], searchBranchCache = new WeakMap();
 // The open diff's hunk spans, keyed by the rows array they were read from.
 const diffHunksCache = new WeakMap();
 
@@ -143,13 +145,17 @@ function freshHistory() {
 
 // The History search: view-only state, never part of a cached snapshot and
 // cleared on worktree and repository switches. `branches` names the picked
-// scope (empty means HEAD); `results` is the flat, paged result list.
+// scope (empty means HEAD); `results` is the flat, paged result list, which
+// takes the graph's place once `active`. What is on screen, graph or results,
+// stays until the first page of a newer query has landed: `queued` while that
+// read waits or runs, `stale` while the screen answers an older query, whose
+// own words are in `shown`.
 function freshSearch() {
   return {
     text: "", mode: "message", pick: "s", branches: [],
     modeOpen: false, branchesOpen: false,
     active: false, results: null, selected: null,
-    loading: false,
+    loading: false, queued: false, stale: false, shown: null,
     error: null, timedOut: false, hasMore: false, nextOffset: 0,
   };
 }
@@ -428,12 +434,13 @@ export default class Gitstave extends View {
     this.stashDiffScroll = VirtualListScrollHandle.new();
     this.fileHistoryScroll = VirtualListScrollHandle.new();
     this.searchScroll = VirtualListScrollHandle.new();
+    this.searchBranchScroll = VirtualListScrollHandle.new();
     // The right-click row menu's keyboard cursor and the two dialogs the new
     // commit actions open: restoring one file from the commit, and creating a
     // worktree at it. Both recheck the worktree, generation and rows they
     // captured before writing.
     this.rowMenuItem = null;
-    this.rowMenuScroll = ScrollHandle.new();
+    this.rowMenuScroll = VirtualListScrollHandle.new();
     this.restoreAsk = null;
     this.worktreeAsk = null;
     // The Stashes tab: read on entry and on stash events, never persisted —
@@ -463,9 +470,11 @@ export default class Gitstave extends View {
     // field. Both are view-only: never cached, cleared on switches.
     this.commitSearch = InputState.new({ placeholder: "Search commits…" });
     this.diffFindField = InputState.new({ placeholder: "Find in diff…" });
+    this.searchBranchField = InputState.new({ placeholder: "Filter branches…" });
     this.search = freshSearch();
     this.commitSearchFocused = false;
     this.diffFindFocused = false;
+    this.searchBranchFocused = false;
     // The open diff's shared reading options: -w, -U<n> and the side-by-side
     // layout. Whitespace and context re-read the open diff; side re-lays it.
     this.diffOptions = { whitespace: false, context: 3, side: false };
@@ -500,6 +509,12 @@ export default class Gitstave extends View {
     this.commitSearch.on("blur", () => { this.commitSearchFocused = false; this.inputFocused = false; });
     this.commitSearch.on("change", (_e, cx) => this.searchTextChanged(cx));
     this.commitSearch.on("submit", (_e, cx) => this.runSearchNow(cx));
+    this.searchBranchField.on("focus", () => { this.searchBranchFocused = true; this.inputFocused = true; });
+    this.searchBranchField.on("blur", () => { this.searchBranchFocused = false; this.inputFocused = false; });
+    this.searchBranchField.on("change", (_e, cx) => {
+      try { this.searchBranchScroll.scroll_to_item(0, "top"); } catch {}
+      cx.notify();
+    });
     this.diffFindField.on("focus", (_e, cx) => {
       this.diffFindFocused = true; this.inputFocused = true;
       if (!this.commitPointer) this.setCommitShift(false, cx);
@@ -591,6 +606,8 @@ export default class Gitstave extends View {
     this.stashMessage.set_value("");
     this.commitSearch.set_value("");
     this.commitSearchFocused = false;
+    this.searchBranchField.set_value("");
+    this.searchBranchFocused = false;
     this.search = freshSearch();
     this.diffFind = null;
     this.diffFindField.set_value("");
@@ -637,6 +654,7 @@ export default class Gitstave extends View {
     // by its generation check; its busy flag comes back here.
     this.searchWait++;
     this.searchPending = null;
+    this.search.loading = false;
   }
 
   // The folder Gitstave follows. Only a terminal says where the work is: a file
@@ -763,6 +781,8 @@ export default class Gitstave extends View {
       cx.notify();
       return;
     }
+    // The read a kept search was waiting for has just been dropped.
+    if (keep && this.search.queued) this.scheduleSearch(cx, true);
     cx.notify();
     cx.spawn(async (cx) => {
       let repo = null;
@@ -959,7 +979,8 @@ export default class Gitstave extends View {
       const read = this.searchRead;
       this.searchRead = null;
       if (read.token === this.searchWait) {
-        Object.assign(this.search, { loading: false, timedOut: true, hasMore: false });
+        if (read.more) Object.assign(this.search, { loading: false, timedOut: true, hasMore: false });
+        else this.landSearch(read.query, { timedOut: true });
         cx.notify();
       }
       if (this.searchPending === this.searchWait) this.scheduleSearch(cx, true);
@@ -1344,7 +1365,7 @@ export default class Gitstave extends View {
     if (this.closed) return;
     // The search results page through the same intent flag.
     if (this.search.active && this.view === "history") {
-      if (this.search.results && this.search.hasMore) this.moreWanted = true;
+      if (this.search.results && this.search.hasMore && !this.search.stale) this.moreWanted = true;
       return;
     }
     if (!this.history.hasMore) return;
@@ -1414,7 +1435,7 @@ export default class Gitstave extends View {
     // Search results page through the same latch: one fetch at a time,
     // deduplicated by the offset it would read.
     if (this.search.active && this.view === "history") {
-      if (!this.search.hasMore) { this.moreWanted = false; return; }
+      if (!this.search.hasMore || this.search.stale) { this.moreWanted = false; return; }
       this.moreWanted = false;
       if (this.searchRead || this.search.loading) return;
       cx.spawn(async (cx) => this.loadSearch(cx, true));
@@ -1498,19 +1519,28 @@ export default class Gitstave extends View {
 
   // ---- history search ---------------------------------------------------
 
-  // A new query invalidates its pages and drawer immediately. The running
-  // read owns a separate latch, so clearing the field or switching worktrees
-  // cannot start another Git search before it settles.
+  searchable() {
+    const { mode, text } = this.search;
+    return Boolean(mode === "content" || mode === "path" ? text : text.trim());
+  }
+
+  // A new query leaves what is drawn alone, results and drawer included, until
+  // its own first page lands (landSearch). An emptied one has nothing to wait
+  // for and goes back to the graph. The running read owns a separate latch, so
+  // clearing the field or switching worktrees cannot start another Git search
+  // before it settles.
   invalidateSearch(cx, immediate = false) {
+    const s = this.search;
     this.searchWait++;
     this.searchPending = null;
-    if (this.search.selected) this.closeDetails();
     this.rowMenu = null;
-    Object.assign(this.search, {
-      active: false, results: null, selected: null, loading: false,
-      error: null, timedOut: false, hasMore: false, nextOffset: 0,
-    });
-    if (this.search.mode !== "content") this.scheduleSearch(cx, immediate);
+    s.loading = s.queued = false;
+    s.stale = this.searchable();
+    if (!s.stale) {
+      if (s.selected) this.closeDetails();
+      Object.assign(s, { active: false, results: null, selected: null, shown: null,
+        error: null, timedOut: false, hasMore: false, nextOffset: 0 });
+    } else if (s.mode !== "content") this.scheduleSearch(cx, immediate);
     cx.notify();
   }
 
@@ -1527,12 +1557,14 @@ export default class Gitstave extends View {
   }
 
   scheduleSearch(cx, immediate = false) {
-    const s = this.search;
-    if (!this.readable() || !(s.mode === "content" || s.mode === "path" ? s.text : s.text.trim())) return;
+    if (this.checkingMode || !this.searchable()) return;
     if (this.searchRead?.token === this.searchWait && !this.searchRead.more) return;
     const token = ++this.searchWait;
+    this.search.queued = this.search.stale = true;
     const start = (cx) => {
-      if (this.closed || token !== this.searchWait) return;
+      if (this.closed || !this.repo || token !== this.searchWait) return;
+      // Asked while the repository is being confirmed: run once it is.
+      if (!this.readable()) { cx.timer.after(SEARCH_REST_MS, start); return; }
       cx.spawn(async (cx) => {
         if (token === this.searchWait) await this.loadSearch(cx);
       });
@@ -1547,6 +1579,7 @@ export default class Gitstave extends View {
     if (this.search.selected) this.closeDetails();
     this.commitSearch.set_value("");
     this.search = freshSearch();
+    this.searchBranchField.set_value("");
     this.rowMenu = null;
     this.handle.focus();
     cx.notify();
@@ -1558,36 +1591,34 @@ export default class Gitstave extends View {
       if (!more) this.searchPending = this.searchWait;
       return;
     }
-    if (more && !this.search.hasMore) return;
+    if (more && (!this.search.hasMore || this.search.stale)) return;
     const repo = this.repo, gen = this.gen, root = repo.root;
     const token = this.searchWait;
-    const read = { token, more, started: Date.now() };
-    const current = () => this.searchRead === read && this.current(gen, root) && token === this.searchWait;
     const s = this.search;
     const query = { mode: s.mode, text: s.text, pick: s.pick, refs: s.branches };
+    const read = { token, more, query, started: Date.now() };
+    const current = () => this.searchRead === read && this.current(gen, root) && token === this.searchWait;
     const offset = more ? s.nextOffset : 0;
     this.searchRead = read;
-    if (!more) {
-      this.closeDetails();
-      Object.assign(s, { active: true, loading: true, results: null, selected: null,
-        error: null, timedOut: false, hasMore: false, nextOffset: 0 });
-      try { this.searchScroll.scroll_to_item(0, "top"); } catch {}
-    }
+    s.loading = !more;
     cx.notify();
     try {
       const page = await searchCommits(repo, query, { offset, pageSize: SEARCH_PAGE });
       if (!current()) return;
-      const previous = more ? s.results : [];
-      const seen = new Set(previous.map((c) => c.hash));
-      s.results = [...previous, ...page.commits.filter((c) => !seen.has(c.hash))];
-      s.hasMore = Boolean(page.hasMore && page.nextOffset > offset);
-      s.nextOffset = page.nextOffset;
+      const hasMore = Boolean(page.hasMore && page.nextOffset > offset);
+      if (!more) this.landSearch(query, { results: page.commits, hasMore, nextOffset: page.nextOffset });
+      else {
+        const seen = new Set(s.results.map((c) => c.hash));
+        s.results = [...s.results, ...page.commits.filter((c) => !seen.has(c.hash))];
+        Object.assign(s, { hasMore, nextOffset: page.nextOffset });
+      }
     } catch (e) {
       if (!current()) return;
       const message = String(e?.message ?? e);
-      s.timedOut = /timeout|timed out|ETIMEDOUT/i.test(message);
-      s.error = s.timedOut ? null : message;
-      s.hasMore = false;
+      const timedOut = /timeout|timed out|ETIMEDOUT/i.test(message);
+      const outcome = { timedOut, error: timedOut ? null : message, hasMore: false };
+      if (more) Object.assign(s, outcome);
+      else this.landSearch(query, outcome);
     } finally {
       if (this.searchRead !== read) return;
       const same = current();
@@ -1603,7 +1634,24 @@ export default class Gitstave extends View {
     }
   }
 
+  // The answer to a query takes the screen: its first page, no results, or how
+  // it failed. A selection whose commits are all in it stays, drawer included.
+  landSearch(query, outcome) {
+    const s = this.search, h = this.history;
+    Object.assign(s, { active: true, results: null, selected: null, error: null, timedOut: false, hasMore: false,
+      nextOffset: 0, loading: false, queued: false, stale: false,
+      shown: { text: query.text, branches: query.refs } }, outcome);
+    this.moreWanted = false;
+    const found = new Set((s.results ?? []).map((c) => c.hash));
+    const picked = [h.selected, ...(h.marks ?? []), h.pair?.from, h.pair?.to].filter(Boolean);
+    if (picked.length && picked.every((sha) => found.has(sha))) s.selected = h.selected;
+    else this.closeDetails();
+    try { this.searchScroll.scroll_to_item(0, "top"); } catch {}
+  }
+
   searchRowClicked(key, cx) {
+    // A click on a frame drawn before the graph came back.
+    if (!this.search.active) return;
     if (key === "__more") { this.askMore(cx); return; }
     if (!(this.search.results ?? []).some((c) => c.hash === key)) return;
     const mods = this.lastMods;
@@ -1643,30 +1691,53 @@ export default class Gitstave extends View {
   }
 
   // The branches the scope picker offers: the snapshot's local branches, with
-  // the current one first. A detached HEAD offers no names, and the search
-  // runs over HEAD itself.
+  // the current one first, that match its filter. A detached HEAD offers no
+  // names, and the search runs over HEAD itself. Kept per refs array, so a
+  // redraw costs nothing in a repository with thousands of branches.
   searchBranchOptions() {
-    const refs = (this.history.snapshot?.refs ?? []).filter((ref) => ref.kind === "branch");
-    const current = this.repo?.branch;
-    const names = [...new Set([...(current ? [current] : []), ...refs.map((ref) => ref.name)])];
-    return names;
+    const refs = this.history.snapshot?.refs ?? NO_REFS, current = this.repo?.branch ?? null;
+    const query = String(this.searchBranchField.value() ?? "").trim().toLowerCase();
+    let kept = searchBranchCache.get(refs);
+    if (kept?.current !== current) {
+      const names = refs.filter((ref) => ref.kind === "branch").map((ref) => ref.name);
+      kept = { current, names: [...new Set([...(current ? [current] : []), ...names])] };
+      searchBranchCache.set(refs, kept);
+    }
+    if (kept.query !== query) {
+      kept.query = query;
+      kept.shown = query ? kept.names.filter((name) => name.toLowerCase().includes(query)) : kept.names;
+    }
+    return kept.shown;
   }
 
   toggleSearchModePanel(cx) {
-    this.search.modeOpen = !this.search.modeOpen;
-    this.search.branchesOpen = false;
-    cx.notify();
+    const open = !this.search.modeOpen;
+    this.closeSearchPanels(cx);
+    this.search.modeOpen = open;
   }
 
   toggleSearchBranchPanel(cx) {
-    this.search.branchesOpen = !this.search.branchesOpen;
-    this.search.modeOpen = false;
+    const open = !this.search.branchesOpen;
+    this.closeSearchPanels(cx);
+    if (!open) return;
+    this.searchBranchField.set_value("");
+    this.search.branchesOpen = true;
+    this.searchBranchField.focus();
+  }
+
+  closeSearchPanels(cx) {
+    if (this.search.branchesOpen && this.searchBranchFocused) {
+      this.searchBranchFocused = this.inputFocused = false;
+      this.searchBranchField.blur();
+      this.handle.focus();
+    }
+    this.search.modeOpen = this.search.branchesOpen = false;
     cx.notify();
   }
 
   setSearchMode(mode, cx) {
     if (!["message", "author", "sha", "path", "content"].includes(mode)) return;
-    this.search.modeOpen = false;
+    this.closeSearchPanels(cx);
     if (this.search.mode === mode) { cx.notify(); return; }
     this.search.mode = mode;
     this.invalidateSearch(cx, true);
@@ -1707,6 +1778,8 @@ export default class Gitstave extends View {
   }
 
   commitRowClicked(key, cx) {
+    // A click on the graph as it was drawn before the results replaced it.
+    if (this.search.active) return;
     if (key === "__more") { this.askMore(cx); return; }
     const mods = this.lastMods;
     this.lastMods = null;
@@ -2153,7 +2226,7 @@ export default class Gitstave extends View {
     const marks = this.history.marks instanceof Set && this.history.marks.has(key) && this.history.marks.size > 1
       ? this.orderedMarks() : null;
     this.rowMenuItem = null;
-    this.rowMenuScroll.scroll_to_item(0);
+    this.rowMenuScroll.scroll_to_item(0, "top");
     this.rowMenu = {
       sources, worktrees: (commit.refs ?? []).filter((ref) => ref.kind === "worktree"),
       hash: commit.hash, short: commit.short ?? commit.hash.slice(0, 8), subject: commit.subject,
@@ -2165,6 +2238,7 @@ export default class Gitstave extends View {
       marks, markCommits: marks ? marks.map((sha) => this.commitOf(sha)).filter(Boolean) : null,
       anchor: { left: 4, top: 4 },
     };
+    this.rowMenuRefItems(this.rowMenu);
     cx.notify();
     // The rebase item needs a proper ancestor of the current tip: one cheap
     // read, started here, lights the item up (or keeps it inert).
@@ -2253,26 +2327,63 @@ export default class Gitstave extends View {
   // An extended selection changes cherry-pick and revert into their batch
   // forms, ordered the way git needs them; the copy, host, patch and
   // worktree items stay about the row that was clicked.
+  //
+  // One commit can carry thousands of refs, and a redraw asks several times,
+  // so the items are built once for everything they depend on.
   rowMenuItems() {
     const m = this.rowMenu;
     if (!m) return [];
+    const key = JSON.stringify([this.worktreeLocked(), this.repo?.bare, this.repo?.root, m.rebaseCheck, m.canRebase,
+      this.canLaunchTerminal(), m.hostInfo === undefined ? 0 : m.hostInfo]);
+    if (m.built?.key !== key) m.built = { key, groups: this.buildRowMenuItems(m) };
+    return m.built.groups;
+  }
+
+  // The same items as the drawn list's rows, null for the line between groups.
+  rowMenuRows() {
+    const groups = this.rowMenuItems();
+    if (!groups.length) return [];
+    this.rowMenu.built.rows ??= groups.flatMap((group, i) => i ? [null, ...group] : group);
+    return this.rowMenu.built.rows;
+  }
+
+  rowMenuClicked(key, cx) {
+    const item = this.rowMenuRows().find((row) => row?.id === key);
+    if (item && !item.disabled && !item.note) this.menuAction(item.id, cx);
+  }
+
+  // The part that grows with the commit's refs. It is built when the menu
+  // opens, so that no redraw pays for it.
+  rowMenuRefItems(m) {
+    const marked = m.marks?.length ?? 0;
+    const locked = Boolean(this.repo?.bare || this.worktreeLocked() || marked > 1);
+    if (m.refItems?.locked === locked) return m.refItems;
+    const here = (m.worktrees ?? []).map((wt) => sameWorktreePath(wt.path, m.root));
+    const held = new Set((m.worktrees ?? []).filter((wt, i) => wt.prunable === null && !here[i]).map((wt) => wt.branch));
+    return m.refItems = {
+      locked,
+      worktrees: (m.worktrees ?? []).flatMap((wt, i) => [
+        { id: `worktree-open-${i}`, label: `Open worktree ${wt.name}`, glyph: "folder", disabled: wt.prunable !== null || here[i] },
+        { id: `worktree-space-${i}`, label: "Open in new Herdr space", glyph: "folder", disabled: wt.prunable !== null },
+      ]),
+      checkouts: m.sources.map((ref, i) => ({
+        id: `branch-checkout-${i}`,
+        label: held.has(ref.name) ? `Open that worktree · ${ref.name}` : `Checkout branch ${ref.name}`,
+        glyph: "branch", disabled: locked,
+      })),
+    };
+  }
+
+  buildRowMenuItems(m) {
     const marks = m.marks ?? null;
     const marked = marks?.length ?? 0;
     const hasMerge = Boolean(m.markCommits?.some((c) => (c.parents ?? []).length > 1));
-    const groups = m.worktrees?.length ? [m.worktrees.flatMap((wt, i) => [
-      { id: `worktree-open-${i}`, label: `Open worktree ${wt.name}`, glyph: "folder",
-        disabled: wt.prunable !== null || sameWorktreePath(wt.path, this.repo?.root) },
-      { id: `worktree-space-${i}`, label: "Open in new Herdr space", glyph: "folder", disabled: wt.prunable !== null },
-    ])] : [];
+    const { worktrees, checkouts } = this.rowMenuRefItems(m);
+    const groups = worktrees.length ? [worktrees] : [];
     groups.push([
       { id: "branch", label: "New branch…", glyph: "branch" },
       { id: "tag", label: "New tag…", glyph: "tag" },
-      ...m.sources.map((ref, i) => ({
-        id: `branch-checkout-${i}`,
-        label: m.worktrees?.some((wt) => wt.branch === ref.name && wt.prunable === null && !sameWorktreePath(wt.path, m.root))
-          ? `Open that worktree · ${ref.name}` : `Checkout branch ${ref.name}`,
-        glyph: "branch", disabled: this.repo?.bare || this.worktreeLocked() || Boolean(marked > 1),
-      })),
+      ...checkouts,
     ]);
     if (m.branch && m.sources.length && m.hash !== m.head) {
       groups.push([{ id: "merge", label: `Merge into ${m.branch}…`, glyph: "merge" }]);
@@ -2332,18 +2443,19 @@ export default class Gitstave extends View {
   // The menu's keyboard cursor walks the enabled items, the way the Changes
   // popup does; the view highlights whichever item this names.
   rowMenuActiveItem() {
-    const items = this.rowMenuItems().flat().filter((item) => !item.disabled && !item.note);
-    return items.find((item) => item.id === this.rowMenuItem) ?? items[0] ?? null;
+    const live = (item) => item && !item.disabled && !item.note;
+    const rows = this.rowMenuRows();
+    return rows.find((item) => live(item) && item.id === this.rowMenuItem) ?? rows.find(live) ?? null;
   }
 
   moveRowMenu(delta, cx) {
-    const rows = this.rowMenuItems().flatMap((group, i) => i ? [null, ...group] : group);
+    const rows = this.rowMenuRows();
     const items = rows.filter((item) => item && !item.disabled && !item.note);
     if (!items.length) return;
     const index = Math.max(0, items.findIndex((item) => item.id === this.rowMenuItem));
     const next = items[(index + delta + items.length) % items.length];
     this.rowMenuItem = next.id;
-    this.rowMenuScroll.scroll_to_item(rows.indexOf(next));
+    this.rowMenuScroll.scroll_to_item(rows.indexOf(next), "center");
     cx.notify();
   }
 
@@ -2406,7 +2518,7 @@ export default class Gitstave extends View {
       error: null, busy: false, conflicted: false,
     };
     if (id === "copysha" || id === "copysubject" || id === "copymessage") {
-      this.copyCommitField(cx, id.slice(4), m.hash);
+      this.copyCommitField(cx, id.slice(4), m.hash, m.subject);
       return;
     }
     if (id === "restore") {
@@ -2571,10 +2683,11 @@ export default class Gitstave extends View {
 
   // The drawer's copy buttons and the menu's copy items share this. `field`
   // picks what lands on the clipboard; the message read runs async.
-  copyCommitField(cx, field, hash = this.history.selected) {
+  copyCommitField(cx, field, hash = this.history.selected, subject = null) {
     if (!hash) return;
     if (field === "sha" || field === "subject") {
-      const text = field === "sha" ? hash : this.commitOf(hash)?.subject ?? this.history.details?.subject ?? "";
+      const details = this.history.details?.sha === hash ? this.history.details : null;
+      const text = field === "sha" ? hash : subject ?? this.commitOf(hash)?.subject ?? details?.subject ?? "";
       cx.write_to_clipboard(text);
       this.lastMessage = field === "sha" ? `Copied ${hash}.` : "Copied the subject.";
       cx.notify();
@@ -4279,6 +4392,7 @@ export default class Gitstave extends View {
     if (!lines.length) return;
     if (kind === "discard") {
       this.discardAsk = { key: entry.key, path: entry.path, lines, patch: d.text };
+      this.handle.focus();
       this.diffHover = null;
       cx.notify();
       return;
@@ -4389,6 +4503,15 @@ export default class Gitstave extends View {
     const run = (label, fn, opts = {}) => ask.conflicted
       ? null
       : actionButton("gch-ask-ok", label, (cx) => fn(cx), t, { primary: true, compact: true, ...opts, disabled: ask.busy || opts.disabled });
+    // A commit can carry any number of refs and a range any number of commits.
+    const list = (id, items, rowH, key, row, onClick = null) => v_virtual_list(id, items.length, rowH, (i) => key(items[i]),
+      ({ start, end }) => items.slice(start, end).map((item, i) => row(item, start + i)))
+      .when(Boolean(onClick), (e) => e.on_item_click(onClick))
+      .h(Math.min(220, items.length * rowH)).flex_none().w_full();
+    const commitRow = (c, i) => h_flex().id(`gch-ask-c${i}`).h(22).px(6).gap(7).items_center()
+      .child(div().w(60).flex_none().font_family(mono).text_size(10).text_color(t.accent).child(c.short ?? shortSha(c.hash)))
+      .child(div().min_w(0).flex_1().truncate().text_size(10.5).child(c.subject ?? ""))
+      .when(Boolean(c.merge), (e) => e.child(div().flex_none().text_size(9).text_color(t.dim).child("merge")));
     const card = (w, title, body, actions) => v_flex().w(Math.max(1, Math.min(w, this.width - 12))).flex_none().max_h(Math.max(1, Math.min(480, this.height - 12))).overflow_y_scrollbar().p(16).gap(10).rounded(8)
       .bg(t.surface).border_1().border_color(t.border)
       .child(div().id("gch-ask-title").text_size(13).font_semibold().text_color(t.foreground).child(title))
@@ -4427,6 +4550,7 @@ export default class Gitstave extends View {
     if (ask.kind === "merge") {
       const sources = ask.sources ?? [];
       const picked = ask.source;
+      const sourceKey = (s) => `${s.kind}:${s.name}`;
       return v_flex().id("gch-ask").absolute().inset_0().items_center().justify_center()
         .bg(`${t.background}e6`)
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
@@ -4436,12 +4560,16 @@ export default class Gitstave extends View {
             .child(picked ? chip(picked.name, picked.kind === "remote" ? t.ansi4 : t.ansi2, t, { colored: true,
               glyph: picked.kind === "remote" ? "cloud" : "branch" }) : div().text_color(t.blocked).child("none")),
           ...(sources.length > 1 ? [div().text_size(10).text_color(t.dim).child("Several refs point at this commit — pick the source:")] : []),
-          ...(sources.length > 1 ? sources.map((s, i) => h_flex().id(`gch-ask-source-${i}`)
+          sources.length > 1 && list("gch-ask-sources", sources, 24, sourceKey, (s, i) => h_flex().id(`gch-ask-source-${i}`)
             .h(24).px(8).items_center().rounded(5).cursor_pointer()
             .bg(ask.source === s ? t.selected : t.raised)
             .hover((st) => st.bg(t.hover))
-            .on_click((_e, cx) => { ask.source = s; cx.notify(); })
-            .child(div().text_size(10.5).child(`${s.kind === "remote" ? "remote " : ""}${s.name}`))) : []),
+            .child(div().text_size(10.5).child(`${s.kind === "remote" ? "remote " : ""}${s.name}`)), (key, cx) => {
+            const source = sources.find((s) => sourceKey(s) === key);
+            if (!source || this.rowAsk !== ask || ask.busy) return;
+            ask.source = source;
+            cx.notify();
+          }),
           h_flex().gap(8).items_center().text_size(11)
             .child(div().w(76).flex_none().text_color(t.dim).child("Destination"))
             .child(chip(ask.branch ?? "detached HEAD", t.accent, t, { colored: true, glyph: "branch" })),
@@ -4459,10 +4587,7 @@ export default class Gitstave extends View {
           div().text_size(11).text_color(t.muted).child(`Commits Git will replay on ${ask.branch ?? "detached HEAD"}:`),
           ask.replayLoading ? div().text_size(11).text_color(t.dim).child("reading…") : null,
           ask.replayError ? div().text_size(10.5).text_color(t.ansi1).child(ask.replayError) : null,
-          ...replay.map((c) => h_flex().h(22).px(6).gap(7).items_center()
-            .child(div().w(60).flex_none().font_family(mono).text_size(10).text_color(t.accent).child(c.short))
-            .child(div().min_w(0).flex_1().truncate().text_size(10.5).child(c.subject))
-            .when(c.merge, (e) => e.child(div().flex_none().text_size(9).text_color(t.dim).child("merge")))),
+          replay.length > 0 && list("gch-ask-replay", replay, 22, (c) => c.hash, commitRow),
           div().text_size(9.5).text_color(t.dim)
             .child("Opens Git's interactive editor in a new terminal tab rooted at this worktree; merge topology is preserved (--rebase-merges)."),
         ], [cancel(), run("Open in terminal", (cx) => this.commitAskExec(cx),
@@ -4512,9 +4637,7 @@ export default class Gitstave extends View {
             div().text_size(11).text_color(t.muted).child(ask.kind === "cherry"
               ? `Applies every commit oldest first onto ${ask.branch ?? "detached HEAD"}, each as its own new commit.`
               : `Creates one reversing commit per picked commit, newest first, onto ${ask.branch ?? "detached HEAD"}.`),
-            ...commits.map((c, i) => h_flex().id(`gch-ask-c${i}`).h(22).px(6).gap(7).items_center()
-              .child(div().w(60).flex_none().font_family(mono).text_size(10).text_color(t.accent).child(c.short ?? shortSha(c.hash)))
-              .child(div().min_w(0).flex_1().truncate().text_size(10.5).child(c.subject ?? ""))),
+            commits.length > 0 && list("gch-ask-commits", commits, 22, (c) => c.hash, commitRow),
             div().text_size(9.5).text_color(t.dim)
               .child("One git command runs the whole sequence; a conflict stops it and leaves the operation in progress for the Changes tab."),
           ], [cancel(), run(`${verb} ${ask.shas.length} commits`, (cx) => this.commitAskExec(cx))]));
@@ -4793,6 +4916,7 @@ export default class Gitstave extends View {
     const untracked = entries.filter((e) => e.untracked).map((e) => e.path);
     const tracked = paths.filter((p) => !untracked.includes(p));
     const capture = this.discardRowsAsk = { review: this.changes.review, loading: true, root, gen, keys, entries, paths, tracked, untracked, expected: null };
+    this.handle.focus();
     cx.notify();
     cx.spawn(async (cx) => {
       let expected = null;
@@ -5618,7 +5742,7 @@ export default class Gitstave extends View {
       .child(v_flex().w(360).p(16).gap(10).rounded(8).bg(t.surface).border_1().border_color(t.border)
         .child(div().text_size(13).font_semibold().text_color(t.ansi1).child(`Drop ${ask.message ? `“${ask.message}”` : "the stash"}?`))
         .child(div().text_size(11).text_color(t.muted)
-          .child(`${ask.selector ?? `stash@{${ask.index}}`} is removed from the stack. A stash that is dropped is gone unless its object id is already known somewhere else. This cannot be undone.`))
+          .child(`${ask.selector ?? `stash@{${ask.index}}`} is removed from the stack. Undo in the footer restores it during this session, until another action takes its place.`))
         .child(h_flex().gap(7).items_center()
           .child(div().flex_1())
           .child(actionButton("gc-drop-cancel", "Cancel", (cx) => this.cancelDropStash(cx), t, { compact: true }))
@@ -5778,11 +5902,11 @@ export default class Gitstave extends View {
   }
 
   worktreeMenu(t, cx) {
-    const rows = this.worktrees.map((wt, i) => {
+    const worktrees = this.worktrees;
+    const row = (wt, i) => {
       const current = this.repo && samePath(wt.path, this.repo.root);
       return h_flex().id(`gc-wt-${i}`).h(34).flex_none().px(9).gap(7).items_center().cursor_pointer()
         .when(current, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => this.selectWorktree(wt.path, cx))
         .child(svg(icon(current ? "check" : "folder")).size(12).flex_none().text_color(current ? t.accent : t.muted))
         .child(v_flex().flex_1().min_w(0).gap(1)
           .child(h_flex().gap(5).items_center().child(div().min_w(0).truncate().text_size(11).text_color(current ? t.accent : t.foreground).child(wt.name ?? baseName(wt.path)))
@@ -5790,14 +5914,17 @@ export default class Gitstave extends View {
             .when(Boolean(wt.prunable !== null && wt.prunable !== false), (e) => e.child(div().text_size(9).text_color(t.ansi1).child("missing"))))
           .child(div().truncate().text_size(9.5).text_color(t.dim).child(wt.path)))
         .child(div().max_w(120).truncate().text_size(9.5).text_color(t.muted).child(wt.branch || (wt.detached ? `detached ${wt.short ?? ""}` : wt.bare ? "bare" : "")));
-    });
-    return v_flex().flex_none().max_h(260).border_b(1).border_color(t.border).bg(t.raised).py(3).overflow_y_scrollbar()
+    };
+    return v_flex().flex_none().border_b(1).border_color(t.border).bg(t.raised).py(3)
       .child(h_flex().h(26).px(9).gap(6).items_center().text_size(10)
         .child(div().text_color(t.dim).child(`Worktrees · ${this.worktrees.length}`))
         .child(div().flex_1())
         .child(div().text_size(9.5).text_color(t.dim).child(this.worktreesBusy ? "reading…" : "")))
       .when(this.worktrees.length === 0, (e) => e.child(div().px(10).py(8).text_size(10.5).text_color(t.dim).child("No worktrees found.")))
-      .children(rows)
+      .when(worktrees.length > 0, (e) => e.child(v_virtual_list("gc-worktree-list", worktrees.length, 34, (i) => String(i),
+        ({ start, end }) => worktrees.slice(start, end).map((wt, i) => row(wt, start + i)))
+        .on_item_click((key, cx) => { if (worktrees[Number(key)]) this.selectWorktree(worktrees[Number(key)].path, cx); })
+        .h(Math.min(198, worktrees.length * 34)).flex_none().w_full()))
       .child(h_flex().id("gc-open-folder").h(30).px(9).gap(6).items_center().cursor_pointer().border_t(1).border_color(t.border)
         .hover((s) => s.bg(t.hover))
         .on_click((_e, cx) => this.chooseFolder(cx))
@@ -5918,6 +6045,19 @@ export default class Gitstave extends View {
       if (key === "escape") { this.dismissCommitDialog(); this.handle.focus(); cx.stop_propagation(); cx.notify(); }
       return;
     }
+    // A dialog owns the keyboard: no shortcut of the view behind it runs, and
+    // the one with a field leaves the other keys to it.
+    const dialog = this.worktreeAsk ? "cancelWorktreeAsk" : this.stashAsk ? "cancelStashAsk"
+      : this.discardAsk ? "cancelDiscard" : this.restoreAsk ? "cancelRestoreAsk"
+      : this.discardRowsAsk ? "cancelDiscardRows" : this.dropAsk ? "cancelDropStash" : null;
+    if (dialog) {
+      if (key === "escape") {
+        this[dialog](cx);
+        this.handle.focus();
+      }
+      if (key === "escape" || !(this.worktreeAsk || this.stashAsk)) cx.stop_propagation();
+      return;
+    }
     if (this.inputFocused) {
       // The search field's own keys: Escape clears the query first and only
       // then hands the keyboard back, and the arrows step through the
@@ -5959,6 +6099,13 @@ export default class Gitstave extends View {
           cx.stop_propagation();
           return;
         }
+      }
+      if (this.searchBranchFocused) {
+        if (key === "escape") {
+          this.closeSearchPanels(cx);
+          cx.stop_propagation();
+        }
+        return;
       }
       // The diff find strip: Enter steps through the matches, Shift+Enter
       // backwards, Escape closes the strip.
@@ -6038,13 +6185,8 @@ export default class Gitstave extends View {
       return;
     }
     if (key === "escape") {
-      if (this.discardAsk) { this.cancelDiscard(cx); }
-      else if (this.rowMenu) { this.rowMenu = null; cx.notify(); }
-      else if (this.restoreAsk) { this.cancelRestoreAsk(cx); }
-      else if (this.worktreeAsk) { this.cancelWorktreeAsk(cx); }
-      else if (this.discardRowsAsk) { this.cancelDiscardRows(cx); }
-      else if (this.stashAsk) { this.cancelStashAsk(cx); }
-      else if (this.dropAsk) { this.cancelDropStash(cx); }
+      if (this.rowMenu) { this.rowMenu = null; cx.notify(); }
+      else if (this.view === "history" && (this.search.modeOpen || this.search.branchesOpen)) { this.closeSearchPanels(cx); }
       else if (this.view === "changes" && this.fileHistory) { this.closeFileHistory(cx); }
       else if (this.view === "changes" && this.diffSelect) {
         this.diffSelect = null; this.diffHover = null; this.diffDrag = null;
@@ -6054,7 +6196,7 @@ export default class Gitstave extends View {
       else if (this.worktreesOpen) { this.worktreesOpen = false; cx.notify(); }
       else if (this.view === "history" && this.history.diff) { this.closeCommitDiff(); cx.notify(); }
       // A search on screen drops before the selection under it.
-      else if (this.view === "history" && this.search.active) { this.clearSearch(cx); }
+      else if (this.view === "history" && (this.search.active || this.search.stale)) { this.clearSearch(cx); }
       // A complete pair steps back to a single selection first; the drawer
       // then shows that commit's parent-based diff again.
       else if (this.view === "history" && this.history.pair?.to) { this.clearPairToSingle(cx); }
@@ -6193,7 +6335,8 @@ export default class Gitstave extends View {
     this.branches?.release();
     this.gen++;
     this.watch.cancel();
-    await this.messageAgent.close();
+    // The host allows close 250 ms, so everything is released before the one
+    // thing that waits for the disk.
     try { this.historyScroll.release(); } catch {}
     try { this.rowMenuScroll.release(); } catch {}
     try { this.filesScroll.release(); } catch {}
@@ -6212,10 +6355,13 @@ export default class Gitstave extends View {
     try { this.stashMessage.release(); } catch {}
     try { this.commitSearch.release(); } catch {}
     try { this.diffFindField.release(); } catch {}
+    try { this.searchBranchField.release(); } catch {}
     try { this.worktreeInput?.release(); } catch {}
     try { this.searchScroll.release(); } catch {}
+    try { this.searchBranchScroll.release(); } catch {}
     if (this.menuToken) setShared("gitstave.menu." + this.menuToken, null);
     this.writeQueues.clear();
+    await this.messageAgent.close();
   }
 }
 

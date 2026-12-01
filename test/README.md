@@ -6,8 +6,8 @@ mod's `herdr` import to a small host that runs `git` with `execFile`.
 From the repository root:
 
 ```sh
-node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs test/search.test.mjs test/commit-extras.test.js test/operations.test.js test/conflicts.test.mjs test/remote.test.js test/branches.test.mjs
-node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-refresh.test.js test/ui-cache.test.js test/ui-held.test.js test/ui-search.test.js test/ui-operations.test.js test/ui-commit.test.js test/ui-conflicts.test.js test/ui-remote.test.js test/ui-branches.test.js test/ui-agent-job.test.js
+node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs test/search.test.mjs test/commit-extras.test.js test/operations.test.js test/conflicts.test.mjs test/remote.test.js test/branches.test.mjs test/undo.test.mjs
+node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-refresh.test.js test/ui-cache.test.js test/ui-held.test.js test/ui-search.test.js test/ui-operations.test.js test/ui-commit.test.js test/ui-conflicts.test.js test/ui-remote.test.js test/ui-branches.test.js test/ui-agent-job.test.js test/ui-undo.test.js
 node --test test/diff-rows.test.mjs test/cache.test.mjs test/conflict-blocks.test.mjs
 node --test test/runtime-render.test.mjs
 ```
@@ -64,15 +64,15 @@ node --test test/runtime-render.test.mjs
   before Publish, submodule checks, locale-stable push output, and resolution
   of an uncertain push when a later fetch verifies its destination.
 - `ui-remote.test.js` drives the header and dialogs through the real Git layer.
+  It covers Publish and explicit destination names, narrow-menu Fetch and
+  counts, rejected pushes and force-push review, Pull cancellation and
+  remembered choice, conflicts, and visible progress and timeout warnings.
 - `branches.test.mjs` uses disposable checkouts and bare remotes for branch,
   tag and remote actions, including stale refs and destinations, checkout
   hooks, worktree holds, and signed tags verified with OpenSSH.
 - `ui-branches.test.js` drives the branch badge, search, History entry points,
   checkout and deletion confirmations, and the conflict lock through real Git.
   It verifies the Changes write lock during checkout and the popup's status text.
-  It covers Publish and explicit destination names, narrow-menu Fetch and
-  counts, rejected pushes and force-push review, Pull cancellation and
-  remembered choice, conflicts, and visible progress and timeout warnings.
 - `ui-held.test.js` draws every frame of a worktree, space or scope switch with delayed reads: the old graph stays until the new one has loaded, with its selection, drawer and scroll position. Also the eviction and sweep of saved graphs.
 - `ui-refresh.test.js` covers the refresh policy: event backoff, the 20 s Changes poll, tab entry, hidden windows, unhealthy and failed watches, and the rested wait before commit details.
 - `ui-file-actions.test.js` covers Changes selection, filtering, file menus,
@@ -183,7 +183,10 @@ node --test test/runtime-render.test.mjs
   switch, and the one-pane rules (first pick keeps the graph, Back retains
   the selection, Escape steps back to the single To). It covers worktree
   label priority, folder glyphs, dimming, active styling, paths and states in
-  the drawer, and opening a worktree in Gitstave or a new Herdr space.
+  the drawer, and opening a worktree in Gitstave or a new Herdr space. It also
+  covers dialogs owning the keyboard, menus and dialog lists over thousands of
+  refs, worktrees or commits, the Drop stash wording, and `close` releasing
+  everything before it waits.
 - `ui-recovery.test.js`: a read the host never finished (history, changes,
   worktrees, stashes) is freed by `recoverStuckReads` once it is older than the
   limit, with a stubbed clock; the next refresh runs, a late result or
@@ -270,7 +273,10 @@ Fixtures live in the system temp folder and are removed when each file ends.
   index, HEAD, ignored-file, working-copy and path obstruction guards. It uses
   real post-checkout hooks to exercise timeouts on file Restore and Discard.
 - `ui-search.test.js` covers the History toolbar, keyboard focus, content
-  submission, branch scope, paging, timeouts and invalidated queries.
+  submission, branch scope, paging, timeouts and invalidated queries. It also
+  covers what stays on screen while a query is read, clicks on held rows, the
+  selection kept across results, failed searches and pages, and the filtered
+  branch picker at 5,000 branches.
 - Phase 9 additions to `commit-actions.test.js` exercise batch cherry-pick and
   revert with real Git. The History UI tests cover extended selection,
   keyboard menus and drawer actions. The diff UI tests cover context,
@@ -290,4 +296,5 @@ Fixtures live in the system temp folder and are removed when each file ends.
   handler rule, and reports the case on a throw or interruption. The commit
   cases cover Shift and armed push states, blocked reasons, retry and unknown
   results, the branch, publish, fixup and agent menus, and the force review
-  and Stashes lock. Native cases are skipped when `herdr-app` is unavailable.
+  and Stashes lock. Menus, pickers and dialogs are drawn with 5,000 refs or
+  commits and 1,000 worktrees. Native cases are skipped when `herdr-app` is unavailable.

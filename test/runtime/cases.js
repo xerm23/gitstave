@@ -31,6 +31,9 @@ const local = { name: "main", ref: "refs/heads/main", head: true, sha: head, wor
 const tracking = { name: "origin/topic", ref: "refs/remotes/origin/topic", sha: parent, branch: "topic", remote: "origin" };
 const origin = { name: "origin", url: "https://example.test/project.git" };
 const tag = { name: "v1", sha: parent, annotated: true };
+const manyRefs = (count = 5000) => Array.from({ length: count }, (_, i) => ({ kind: "branch", name: "topic-" + i, sha: head }));
+const manyCommits = () => Array.from({ length: 5000 }, (_, i) =>
+  ({ ...commits[0], hash: i.toString(16).padStart(40, "0"), subject: "Commit " + i }));
 const branches = (app) => {
   const panel = app.branches;
   panel.open = true;
@@ -97,6 +100,56 @@ export const cases = {
   "History search branch menu": view(["gch-branch-main"], (app) => {
     history(app); app.history.snapshot.refs = [{ kind: "branch", name: "main", sha: head }];
     Object.assign(app.search, { active: true, branchesOpen: true, results: commits });
+  }),
+  "History search waiting over the graph": view(["runtime-rows-gc-history-", "searching…"], (app) => {
+    history(app); Object.assign(app.search, { text: "example", stale: true, queued: true });
+  }),
+  "History search with held results": view(["runtime-rows-gc-search-", "searching…"], (app) => {
+    history(app); Object.assign(app.search, { active: true, text: "example", results: commits, stale: true, queued: true });
+  }),
+  "History search awaiting Enter": view(["runtime-rows-gc-search-", "Enter to search"], (app) => {
+    history(app); Object.assign(app.search, { active: true, mode: "content", text: "example", results: commits, stale: true });
+  }),
+  "History search failed": view(["The search failed"], (app) => {
+    history(app); Object.assign(app.search, { active: true, text: "example", error: "fatal: bad object" });
+  }),
+  "History search without matches": view(["No commits match"], (app) => {
+    history(app); Object.assign(app.search, { active: true, text: "example", results: [], shown: { text: "example", branches: [] } });
+  }),
+  "History search branch menu with 5,000 branches": view(["runtime-rows-gch-branch-list", "gch-branch-topic-4998"], (app) => {
+    history(app); app.history.snapshot.refs = manyRefs();
+    Object.assign(app.search, { branches: ["topic-1"], branchesOpen: true });
+  }),
+  "History search branch menu without a match": view(["No branches match"], (app) => {
+    history(app); app.history.snapshot.refs = manyRefs();
+    app.searchBranchField.set_value("absent");
+    app.search.branchesOpen = true;
+  }),
+  "History row, drawer and menu with 5,000 refs on one commit": view(["gch-menu-items", "gch-menu-worktree", "gch-detail-header"], (app) => {
+    drawer(app);
+    app.history.commits = [{ ...commits[0], refs: manyRefs() }, commits[1]];
+    app.rowMenu = { anchor: { top: 70, left: 110 }, root, head: parent, hash: head, branch: "main", sources: manyRefs(), worktrees };
+    app.rowMenuRefItems(app.rowMenu);
+  }),
+  "History row and drawer with 1,000 worktrees on one commit": view(["gch-detail-worktrees"], (app) => {
+    drawer(app);
+    const held = Array.from({ length: 1000 }, (_, i) => ({ ...worktrees[1], name: "topic-" + i, branch: "topic-" + i, kind: "worktree", path: "/fixture/" + i }));
+    app.history.commits = [{ ...commits[0], refs: held }, commits[1]];
+    app.rowMenu = { anchor: { top: 70, left: 110 }, root, head: parent, hash: head, branch: "main", sources: manyRefs(1000), worktrees: held };
+    app.rowMenuRefItems(app.rowMenu);
+  }),
+  "Merge dialog with 5,000 sources": overlay("rowAskDialog", "gch-ask-source-0", (app) => {
+    const sources = manyRefs(); app.rowAsk = { ...commits[0], kind: "merge", branch: "main", sources, source: sources[0] };
+  }),
+  "Rebase dialog with 5,000 commits": overlay("rowAskDialog", "gch-ask-c0", (app) => {
+    app.rowAsk = { ...commits[0], kind: "rebase", branch: "main", replay: manyCommits() };
+  }),
+  "Cherry-pick dialog with 5,000 commits": overlay("rowAskDialog", "gch-ask-c0", (app) => {
+    const list = manyCommits(); app.rowAsk = { ...commits[0], kind: "cherry", branch: "main", shas: list.map((c) => c.hash), commits: list };
+  }),
+  "Worktree menu with 1,000 worktrees": overlay("worktreeMenu", "gc-wt-0", (app) => {
+    history(app); app.worktreesOpen = true;
+    app.worktrees = Array.from({ length: 1000 }, (_, i) => ({ ...worktrees[1], path: "/fixture/" + i }));
   }),
   "Worktree menu": overlay("worktreeMenu", "gc-open-folder", (app) => { history(app); app.worktreesOpen = true; }),
   "Changes list": view(["runtime-rows-gc-files-"], changes, { narrow: true }),

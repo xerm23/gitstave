@@ -3,6 +3,7 @@ import { v_virtual_list as nativeList } from "gpui-base";
 export * from "gpui-base";
 
 const pending = [];
+const WINDOW = 40;
 
 export function v_virtual_list(id, count, size, key, build) {
   if (count) pending.push({ id, count, key, build });
@@ -23,12 +24,15 @@ export function materializeRows(root, cx) {
   try {
     for (const { id, count, key, build } of pending) {
       current = id;
-      const keys = Array.from({ length: count }, (_, i) => key(i));
-      if (keys.some((key) => typeof key !== "string") || new Set(keys).size !== count) {
+      // A long list builds only its two ends, as the host builds only a viewport.
+      const ends = count > WINDOW * 2 ? [[0, WINDOW], [count - WINDOW, count]] : [[0, count]];
+      const indexes = ends.flatMap(([start, end]) => Array.from({ length: end - start }, (_, i) => start + i));
+      const keys = indexes.map((i) => key(i));
+      if (keys.some((key) => typeof key !== "string") || new Set(keys).size !== keys.length) {
         throw new Error(`${id}: expected unique string keys`);
       }
-      const rows = build({ start: 0, end: count }, cx);
-      if (rows.length !== count) throw new Error(`${id}: expected ${count} rows, got ${rows.length}`);
+      const rows = ends.flatMap(([start, end]) => build({ start, end }, cx));
+      if (rows.length !== keys.length) throw new Error(`${id}: expected ${keys.length} rows, got ${rows.length}`);
       root.child(div().id(`runtime-rows-${id}`).children(rows));
     }
   } finally {

@@ -49,6 +49,7 @@ export class Reflog {
     const record = undoRecord(app.repo);
     if (!record) return;
     this.ask = { record, gen: app.gen, root: app.repo.root, busy: false, error: null };
+    app.handle.focus();
     cx.notify();
   }
 

@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { cleanup, commit, initRepo, sh, temp, write } from "./helpers.js";
 import { clearStorage, Host, makeBench } from "./stubs/ui/host.mjs";
-import { clickListItem } from "./stubs/ui/builder.mjs";
+import { clickListItem, clickListRow } from "./stubs/ui/builder.mjs";
 
 test.after(cleanup);
 
@@ -75,6 +75,7 @@ async function fixture(t, setup = () => {}) {
     const tree = app.render(host.cx);
     const node = find(tree, id);
     if (node && id.startsWith("gbr-row-")) return clickListItem(find(tree, "gbr-list"), node, host.cx);
+    if (id.startsWith("gch-menu-")) return clickListRow(tree, id, host.cx);
     assert.ok(node?.attrs.on_click, `Expected clickable ${id}`);
     node.attrs.on_click({}, host.cx);
   };
@@ -170,6 +171,9 @@ test("the header loads branch groups only on demand and searches without startin
   const count = ui.calls.length;
   ui.input("gbr-search-input", "TOPIC");
   assert.ok(ui.element("gbr-row-remote-origin/topic"));
+  ui.app.branches.job = {};
+  assert.match(words(ui.element("gbranches")), /Running…/);
+  ui.app.branches.job = null;
   assert.equal(ui.element("gbr-row-local-main"), null);
   assert.equal(ui.calls.length, count);
   ui.app.keyDown({ key: "escape" }, ui.host.cx);
@@ -186,9 +190,12 @@ test("checkout offers Cancel and Stash and switch for blocking edits", async (t)
   });
   await ui.popup();
   ui.click("gbr-row-local-feature");
+  let focused = 0;
+  ui.app.handle.focus = () => { focused++; };
   ui.click("gbr-checkout");
   await ui.settle();
   assert.match(words(ui.element("gbr-ask-ok")), /Stash and switch/);
+  assert.equal(focused, 1, "Enter in the field behind cannot answer the dialog");
   ui.click("gbr-ask-cancel");
   assert.equal(branch(ui.root), "main");
   assert.equal(git(ui.root, "stash", "list"), "");

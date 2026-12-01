@@ -324,8 +324,11 @@ export class Branches {
       app.lastMessage = result.message || (result.ok ? "Git action complete." : null);
       if (result.code === "blocked") {
         this.ask = { kind: "stash-switch", title: `Switch to ${plan.name}`, plan: { ...plan, review: result.changes?.review } };
+        // Enter in the field this replaces must not answer it.
+        app.handle.focus();
       } else if (result.code === "checked-out") {
         this.ask = { kind: "checked-out", title: "Branch checked out", name: plan.name, worktree: result.worktree };
+        app.handle.focus();
       } else if (result.code === "unmerged" && ask?.kind === "delete") {
         ask.force = true;
         ask.state = { ...ask.state, review: result.changes?.review };

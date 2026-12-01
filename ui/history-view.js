@@ -45,15 +45,28 @@ function worktreeUnavailable(ref) {
   return ref.locked !== null || ref.prunable !== null;
 }
 
-function refsCell(refs = [], root, t, lane, max = 4, maxWidth = null) {
+// A row's refs in the order its chips take them. Kept per refs array: one
+// commit can carry thousands, and every redraw asks for the first few.
+const orderedRefs = new WeakMap();
+function refOrder(refs, root) {
+  const kept = orderedRefs.get(refs);
+  if (kept?.root === root) return kept.list;
+  let list = refs;
   if (refs.some((ref) => ref.kind === "worktree")) {
     const worktrees = refs.filter((ref) => ref.kind === "worktree");
     const branches = new Set(worktrees.map((ref) => ref.branch));
     const ordinary = refs.filter((ref) => ref.kind !== "worktree" && !(ref.kind === "branch" && branches.has(ref.name)));
     const current = worktrees.find((ref) => samePath(ref.path, root));
-    refs = [...ordinary.filter((ref) => ref.head), ...(current ? [current] : []),
+    list = [...ordinary.filter((ref) => ref.head), ...(current ? [current] : []),
       ...worktrees.filter((ref) => ref !== current), ...ordinary.filter((ref) => !ref.head)];
   }
+  orderedRefs.set(refs, { root, list });
+  return list;
+}
+
+const NO_REFS = [];
+function refsCell(refs = NO_REFS, root, t, lane, max = 4, maxWidth = null) {
+  refs = refOrder(refs, root);
   const list = refs.slice(0, max);
   return h_flex().flex_none().gap(3).items_center().overflow_hidden()
     .children(list.map((ref) => {
@@ -170,12 +183,13 @@ function searchControls(app, t) {
       .child(div().text_size(8).child("▾")));
 }
 
-// One picked row of a search panel.
+// One row of a search panel. A row of a virtual list has no handler of its own.
+const PANEL_ROW = 24;
 function panelRow(id, text, active, onPick, t) {
-  return h_flex().id(id).h(24).px(8).gap(7).items_center().rounded(5).cursor_pointer().text_size(10.5)
+  return h_flex().id(id).h(PANEL_ROW).flex_none().px(8).gap(7).items_center().rounded(5).cursor_pointer().text_size(10.5)
     .bg(active ? t.selected : t.raised)
     .hover((h) => h.bg(t.hover))
-    .on_click((_e, cx) => onPick(cx))
+    .when(Boolean(onPick), (e) => e.on_click((_e, cx) => onPick(cx)))
     .child(div().w(10).flex_none().text_color(active ? t.accent : t.dim).child(active ? "✓" : ""))
     .child(div().min_w(0).flex_1().truncate().text_color(t.foreground).child(text));
 }
@@ -184,14 +198,11 @@ function panelRow(id, text, active, onPick, t) {
 function searchPanels(app, t) {
   const s = app.search;
   if (!s.modeOpen && !s.branchesOpen) return null;
-  const frame = (rows) => v_flex().absolute().top(30).left(44).w(250).max_h(260).overflow_y_scrollbar()
+  const frame = (rows) => v_flex().absolute().top(30).left(44).w(250).max_h(290).overflow_y_scrollbar()
     .p(4).gap(1).rounded(7).border_1().border_color(t.border).bg(t.raised)
     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
     .on_mouse_down("right", (_e, cx) => cx.stop_propagation())
-    .on_mouse_down_out((_e, cx) => {
-      s.modeOpen = false; s.branchesOpen = false;
-      cx.notify();
-    })
+    .on_mouse_down_out((_e, cx) => app.closeSearchPanels(cx))
     .children(rows);
   if (s.modeOpen) {
     return frame(SEARCH_MODES.map(([key, label]) => panelRow(`gch-mode-${key.replace(":", "-")}`, label,
@@ -204,10 +215,25 @@ function searchPanels(app, t) {
       .concat([div().px(8).py(4).text_size(9.5).text_color(t.dim)
         .child(s.mode === "content" ? "Content walks every blob: it runs on Enter." : "Runs as you type; Enter runs it at once.")]));
   }
-  const options = app.searchBranchOptions();
-  const rows = options.map((name) => panelRow(`gch-branch-${name.replace(/[^a-zA-Z0-9_.:-]/g, "-")}`, name,
-    (s.branches ?? []).includes(name), (cx) => app.toggleSearchBranch(name, cx), t));
-  if ((s.branches ?? []).length) {
+  // A repository can have thousands of branches: a filter over a virtual list,
+  // which takes the clicks for its rows.
+  const options = app.searchBranchOptions(), picked = new Set(s.branches ?? []);
+  const rows = [
+    h_flex().id("gch-branch-filter").h(26).flex_none().px(6).gap(5).items_center()
+      .rounded(5).bg(t.input).border_1().border_color(t.border)
+      .child(svg(icon("search")).size(11).flex_none().text_color(t.dim))
+      .child(Input.new(app.searchBranchField).id("gch-branch-filter-input").flex_1().min_w(0).h(22).text_size(11)
+        .text_color(t.foreground)),
+    options.length
+      ? v_virtual_list("gch-branch-list", options.length, PANEL_ROW, (i) => options[i],
+        ({ start, end }) => options.slice(start, end).map((name) =>
+          panelRow(`gch-branch-${name.replace(/[^a-zA-Z0-9_.:-]/g, "-")}`, name, picked.has(name), null, t)))
+        .track_scroll(app.searchBranchScroll)
+        .on_item_click((name, cx) => app.toggleSearchBranch(name, cx))
+        .h(Math.min(7 * PANEL_ROW, options.length * PANEL_ROW)).flex_none().w_full()
+      : div().px(8).py(4).text_size(10.5).text_color(t.dim).child("No branches match."),
+  ];
+  if (picked.size) {
     rows.push(panelRow("gch-branch-none", "Just HEAD (clear the picked branches)", false, (cx) => {
       s.branches = [];
       app.invalidateSearch(cx, true);
@@ -219,18 +245,22 @@ function searchPanels(app, t) {
 function toolbar(app, t) {
   const h = app.history;
   const s = app.search;
+  // The list still answers an older query: the next one is being read, or
+  // waits for Enter.
+  const waiting = s.queued || s.stale;
   return h_flex().h(32).flex_none().px(8).gap(7).items_center().border_b(1).border_color(t.border)
     .child(scopeToggle(app, t))
     .child(searchControls(app, t))
     .child(div().flex_1())
-    .when(s.active, (e) => e
-      .when(s.loading, (e2) => e2.child(div().text_size(10).text_color(t.dim).child("searching…")))
+    .when(waiting, (e) => e.child(div().flex_none().text_size(10).text_color(s.queued ? t.dim : t.accent)
+      .child(s.queued ? "searching…" : "Enter to search")))
+    .when(s.active && !waiting, (e) => e
       .when(s.timedOut, (e2) => e2.child(div().max_w(260).truncate().text_size(10).text_color(t.ansi1)
         .child("The search reached Gitstave's 30 s limit. Narrow it: fewer branches, or a shorter path.")))
-      .when(!s.loading && !s.timedOut && s.results, (e2) => e2.child(div().text_size(10).text_color(t.dim)
+      .when(Boolean(!s.timedOut && !s.error && s.results), (e2) => e2.child(div().text_size(10).text_color(t.dim)
         .child(`${s.results.length}${s.hasMore ? "+" : ""} result${s.results.length === 1 && !s.hasMore ? "" : "s"}`)))
       .when(Boolean(s.error), (e2) => e2.child(div().max_w(240).truncate().text_size(10).text_color(t.ansi1).child(s.error))))
-    .when(!s.active && Boolean(h.snapshot) && !app.noCommit, (e) => e.child(div().text_size(10).text_color(t.dim)
+    .when(!s.active && !waiting && Boolean(h.snapshot) && !app.noCommit, (e) => e.child(div().text_size(10).text_color(t.dim)
       .child(`${h.commits.length}${h.hasMore ? "+" : ""} commit${h.commits.length === 1 ? "" : "s"}`)))
     .when(app.loading.history, (e) => e.child(div().text_size(10).text_color(t.dim).child("reading…")))
     .when(Boolean(h.error), (e) => e.child(div().max_w(240).truncate().text_size(10).text_color(t.ansi1).child(h.error)));
@@ -269,7 +299,7 @@ function searchList(app, t, mono, cx) {
     })
     .child(v_virtual_list(app.ids.search, count, ROW, (i) => results[i]?.hash ?? "__more",
       (range) => {
-        if (s.hasMore && !app.searchRead && range.end >= count - 2) app.requestMore();
+        if (s.hasMore && !s.stale && !app.searchRead && range.end >= count - 2) app.requestMore();
         return Array.from({ length: range.end - range.start }, (_x, k) => range.start + k)
           .map((i) => i < results.length ? searchRow(app, results[i], t, mono) : searchMoreRow(app, t));
       })
@@ -280,19 +310,21 @@ function searchList(app, t, mono, cx) {
     .child(Scrollbar.vertical(app.ids.search).viewport_from_layout().absolute().inset_0());
 }
 
-// The results area: the searching, error and empty states, or the list.
+// The results area: how the search failed, that nothing matched, or the list.
+// All of it stays while the next query is read. A page that failed keeps the
+// rows before it, and the toolbar says what went wrong.
 function searchBody(app, t, mono, cx) {
   const s = app.search;
-  if (s.loading && !s.results) return emptyState("Searching…", "The results appear as soon as git answers.", t, { glyph: "search" });
-  if (s.error) return emptyState("The search failed", s.error, t, { glyph: "search", error: true });
+  if (s.error && !(s.results ?? []).length) return emptyState("The search failed", s.error, t, { glyph: "search", error: true });
   if (s.timedOut && !(s.results ?? []).length) {
     return emptyState("The search was too slow",
       "It reached Gitstave's 30 s limit. Narrow it: pick fewer branches, or search a shorter path.",
       t, { glyph: "search", error: true });
   }
   if (!(s.results ?? []).length) {
+    const { text, branches } = s.shown ?? s;
     return emptyState("No commits match",
-      `Nothing in ${!(s.branches ?? []).length ? "HEAD" : (s.branches ?? []).join(", ")} matches “${s.text.trim()}”.`,
+      `Nothing in ${!branches?.length ? "HEAD" : branches.slice(0, 8).join(", ") + (branches.length > 8 ? ", …" : "")} matches “${text.trim()}”.`,
       t, { glyph: "search" });
   }
   return searchList(app, t, mono, cx);
@@ -337,47 +369,47 @@ function commitList(app, t, mono, cx) {
 // History body's pointer coordinates (or the selected row, for the keyboard),
 // so the menu opens at the pointer's row whatever the page state is. The
 // keyboard cursor highlights its item the way the Changes popup does.
+// A commit can carry thousands of refs, so the items are a virtual list.
 function rowMenuView(app, t) {
-  const groups = app.rowMenuItems();
+  const rows = app.rowMenuRows();
   const active = app.rowMenuActiveItem();
-  const items = groups.flat().length, separators = groups.length - 1;
-  const height = 10 + items * 24 + separators * 7 + items + separators - 1;
+  const built = app.rowMenu.built;
+  built.heights ??= rows.map((item) => !item ? 8 : item.note ? 21 : 25);
+  built.height ??= 10 + built.heights.reduce((sum, height) => sum + height, 0);
   const viewport = app.historyViewport?.height ?? 248;
-  const shown = Math.min(height, Math.max(1, viewport - 8));
+  const shown = Math.min(built.height, Math.max(1, viewport - 8));
   const top = Math.max(4, Math.min(app.rowMenu.anchor.top, viewport - shown - 4));
-  const wrapper = v_flex().id("gch-menu").absolute().left(app.rowMenu.anchor.left).top(top)
+  const menuRow = (item) => {
+    if (!item) return h_flex().h(8).flex_none().items_center().child(div().h(1).w_full().bg(t.border));
+    if (item.note) {
+      return h_flex().id(`gch-menu-${item.id}`).flex_none().h(20).px(8).items_center()
+        .text_size(9.5).text_color(t.dim).child(item.label);
+    }
+    return h_flex().id(`gch-menu-${item.id}`).flex_none().h(24).px(8).gap(7).items_center().rounded(5)
+      .when(active === item, (e) => e.bg(t.hover))
+      .when(!item.disabled, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)))
+      .when(Boolean(item.disabled), (e) => e.opacity(0.45))
+      .when(Boolean(item.glyph), (e) => e.child(svg(icon(item.glyph)).size(11).flex_none()
+        .text_color(item.danger ? t.ansi1 : t.muted)))
+      .child(div().min_w(0).flex_1().truncate()
+        .text_color(item.disabled ? t.dim : item.danger ? t.ansi1 : t.foreground)
+        .child(item.label))
+      .when(Boolean(item.hint), (e) => e.child(div().flex_none().text_size(9).text_color(t.dim).child(item.hint)));
+  };
+  return v_flex().id("gch-menu").absolute().left(app.rowMenu.anchor.left).top(top)
     .w(Math.min(246, Math.max(1, (app.historyViewport?.width ?? 254) - 8)))
     .h(shown)
     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
     .on_mouse_down("right", (_e, cx) => cx.stop_propagation())
-    .on_mouse_down_out((_e, cx) => { app.rowMenu = null; cx.notify(); });
-  return wrapper.child(v_flex().id("gch-menu-items").size_full().overflow_y_scroll().track_scroll(app.rowMenuScroll)
-    .p(4).gap(1).rounded(7).border_1().border_color(t.border).bg(t.raised)
-    .text_color(t.foreground).text_size(11)
-    .children(groups.flatMap((group, gi) => {
-      const out = [];
-      if (gi) out.push(div().h(1).my(3).flex_none().bg(t.border));
-      for (const item of group) {
-        if (item.note) {
-          out.push(h_flex().id(`gch-menu-${item.id}`).flex_none().h(20).px(8).items_center()
-            .text_size(9.5).text_color(t.dim).child(item.label));
-          continue;
-        }
-        const isActive = Boolean(active) && active.id === item.id;
-        out.push(h_flex().id(`gch-menu-${item.id}`).flex_none().h(24).px(8).gap(7).items_center().rounded(5)
-          .when(isActive, (e) => e.bg(t.hover))
-          .when(!item.disabled, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)))
-          .when(item.disabled, (e) => e.opacity(0.45))
-          .when(!item.disabled, (e) => e.on_click((_e, cx) => app.menuAction(item.id, cx)))
-          .when(Boolean(item.glyph), (e) => e.child(svg(icon(item.glyph)).size(11).flex_none()
-            .text_color(item.danger ? t.ansi1 : t.muted)))
-          .child(div().min_w(0).flex_1().truncate()
-            .text_color(item.disabled ? t.dim : item.danger ? t.ansi1 : t.foreground)
-            .child(item.label))
-          .when(Boolean(item.hint), (e) => e.child(div().flex_none().text_size(9).text_color(t.dim).child(item.hint))));
-      }
-      return out;
-    })));
+    .on_mouse_down_out((_e, cx) => { app.rowMenu = null; cx.notify(); })
+    .child(v_flex().id("gch-menu-items").size_full()
+      .p(4).rounded(7).border_1().border_color(t.border).bg(t.raised)
+      .text_color(t.foreground).text_size(11)
+      .child(v_virtual_list("gch-menu-list", rows.length, built.heights, (i) => rows[i]?.id ?? `line-${i}`,
+        ({ start, end }) => rows.slice(start, end).map(menuRow))
+        .track_scroll(app.rowMenuScroll)
+        .on_item_click((key, cx) => app.rowMenuClicked(key, cx))
+        .size_full()));
 }
 
 // Keeps the rows' counts clear of the scrollbar over the list; the drawer
@@ -601,22 +633,33 @@ function renderCompare(app, t, mono, cx, full) {
 }
 
 // The selected commit: its row when the page still holds it, or its details.
+const looseCommits = new WeakMap();
 function detailCommit(app) {
-  const h = app.history, d = h.details;
-  return app.commitOf(h.selected)
-    ?? (d ? { hash: d.sha, short: d.short, subject: d.subject, author: d.author, time: d.time,
-      refs: [...(d.refs ?? []), ...(h.snapshot?.refs ?? []).filter((ref) => ref.kind === "worktree" && ref.sha === d.sha)] } : null);
+  const h = app.history, d = h.details, refs = h.snapshot?.refs;
+  const listed = app.commitOf(h.selected);
+  if (listed || !d) return listed ?? null;
+  // A drawer outside the page: kept, since it walks every ref.
+  let kept = looseCommits.get(d);
+  if (!kept || kept.refs !== refs) {
+    kept = { refs, commit: { hash: d.sha, short: d.short, subject: d.subject, author: d.author, time: d.time,
+      refs: [...(d.refs ?? []), ...(h.snapshot?.refs ?? []).filter((ref) => ref.kind === "worktree" && ref.sha === d.sha)] } };
+    looseCommits.set(d, kept);
+  }
+  return kept.commit;
 }
 
+const DETAIL_WORKTREES = 100;
 function detailWorktrees(worktrees, root, t) {
   return v_flex().id("gch-detail-worktrees").flex_none().max_h(54).overflow_scroll().px(12).py(3)
-    .children(worktrees.map((ref) => h_flex().flex_none().gap(6).items_center().text_size(10.5).text_color(t.muted)
+    .children(worktrees.slice(0, DETAIL_WORKTREES).map((ref) => h_flex().flex_none().gap(6).items_center().text_size(10.5).text_color(t.muted)
       .child(svg(icon("folder")).size(10).flex_none())
       .child(div().flex_none().whitespace_nowrap().child(ref.path))
       .when(samePath(ref.path, root), (e) => e.child(div().flex_none().text_color(t.accent).child("Current")))
       .when(ref.locked !== null, (e) => e.child(div().flex_none().text_color(t.blocked).child(ref.locked ? `Locked · ${ref.locked}` : "Locked")))
       .when(ref.prunable !== null, (e) => e.child(div().flex_none().text_color(t.ansi1).child(ref.prunable ? `Missing · ${ref.prunable}` : "Missing")))
-      .when(!worktreeUnavailable(ref) && !samePath(ref.path, root), (e) => e.child(div().flex_none().child(ref.branch ?? "Detached")))));
+      .when(!worktreeUnavailable(ref) && !samePath(ref.path, root), (e) => e.child(div().flex_none().child(ref.branch ?? "Detached")))))
+    .when(worktrees.length > DETAIL_WORKTREES, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.dim)
+      .child(`+${worktrees.length - DETAIL_WORKTREES} more worktrees`)));
 }
 
 export function renderDetail(app, t, mono, cx, full) {

@@ -18,6 +18,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
 
 import { clearStorage, Host, makeBench, sleep } from "./stubs/ui/host.mjs";
+import { clickListRow } from "./stubs/ui/builder.mjs";
 
 register(new URL("./stubs/ui-hooks.mjs", import.meta.url));
 
@@ -404,11 +405,11 @@ test("a right-click opens the row menu at the pointer, skips the pagination row,
     assert.equal(findById(withMenu, "gch-menu-branch") != null, true);
     assert.equal(findById(withMenu, "gch-menu-merge"), null, "no branch or remote points at the row");
     // While the ancestry read is in flight the rebase item is inert.
-    assert.equal(findById(withMenu, "gch-menu-rebase").attrs.on_click, undefined);
+    assert.equal(findById(withMenu, "gch-menu-rebase").attrs.opacity, 0.45);
 
     assert.equal(await host.settle(), true);
     assert.equal(client.rowMenu.canRebase, true);
-    assert.notEqual(findById(bodyOf(client, host), "gch-menu-rebase").attrs.on_click, undefined);
+    assert.equal(findById(bodyOf(client, host), "gch-menu-rebase").attrs.opacity, undefined);
 
     // Escape dismisses without touching anything.
     key(client, host, "escape");
@@ -506,10 +507,10 @@ test("the row menu opens a detached worktree in Gitstave or in a new Herdr space
     assert.ok(findByText(menu, "Open in new Herdr space"));
     const spaceItem = findById(menu, "gch-menu-worktree-space-0");
     assert.ok(spaceItem);
-    spaceItem.attrs.on_click({}, host.cx);
+    clickListRow(menu, "gch-menu-worktree-space-0", host.cx);
     assert.deepEqual(bench.runs, [["space.new", { folder: path, name: "try", machine: "" }]]);
     openMenu();
-    findById(bodyOf(client, host), "gch-menu-worktree-open-0").attrs.on_click({}, host.cx);
+    clickListRow(bodyOf(client, host), "gch-menu-worktree-open-0", host.cx);
     assert.equal(await host.settle(), true);
     assert.equal(client.repo.root, path);
   } finally { host.shutdown(); }
@@ -529,7 +530,7 @@ test("New branch, New tag and Checkout run through the dialog with the captured 
 
     // New branch: the name prompt validates and surfaces the write's plan.
     await open(7);
-    findById(bodyOf(client, host), "gch-menu-branch").attrs.on_click({}, host.cx);
+    clickListRow(bodyOf(client, host), "gch-menu-branch", host.cx);
     ok();
     assert.match(client.rowAsk.error, /Enter a name/);
     assert.deepEqual(writes(), []);
@@ -546,7 +547,7 @@ test("New branch, New tag and Checkout run through the dialog with the captured 
 
     // New tag: the same flow with Git left to report duplicates.
     await open(8);
-    findById(bodyOf(client, host), "gch-menu-tag").attrs.on_click({}, host.cx);
+    clickListRow(bodyOf(client, host), "gch-menu-tag", host.cx);
     client.rowInput.set("v1");
     ok();
     assert.equal(await host.settle(), true);
@@ -554,7 +555,7 @@ test("New branch, New tag and Checkout run through the dialog with the captured 
 
     // A moved HEAD is refused before any write, with the dialog saying why.
     await open(9);
-    findById(bodyOf(client, host), "gch-menu-checkout").attrs.on_click({}, host.cx);
+    clickListRow(bodyOf(client, host), "gch-menu-checkout", host.cx);
     client.repo.head = hash(1);
     ok();
     assert.match(client.rowAsk.error, /HEAD moved/);
@@ -565,7 +566,7 @@ test("New branch, New tag and Checkout run through the dialog with the captured 
     const readsBeforeCheckout = backend.snapshotCalls;
     // Checkout runs with the same plan shape when the state still matches.
     await open(9);
-    findById(bodyOf(client, host), "gch-menu-checkout").attrs.on_click({}, host.cx);
+    clickListRow(bodyOf(client, host), "gch-menu-checkout", host.cx);
     ok();
     assert.equal(await host.settle(), true);
     assert.deepEqual(writes()[2], { action: "checkout", plan: { sha: hash(9), head: hash(999), branch: "main" } });
@@ -594,9 +595,9 @@ test("Merge picks a source ref, Reset asks twice for Hard, and a merge commit as
     // plan as the merge's source, with the row as where it pointed.
     client.history.commits[7].refs = [{ name: "feature", kind: "branch" }, { name: "origin/feature", kind: "remote" }];
     await open(7);
-    findById(bodyOf(client, host), "gch-menu-merge").attrs.on_click({}, host.cx);
+    clickListRow(bodyOf(client, host), "gch-menu-merge", host.cx);
     assert.equal(findById(root(), "gch-ask-source-0").attrs.background, client.colors.selected, "the first source is pre-picked");
-    findById(root(), "gch-ask-source-1").attrs.on_click({}, host.cx);
+    clickListRow(root(), "gch-ask-source-1", host.cx);
     ok();
     assert.equal(await host.settle(), true);
     assert.deepEqual(writes().at(-1), {
@@ -607,14 +608,14 @@ test("Merge picks a source ref, Reset asks twice for Hard, and a merge commit as
 
     // Reset: mixed is the default; Hard needs its own explicit confirmation.
     await open(8);
-    findById(bodyOf(client, host), "gch-menu-reset").attrs.on_click({}, host.cx);
+    clickListRow(bodyOf(client, host), "gch-menu-reset", host.cx);
     assert.equal(client.rowAsk.mode, "mixed");
     ok();
     assert.equal(await host.settle(), true);
     assert.deepEqual(writes().at(-1).plan, { sha: hash(8), head: hash(999), branch: "main", mode: "mixed" });
 
     await open(8);
-    findById(bodyOf(client, host), "gch-menu-reset").attrs.on_click({}, host.cx);
+    clickListRow(bodyOf(client, host), "gch-menu-reset", host.cx);
     findById(root(), "gch-ask-hard").attrs.on_click({}, host.cx);
     assert.equal(ok_buttonLabel(root()), "Reset (hard)…");
     ok();
@@ -633,7 +634,7 @@ test("Merge picks a source ref, Reset asks twice for Hard, and a merge commit as
       files: [], stats: { files: 0, add: 0, del: 0 },
     };
     await open(6);
-    findById(bodyOf(client, host), "gch-menu-cherry").attrs.on_click({}, host.cx);
+    clickListRow(bodyOf(client, host), "gch-menu-cherry", host.cx);
     assert.equal(findById(root(), "gch-ask-p1"), null, "no picker for a non-merge");
     ok();
     assert.equal(await host.settle(), true);
@@ -641,7 +642,7 @@ test("Merge picks a source ref, Reset asks twice for Hard, and a merge commit as
 
     client.history.commits[9].parents = [hash(8), hash(5)];
     await open(9);
-    findById(bodyOf(client, host), "gch-menu-cherry").attrs.on_click({}, host.cx);
+    clickListRow(bodyOf(client, host), "gch-menu-cherry", host.cx);
     assert.equal(await host.settle(), true);
     assert.equal(client.rowAsk.merge, true);
     // Without a mainline the action button stays inert rather than guessing.
@@ -655,7 +656,7 @@ test("Merge picks a source ref, Reset asks twice for Hard, and a merge commit as
 
     // Revert of the same merge asks the same way.
     await open(9);
-    findById(bodyOf(client, host), "gch-menu-revert").attrs.on_click({}, host.cx);
+    clickListRow(bodyOf(client, host), "gch-menu-revert", host.cx);
     assert.equal(await host.settle(), true);
     findById(root(), "gch-ask-p1").attrs.on_click({}, host.cx);
     ok();
@@ -680,7 +681,7 @@ test("a conflicted action keeps the dialog open pointing at the operation state"
     backend.actionResult = { ok: false, code: "conflict", message: "error: could not apply 00000007...Leave the file conflicted" };
     secondaryClick(client, host, hash(7), menuEvent(100, 0, 200, 174));
     await host.settle();
-    findById(bodyOf(client, host), "gch-menu-cherry").attrs.on_click({}, host.cx);
+    clickListRow(bodyOf(client, host), "gch-menu-cherry", host.cx);
     const root = () => client.render(host.cx);
     findById(root(), "gch-ask-ok").attrs.on_click({}, host.cx);
     assert.equal(await host.settle(), true);
@@ -711,7 +712,7 @@ test("Interactive rebase previews the replayed commits and hands off to a termin
     assert.equal(await host.settle(), true);
     assert.equal(client.rowMenu.canRebase, true, "the row is an ancestor of the tip");
 
-    findById(bodyOf(client, host), "gch-menu-rebase").attrs.on_click({}, host.cx);
+    clickListRow(bodyOf(client, host), "gch-menu-rebase", host.cx);
     assert.equal(client.rowAsk.kind, "rebase");
     assert.equal(client.rowAsk.replayLoading, true);
     assert.equal(await host.settle(), true);
@@ -736,7 +737,7 @@ test("Interactive rebase previews the replayed commits and hands off to a termin
     backend.rebaseReplay = [{ hash: hash(8), short: "00000008", subject: "commit 8", merge: false }];
     secondaryClick(client, host, hash(7), menuEvent(100, 0, 200, 174));
     await host.settle();
-    findById(bodyOf(client, host), "gch-menu-rebase").attrs.on_click({}, host.cx);
+    clickListRow(bodyOf(client, host), "gch-menu-rebase", host.cx);
     await host.settle();
     client.repo.head = hash(1);
     findById(root(), "gch-ask-ok").attrs.on_click({}, host.cx);
@@ -1021,7 +1022,7 @@ test("the current tip and detached checkout cannot open a rebase, and the host m
     bench.commands = [{ name: "terminal.open", args: [{ name: "argv" }] }];
     secondaryClick(client, host, hash(4), menuEvent(100, 0, 50, 40));
     await host.settle();
-    assert.equal(findById(bodyOf(client, host), "gch-menu-rebase").attrs.on_click, undefined);
+    assert.equal(findById(bodyOf(client, host), "gch-menu-rebase").attrs.opacity, 0.45);
   } finally { host.shutdown(); }
 });
 
@@ -1084,11 +1085,11 @@ test("a marked selection opens the row menu as a batch: cherry-pick oldest first
     const menu = bodyOf(client, host);
     assert.equal(findByText(menu, "Cherry pick 3 commits…") != null, true);
     assert.equal(findByText(menu, "Revert 3 commits…") != null, true);
-    assert.equal(findById(menu, "gch-menu-checkout").attrs.on_click, undefined, "checkout stays single");
+    assert.equal(findById(menu, "gch-menu-checkout").attrs.opacity, 0.45, "checkout stays single");
 
     // The cherry dialog lists them in application order and the write takes
     // exactly that order: the list's order reversed.
-    findById(menu, "gch-menu-cherry").attrs.on_click({}, host.cx);
+    clickListRow(menu, "gch-menu-cherry", host.cx);
     assert.deepEqual(client.rowAsk.shas, [hash(11), hash(9), hash(3)]);
     assert.deepEqual(client.rowAsk.commits.map((c) => c.hash), [hash(11), hash(9), hash(3)]);
     findById(client.render(host.cx), "gch-ask-ok").attrs.on_click({}, host.cx);
@@ -1102,7 +1103,7 @@ test("a marked selection opens the row menu as a batch: cherry-pick oldest first
     // Revert of the same selection keeps the list's order.
     secondaryClick(client, host, hash(9), menuEvent(100, 0, 200, 174));
     await host.settle();
-    findById(bodyOf(client, host), "gch-menu-revert").attrs.on_click({}, host.cx);
+    clickListRow(bodyOf(client, host), "gch-menu-revert", host.cx);
     assert.deepEqual(client.rowAsk.shas, [hash(3), hash(9), hash(11)]);
     findById(client.render(host.cx), "gch-ask-ok").attrs.on_click({}, host.cx);
     assert.equal(await host.settle(), true);
@@ -1117,7 +1118,7 @@ test("a marked selection opens the row menu as a batch: cherry-pick oldest first
     secondaryClick(client, host, hash(3), menuEvent(100, 0, 200, 174));
     await host.settle();
     const blocked = bodyOf(client, host);
-    assert.equal(findById(blocked, "gch-menu-cherry").attrs.on_click, undefined);
+    assert.equal(findById(blocked, "gch-menu-cherry").attrs.opacity, 0.45);
     assert.equal(findById(blocked, "gch-menu-merge-note") != null, true);
     assert.deepEqual(bench.errors, []);
   } finally {
@@ -1263,7 +1264,7 @@ test("a right-click on a drawer file restores it from this commit, asking when i
     // A clean path: the dialog names the file and the commit, and the write
     // takes exactly that pair.
     client.openHistoryRowMenu(hash(5), {}, host.cx);
-    findById(bodyOf(client, host), "gch-menu-restore").attrs.on_click({}, host.cx);
+    clickListRow(bodyOf(client, host), "gch-menu-restore", host.cx);
     const view = bodyOf(client, host);
     assert.ok(findByText(view, "Choose a file to restore."));
     findById(view, client.ids.commitFiles).attrs.on_item_click("src/app.js", host.cx);
@@ -1294,4 +1295,181 @@ test("a right-click on a drawer file restores it from this commit, asking when i
   } finally {
     host.shutdown();
   }
+});
+
+test("dialogs keep the keyboard: their input takes every key and Escape cancels them", async () => {
+  const { client, host, bench } = newClient();
+  try {
+    assert.equal(await host.settle(), true);
+    client.stashes.list = [];
+    clickRow(client, host, 5);
+    assert.equal(await host.settle(), true);
+    const asks = {
+      worktreeAsk: () => client.detailWorktree(host.cx),
+      stashAsk: () => client.openStashAsk([{ key: "unstaged:a.txt", path: "a.txt" }], host.cx),
+      dropAsk: () => client.openDropStashAsk({ oid: hash(1), index: 0, selector: "stash@{0}" }, host.cx),
+      discardAsk: () => { client.discardAsk = { path: "a.txt", lines: [1] }; },
+      discardRowsAsk: () => client.openDiscardRowsAsk([{ key: "unstaged:a.txt", path: "a.txt" }], host.cx),
+      restoreAsk: () => { client.restoreAsk = { path: "a.txt", short: "00000005" }; },
+    };
+    const jumped = [];
+    client.commitSearch.focus = () => jumped.push("History search");
+    client.searchField.focus = () => jumped.push("Changes search");
+    client.commitSubject.focus = () => jumped.push("subject");
+    for (const [name, open] of Object.entries(asks)) {
+      for (const view of ["history", "changes", "stashes"]) {
+        client.view = view;
+        open();
+        // The host reports focus to the stash field itself.
+        for (const focused of name === "stashAsk" ? [false, true] : [false]) {
+          client.inputFocused = focused;
+          let stopped = false;
+          const cx = { ...host.cx, stop_propagation: () => { stopped = true; } };
+          for (const k of ["/", "end", "home", "c", "s", " ", "backspace", "ctrl-2"]) {
+            client.keyDown({ key: k, keystroke: k, modifiers: {} }, cx);
+            assert.equal(client.view, view, name + " lets " + k + " switch the view");
+          }
+          assert.deepEqual(jumped, [], name + " in " + view);
+          assert.equal(client.history.selected, hash(5), name + " in " + view);
+          if (name === "worktreeAsk" || name === "stashAsk") assert.equal(stopped, false, "the field gets its keys");
+        }
+        client.keyDown({ key: "escape", keystroke: "escape", modifiers: {} }, host.cx);
+        assert.equal(client[name], null, name + " closes on one Escape in " + view);
+        client.inputFocused = false;
+      }
+    }
+    await host.settle();
+    assert.deepEqual(bench.errors, []);
+  } finally { host.shutdown(); }
+});
+
+test("confirmations take the focus from the field behind them", async () => {
+  const { client, host } = newClient();
+  try {
+    assert.equal(await host.settle(), true);
+    let focused = 0;
+    client.handle.focus = () => { focused++; };
+    client.openDiscardRowsAsk([{ key: "unstaged:a.txt", path: "a.txt" }], host.cx);
+    assert.equal(focused, 1, "Discard files");
+    client.cancelDiscardRows(host.cx);
+    focused = 0;
+    const { recordDroppedStash, clearUndo, undoRecord } = await import(pathToFileURL(path.join(MOD_ROOT, "undo-record.js")).href);
+    recordDroppedStash(client.repo, {}, { oid: hash(1), message: "work" }, []);
+    client.reflog.openUndo(host.cx);
+    assert.ok(client.reflog.ask);
+    assert.equal(focused, 1, "Undo");
+    clearUndo(client.repo, undoRecord(client.repo));
+  } finally { host.shutdown(); }
+});
+
+test("a row menu over thousands of refs builds only its visible rows and reaches them all", async () => {
+  const { client, host, bench } = newClient();
+  try {
+    assert.equal(await host.settle(), true);
+    client.history.commits[7].refs = Array.from({ length: 5000 }, (_, i) => ({ name: "topic-" + i, kind: "branch" }));
+    secondaryClick(client, host, hash(7), menuEvent(100, 0, 200, 174));
+    assert.equal(await host.settle(), true);
+    bench.viewportHeight = 240;
+    bench.virtualLists.length = 0;
+    const menu = bodyOf(client, host);
+    const list = bench.virtualLists.find(({ count }) => count > 5000);
+    assert.ok(list, "the menu is a virtual list");
+    assert.ok(list.built < 60, "built " + list.built);
+    assert.equal(findById(menu, "gch-menu-branch-checkout-4999"), null);
+    key(client, host, "up");
+    key(client, host, "down");
+    assert.equal(client.rowMenuActiveItem().id, "branch");
+    // The merge dialog's source picker is as long as the menu was.
+    const merge = client.rowMenuItems().flat().find(({ id }) => id === "merge");
+    assert.ok(merge);
+    client.menuAction("merge", host.cx);
+    bench.virtualLists.length = 0;
+    client.render(host.cx);
+    const sources = bench.virtualLists.find(({ count }) => count === 5000);
+    assert.ok(sources && sources.built < 60, "the sources are a virtual list");
+    client.dismissCommitDialog();
+  } finally { host.shutdown(); }
+});
+
+test("a disabled row menu item ignores its click", async () => {
+  const { client, host } = newClient();
+  try {
+    assert.equal(await host.settle(), true);
+    secondaryClick(client, host, hash(7), menuEvent(100, 0, 200, 174));
+    clickListRow(bodyOf(client, host), "gch-menu-rebase", host.cx);
+    assert.equal(client.rowAsk, null);
+    assert.ok(client.rowMenu);
+  } finally { host.shutdown(); }
+});
+
+test("Copy subject on a row menu copies that row, whatever the drawer shows", async () => {
+  const { client, host, bench } = newClient();
+  try {
+    assert.equal(await host.settle(), true);
+    secondaryClick(client, host, hash(7), menuEvent(100, 0, 200, 174));
+    const subject = client.rowMenu.subject;
+    client.history.details = { sha: hash(5), subject: "Another commit" };
+    client.history.commits = [];
+    client.menuAction("copysubject", host.cx);
+    assert.deepEqual(bench.clipboard, [subject]);
+  } finally { host.shutdown(); }
+});
+
+test("the worktree menu, the rebase preview and the picked commits are virtual lists", async () => {
+  const { client, host, bench } = newClient();
+  try {
+    assert.equal(await host.settle(), true);
+    bench.viewportHeight = 240;
+    const built = (count) => {
+      bench.virtualLists.length = 0;
+      client.render(host.cx);
+      const list = bench.virtualLists.find((item) => item.count === count);
+      assert.ok(list && list.built < 60, count + " rows are virtual");
+    };
+    client.worktrees = Array.from({ length: 2000 }, (_, i) => ({ name: "wt" + i, path: "D:/wt/" + i, branch: "b" + i, locked: null, prunable: null }));
+    client.worktreesOpen = true;
+    built(2000);
+    const opened = [];
+    client.selectWorktree = (path) => opened.push(path);
+    clickListRow(client.render(host.cx), "gc-wt-3", host.cx);
+    assert.deepEqual(opened, ["D:/wt/3"]);
+    client.worktreesOpen = false;
+    const commits = Array.from({ length: 3000 }, (_, i) => ({ hash: hash(i), short: hash(i).slice(0, 8), subject: "c" + i }));
+    const base = { hash: hash(1), short: "00000001", subject: "one", branch: "main" };
+    client.rowAsk = { ...base, kind: "rebase", replay: commits, replayLoading: false };
+    built(3000);
+    client.rowAsk = { ...base, kind: "cherry", shas: commits.map((c) => c.hash), commits };
+    built(3000);
+  } finally { host.shutdown(); }
+});
+
+test("close releases every input and scroll position without waiting for its cleanup", async () => {
+  const { client, host } = newClient();
+  try {
+    assert.equal(await host.settle(), true);
+    client.detailWorktree(host.cx);
+    const owned = [...Object.values(client), ...Object.values(client.branches)]
+      .filter((value) => typeof value?.release === "function" && ![client.branches, client.agentJob].includes(value));
+    assert.ok(owned.includes(client.diffFindField));
+    const released = new Set();
+    for (const item of owned) item.release = () => released.add(item);
+    client.messageAgent.close = () => new Promise(() => {});
+    client.close(host.cx);
+    const kept = Object.keys(client).filter((key) => owned.includes(client[key]) && !released.has(client[key]));
+    assert.deepEqual(kept, []);
+    assert.equal(released.size, owned.length);
+  } finally { host.shutdown(); }
+});
+
+test("the Drop stash dialog says Undo can restore it", async () => {
+  const { client, host } = newClient();
+  try {
+    assert.equal(await host.settle(), true);
+    client.stashes.list = [];
+    client.openDropStashAsk({ oid: hash(1), index: 0, selector: "stash@{0}", message: "work" }, host.cx);
+    const text = (node) => typeof node === "string" ? node : (node?._children ?? []).map(text).join(" ");
+    const said = text(findById(client.render(host.cx), "gc-drop-ask"));
+    assert.doesNotMatch(said, /cannot be undone|is gone/);
+    assert.match(said, /Undo/);
+  } finally { host.shutdown(); }
 });

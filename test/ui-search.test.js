@@ -10,6 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
 
 import { clearStorage, Host, makeBench, sleep } from "./stubs/ui/host.mjs";
+import { clickListRow } from "./stubs/ui/builder.mjs";
 
 register(new URL("./stubs/ui-hooks.mjs", import.meta.url));
 
@@ -278,7 +279,7 @@ test("the branch scope picker passes the picked branches to the read", async () 
     const panel = bodyOf(client, host);
     const row = findById(panel, "gch-branch-feature");
     assert.ok(row, "the snapshot's branch is offered");
-    row.attrs.on_click({}, host.cx);
+    clickListRow(panel, "gch-branch-feature", host.cx);
     assert.equal(await host.settle(), true);
     assert.deepEqual(backend.searchCalls.at(-1).query.refs, ["feature"]);
 
@@ -286,7 +287,7 @@ test("the branch scope picker passes the picked branches to the read", async () 
     client.repo.branch = "release";
     const open = bodyOf(client, host);
     assert.ok(findById(open, "gch-branch-release"), "the current branch is offered too");
-    findById(open, "gch-branch-release").attrs.on_click({}, host.cx);
+    clickListRow(open, "gch-branch-release", host.cx);
     assert.equal(await host.settle(), true);
     assert.deepEqual(backend.searchCalls.at(-1).query.refs.sort(), ["feature", "release"]);
 
@@ -328,7 +329,7 @@ test("an empty or cleared query deactivates the search", async () => {
 });
 
 
-test("changing a content query clears results and branch or pick changes wait for Enter", async () => {
+test("changing a content query keeps the results on screen, and branch or pick changes wait for Enter", async () => {
   const { client, host, backend } = newClient({ searchTotal: 4 });
   try {
     assert.equal(await host.settle(), true);
@@ -338,7 +339,8 @@ test("changing a content query clears results and branch or pick changes wait fo
     assert.equal(await host.settle(), true);
 
     type(client, host, "second");
-    assert.equal(client.search.results, null);
+    assert.equal(client.search.results.length, 4);
+    assert.ok(containsText(bodyOf(client, host), "Enter to search"), "what is shown is named as the old query's");
     client.setSearchPick("g", host.cx);
     client.toggleSearchBranch("feature", host.cx);
     assert.equal(await host.settle({ quietMs: 400 }), true);
@@ -426,4 +428,214 @@ test("search results support two-commit comparison and a larger batch", async ()
   } finally {
     host.shutdown();
   }
+});
+
+const listed = (client, host) => {
+  const view = bodyOf(client, host);
+  return findById(view, client.ids.search) ? "results" : findById(view, client.ids.history) ? "graph" : "empty";
+};
+
+test("typing never blanks the list: the graph, then each result, stays until the next first page", async () => {
+  const { client, host, backend } = newClient({ searchTotal: 5 });
+  try {
+    assert.equal(await host.settle(), true);
+    const gates = [];
+    backend.searchGate = () => new Promise((resolve) => gates.push(resolve));
+    const land = async () => { gates.shift()(); await sleep(30); };
+    type(client, host, "a");
+    assert.equal(listed(client, host), "graph");
+    assert.ok(containsText(bodyOf(client, host), "searching…"), "the rest before the read is busy too");
+    enter(client, host);
+    await sleep(20);
+    assert.equal(listed(client, host), "graph");
+    assert.ok(containsText(bodyOf(client, host), "searching…"));
+    await land();
+    assert.equal(listed(client, host), "results");
+    assert.equal(containsText(bodyOf(client, host), "searching…"), false);
+    for (const text of ["ab", "abc"]) {
+      type(client, host, text);
+      assert.equal(listed(client, host), "results");
+      enter(client, host);
+      await sleep(20);
+      assert.equal(listed(client, host), "results");
+      assert.ok(containsText(bodyOf(client, host), "searching…"));
+      await land();
+      assert.equal(listed(client, host), "results");
+    }
+    // No results is a result: it replaces the rows, and only once it is known.
+    backend.searchTotal = 0;
+    type(client, host, "abcd");
+    enter(client, host);
+    await sleep(20);
+    assert.equal(listed(client, host), "results");
+    await land();
+    assert.equal(listed(client, host), "empty");
+    assert.ok(containsText(bodyOf(client, host), "“abcd”"));
+    // While the next one is read the message keeps naming its own query.
+    type(client, host, "abcde");
+    assert.ok(containsText(bodyOf(client, host), "“abcd”"));
+    // An emptied field goes straight back to the graph.
+    type(client, host, "");
+    assert.equal(listed(client, host), "graph");
+    assert.equal(client.search.results, null);
+  } finally { host.shutdown(); }
+});
+
+test("held rows act on the commit that is drawn, and a kept selection survives the new result", async () => {
+  const { client, host, backend } = newClient({ searchTotal: 5 });
+  try {
+    assert.equal(await host.settle(), true);
+    const graph = findById(bodyOf(client, host), client.ids.history);
+    type(client, host, "one");
+    enter(client, host);
+    assert.equal(await host.settle(), true);
+    // A click the graph's frame still delivers, after the results replaced it.
+    graph.attrs.on_item_click(hash(70), host.cx);
+    assert.equal(client.search.selected, null);
+    assert.equal(client.history.selected, null);
+
+    const old = findById(bodyOf(client, host), client.ids.search);
+    let open;
+    backend.searchGate = () => new Promise((resolve) => { open = resolve; });
+    type(client, host, "two");
+    enter(client, host);
+    await sleep(20);
+    old.attrs.on_item_click(hash(4), host.cx);
+    assert.equal(client.history.selected, hash(4), "the drawn commit is picked");
+    open();
+    await sleep(60);
+    assert.equal(client.search.selected, hash(4), "it is in the new result, so it stays");
+    assert.equal(client.history.details.sha, hash(4));
+
+    type(client, host, "three");
+    enter(client, host);
+    await sleep(20);
+    assert.equal(client.history.selected, hash(4));
+    backend.searchTotal = 2;
+    open();
+    await sleep(60);
+    assert.equal(client.history.selected, null, "a commit the new result lacks closes");
+    old.attrs.on_item_click(hash(4), host.cx);
+    assert.equal(client.history.selected, null, "a late click on a gone row does nothing");
+
+    // Paging belongs to the rows' own query: held rows never page.
+    backend.searchTotal = 80;
+    type(client, host, "four");
+    enter(client, host);
+    await sleep(20);
+    open();
+    await sleep(60);
+    const calls = backend.searchCalls.length;
+    const more = findById(bodyOf(client, host), client.ids.search);
+    type(client, host, "five");
+    more.attrs.on_item_click("__more", host.cx);
+    await sleep(20);
+    assert.equal(backend.searchCalls.length, calls);
+    client.clearSearch(host.cx);
+    const pages = backend.pageCalls.length;
+    more.attrs.on_item_click("__more", host.cx);
+    await sleep(20);
+    assert.equal(backend.pageCalls.length, pages, "the results' last row never pages the graph");
+  } finally { host.shutdown(); }
+});
+
+test("a failed search replaces the held rows and says so; a failed page keeps its rows", async () => {
+  const { client, host, backend } = newClient({ searchTotal: 80 });
+  try {
+    assert.equal(await host.settle(), true);
+    type(client, host, "works");
+    enter(client, host);
+    assert.equal(await host.settle(), true);
+    backend.searchError = "fatal: bad object";
+    backend.searchFailures = 1;
+    client.askMore(host.cx);
+    assert.equal(await host.settle(), true);
+    assert.equal(listed(client, host), "results");
+    assert.ok(containsText(bodyOf(client, host), "fatal: bad object"));
+    backend.searchFailures = 1;
+    type(client, host, "broken");
+    enter(client, host);
+    assert.equal(await host.settle(), true);
+    assert.equal(listed(client, host), "empty");
+    assert.ok(containsText(bodyOf(client, host), "The search failed"));
+    // The first search of all can fail too, over the graph.
+    client.clearSearch(host.cx);
+    backend.searchFailures = 1;
+    backend.searchError = "timed out";
+    type(client, host, "slow");
+    enter(client, host);
+    assert.equal(await host.settle(), true);
+    assert.ok(containsText(bodyOf(client, host), "The search was too slow"));
+    // So does one whose answer never comes.
+    client.clearSearch(host.cx);
+    backend.searchGate = () => new Promise(() => {});
+    type(client, host, "lost");
+    enter(client, host);
+    await sleep(30);
+    assert.equal(listed(client, host), "graph");
+    client.searchRead.started -= 60_000;
+    client.housekeeping(host.cx);
+    assert.ok(containsText(bodyOf(client, host), "The search was too slow"));
+    assert.equal(containsText(bodyOf(client, host), "searching…"), false);
+  } finally { host.shutdown(); }
+});
+
+test("reopening the same repository mid-search runs the search again", async () => {
+  const { client, host, backend } = newClient({ searchTotal: 5 });
+  try {
+    assert.equal(await host.settle(), true);
+    backend.searchDelay = 150;
+    type(client, host, "kept");
+    enter(client, host);
+    await sleep(20);
+    client.openPath(host.cx, client.repo.root);
+    assert.equal(await host.settle({ quietMs: 600 }), true);
+    assert.equal(client.search.results?.length, 5);
+    assert.equal(containsText(bodyOf(client, host), "searching…"), false);
+  } finally { host.shutdown(); }
+});
+
+test("the branch picker is a filtered virtual list that works at thousands of branches", async () => {
+  const { client, host, bench, backend } = newClient({ searchTotal: 4 });
+  try {
+    assert.equal(await host.settle(), true);
+    client.history.snapshot.refs = Array.from({ length: 5000 }, (_, i) => ({ name: "topic-" + i, kind: "branch", sha: hash(i) }));
+    let focused = 0;
+    client.searchBranchField.focus = () => { focused++; };
+    client.toggleSearchBranchPanel(host.cx);
+    assert.equal(focused, 1, "the filter takes the keyboard");
+    const lists = () => {
+      bench.virtualLists.length = 0;
+      bodyOf(client, host);
+      return bench.virtualLists.find(({ id }) => id === "gch-branch-list");
+    };
+    assert.equal(lists().count, 5001);
+    assert.ok(lists().built < 60);
+    const filter = (text) => {
+      client.searchBranchField.set(text);
+      for (const fn of client.searchBranchField._events.change) fn({}, host.cx);
+    };
+    filter("TOPIC-499");
+    assert.equal(lists().count, 11);
+    type(client, host, "scoped");
+    enter(client, host);
+    assert.equal(await host.settle(), true);
+    clickListRow(bodyOf(client, host), "gch-branch-topic-4990", host.cx);
+    assert.equal(await host.settle(), true);
+    assert.deepEqual(backend.searchCalls.at(-1).query.refs, ["topic-4990"]);
+    filter("nothing here");
+    assert.ok(containsText(bodyOf(client, host), "No branches match"));
+    // The field's focus keeps History's shortcuts away, and Escape closes the panel.
+    for (const fn of client.searchBranchField._events.focus) fn({}, host.cx);
+    let jumped = false;
+    client.commitSearch.focus = () => { jumped = true; };
+    client.keyDown({ key: "/", keystroke: "/", modifiers: {} }, host.cx);
+    assert.equal(jumped, false);
+    client.keyDown({ key: "escape", keystroke: "escape", modifiers: {} }, host.cx);
+    assert.equal(client.search.branchesOpen, false);
+    assert.equal(client.inputFocused, false);
+    assert.equal(client.search.text, "scoped", "the search itself stays");
+    client.toggleSearchBranchPanel(host.cx);
+    assert.equal(lists().count, 5001, "a reopened picker starts unfiltered");
+  } finally { host.shutdown(); }
 });

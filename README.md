@@ -28,9 +28,13 @@ Press `/` in History to focus the search box. Search by commit message,
 author, SHA, path, or changed content. Content search runs on Enter and
 supports `-S` for changes in the number of occurrences of a literal string
 and `-G` for added or removed lines matching a regular expression. Pick
-branches to search together. With no branch picked, searches walk HEAD.
+branches to search together, filtering the picker by name. With no branch
+picked, searches walk HEAD.
 An exact or uniquely abbreviated SHA can also open a commit directly.
-Results appear in a paged list. Escape returns to the graph.
+Results appear in a paged list. The graph, or the previous results, stay on
+screen until the new ones have been read, with a hint beside the field. A
+selected commit stays selected when the new results contain it. Escape
+returns to the graph.
 
 Right-click a commit or press Shift+F10 on the selected row for its actions.
 Copy its SHA, subject or message, open its GitHub or GitLab permalink, save a
@@ -58,7 +62,7 @@ Click the branch badge to open Branches. Search local branches, remote-tracking 
 
 ## Undo and Reflog
 
-Use **Undo?** in the footer to review the latest recoverable Gitstave action
+Use **Undo…** in the footer to review the latest recoverable Gitstave action
 in this worktree during the current session. You can undo a commit, amend,
 merge, reset, rebase, local branch deletion, or stash drop. Undo restores
 commit and branch refs while preserving the current index and working files. Uncommitted changes lost to a hard reset
@@ -112,7 +116,7 @@ Snapshots cached between sessions remember the last history table and the last C
 
 ## Keyboard
 
-Both tabs take the keyboard once something inside Gitstave has focus (a click anywhere in the view is enough). In the file list, `↑`/`↓` move file by file and `PageUp`/`PageDown` by ten, stepping over the group headers and folder rows; `Home`/`End` jump to the first and last file. `Enter` opens the selected file's diff, `Space` adds it to (or removes it from) the selection, `s` stages and `u` unstages the selected files, `c` focuses the commit form, and `Escape` backs out of the diff, the selection, or an input field in turn. In History, the same arrows move through commits and `Enter` opens the commit's details.
+Every tab takes the keyboard once something inside Gitstave has focus (a click anywhere in the view is enough). In the file list, `↑`/`↓` move file by file and `PageUp`/`PageDown` by ten, stepping over the group headers and folder rows; `Home`/`End` jump to the first and last file. `Enter` opens the selected file's diff, `Space` adds it to (or removes it from) the selection, `s` stages and `u` unstages the selected files, `c` focuses the commit form, and `Escape` backs out of the diff, the selection, or an input field in turn. In History, the same arrows move through commits and `Enter` opens the commit's details. `Ctrl+1` to `Ctrl+4` open History, Changes, Stashes and Reflog, and `Ctrl+R` refreshes. While a dialog is open, the keys go to it alone and `Escape` cancels it.
 
 ## Hunk actions
 
@@ -171,7 +175,7 @@ An open Gitstave re-checks Herdr's theme about once a second, so switching Herdr
 
 | UI area | Editable colors |
 | --- | --- |
-| Backgrounds and input fields | `background`, `surface`, `raised`, `input` |
+| Backgrounds and input fields | `background`, `surface`, `raised`, `popover`, `input` |
 | Hover, selection, and borders | `hover`, `selected`, `border` |
 | Text and accents | `foreground`, `muted`, `dim`, `accent`, `blocked` |
 | Primary buttons | `solid`, `solid_foreground` |

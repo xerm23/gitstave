@@ -86,6 +86,8 @@ File-scoped worktree mutations use `worktreePathProblem` inside the queue to ref
 
 **Two kinds of menu.** History's row menu is drawn inside the view (`rowMenu`). The Changes row menu is a popup overlay, which is a separate instance of this mod running with `mode: "menu"`. It gets plain-data props and sends its command back through `shared("gitstave.menu.<token>")`; the owner rechecks everything before acting. Anything in `init`, `render` or `close` has to handle `menuMode`.
 
+**History search.** The graph or the last answer stays drawn, and `search.active` unchanged, until `landSearch` puts the new query's first page, or its failure, on screen. Meanwhile `search.stale` blocks paging and `search.queued` drives the busy hint. Rows act by commit hash, and a click from an older frame of the other list is dropped.
+
 **Commit menu.** `ui/commit-menu.js` derives the split button's mode and label and draws the menu after the body. The controller captures the visible unstaged rows when Commit all is selected, and `writeChanges` stages and commits in one queue entry. Sign off is stored by common Git directory. Recent messages are read only when requested.
 
 **Commit and push.** The controller reconciles the painted button and click modifiers before dispatch. It reads push config on demand and invalidates it on config watch events. `remote.js` checks the reviewed destination in the commit queue and reserves the exact new OID for Undo before releasing the queue. Push and Retry push recheck HEAD and the destination and send that OID outside the queue. Published amends use the existing force-push review. `ui/message-agent.js` launches through the conflict agent's host helper, passes a staged diff snapshot outside the checkout, and rechecks the index and draft before filling the form.
@@ -102,9 +104,9 @@ The preview gives each block choice its own virtual row so the list's click hand
 ## Constraints that are easy to break
 
 - **Never call `cx.notify()` or `cx.spawn()` inside a render or virtual-list builder.** The host refuses it, and it once wedged pagination. Set a flag and let a timer act on it (`requestMore` / `pumpMore`). The UI stub host throws on violations.
-- **Attach row handlers to the virtual list.** Herdr's row builders reject event registration. Use `on_item_click` or `on_item_secondary_click` with a stable row key.
+- **Attach row handlers to the virtual list.** Herdr's row builders reject event registration. Use `on_item_click` or `on_item_secondary_click` with a stable row key. Any list that grows with refs, worktrees or commits needs a virtual list, and work over all of them belongs outside render.
 - **Keep work inside render short.** The host interrupts long scripts, and an interrupted render retries forever. Diff decoration is sliced for this reason (`DECO_SLICE`, `pumpDeco`).
-- **Dialogs paint last in `render`**, or the body covers them while they still block input.
+- **Dialogs paint last in `render`**, or the body covers them while they still block input. A new one also needs a branch in `keyDown` before the view's shortcuts, and must take the focus when it opens.
 - **Coordinates:** event positions and `on_size_change` sizes are window pixels; divide by `settings().zoom` before comparing with layout values.
 - **Reads must not write under `.git`:** pass the `READ` flags, or the folder watch wakes for Gitstave's own reads. Pass file paths as literal pathspecs after `--`.
 - **Files are sandboxed.** The only write grant is `.patches` in the installed mod (`gpui-shell.json`), located through `appHome()` because `import.meta.url` is undefined. `exec` takes no stdin, so patches go through files there. Changing the grant means changing `PATCH_DIR` and `gpui-shell.json` together.

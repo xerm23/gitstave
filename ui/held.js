@@ -14,7 +14,7 @@ const INERT = [
 ];
 const LIVE = [
   "setScope", "measureHistoryArea", "dragHistoryDivider", "clearSearch", "invalidateSearch",
-  "toggleSearchModePanel", "toggleSearchBranchPanel", "setSearchMode", "setSearchPick", "toggleSearchBranch",
+  "toggleSearchModePanel", "toggleSearchBranchPanel", "closeSearchPanels", "setSearchMode", "setSearchPick", "toggleSearchBranch",
 ];
 
 export function heldView(app) {
