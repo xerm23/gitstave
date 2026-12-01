@@ -3,13 +3,12 @@
 // blocker broke: while `bench.layout` is set (a render/layout pass),
 // `cx.notify()` and `cx.spawn()` throw exactly as the host refuses them, and
 // every call is counted so a test can assert the row builder made neither.
+import { el } from "./builder.mjs";
+
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // UI/lanes.js paints graph paths through the host's `window` global.
-if (!globalThis.window) {
-  const chain = { absolute() { return this; }, top() { return this; }, left() { return this; }, size_full() { return this; } };
-  globalThis.window = { paint_path: () => chain };
-}
+if (!globalThis.window) globalThis.window = { paint_path: () => el("paint_path") };
 
 // ui/cache.js mirrors snapshots into localStorage; a Map keeps each run clean.
 const LS = new Map();

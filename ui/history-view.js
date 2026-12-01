@@ -527,7 +527,7 @@ function diffPane(app, t, mono) {
       .when(d.whitespace, (e) => e.child(div().h(17).px(5).rounded(4).bg(t.raised).text_size(9).text_color(t.muted).child("-w")))
       .when(Boolean(app.diffSelect), (e) => e.child(iconButton("gch-diff-copy", "copy", "Copy lines", (cx) => app.copyDiffSelection(cx), t, { compact: true })))
       .child(diffToggles(app, t, "gch-diffopt")))
-    .child(findStrip(app, t, "gch-diffopt"))
+    .when(Boolean(app.diffFind), (e) => e.child(findStrip(app, t, "gch-diffopt")))
     .when(Boolean(d.note), (e) => e.child(div().px(10).py(6).text_size(10.5).bg(t.raised).text_color(d.binary || d.oversized ? t.blocked : t.dim).child(d.note)))
     .when(Boolean(d.loading) && rows.length === 0, (e) => e.child(div().p(12).text_size(11).text_color(t.dim).child("Reading diff…")))
     .child(v_flex().id("gch-diff-selection").relative().flex_1().min_h(0)

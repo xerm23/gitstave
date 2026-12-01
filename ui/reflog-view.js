@@ -36,12 +36,12 @@ export function undoDialog(app, t) {
 export function renderReflog(app, t, mono) {
   const { reflog } = app;
   const s = reflog.state;
+  const { branches, entries } = s;
   const locked = !s.selection || app.repo.bare || app.writing || app.worktreeLocked();
   const choose = (cx) => { s.choosing = !s.choosing; cx.notify(); };
   const row = (entry, index) => h_flex().id(`gc-reflog-row-${index}`).h(32).px(8).gap(7).items_center()
     .when(s.selection === entry, (e) => e.bg(t.selected))
     .hover((e) => e.bg(t.hover)).cursor_pointer()
-    .on_click((_e, cx) => { s.selection = entry; cx.notify(); })
     .child(div().flex_none().font_family(mono).text_color(t.accent).child(short(entry.hash)))
     .child(div().flex_1().min_w(0).truncate().child(entry.message || "(no message)"))
     .when(!app.narrow, (e) => e.child(div().flex_none().text_color(t.muted).child(timeLabel(entry.time))));
@@ -53,21 +53,29 @@ export function renderReflog(app, t, mono) {
       .child(actionButton("gc-reflog-branch", "New branch…", (cx) => reflog.action("branch", cx), t, { compact: true, disabled: locked }))
       .child(actionButton("gc-reflog-reset", "Reset to here…", (cx) => reflog.action("reset", cx), t, { compact: true, disabled: locked })))
     .when(s.choosing, (e) => e.child(v_virtual_list(`gc-reflog-refs-${app.ids.history}`,
-      s.branches.length + 1, 24, (i) => i ? s.branches[i - 1] : "HEAD",
+      branches.length + 1, 24, (i) => i ? branches[i - 1] : "HEAD",
       (range) => Array.from({ length: range.end - range.start }, (_, k) => {
         const i = range.start + k;
-        const ref = i ? s.branches[i - 1] : "HEAD";
-        return actionButton(`gc-reflog-ref-${i}`, refLabel(ref), (cx) => reflog.load(cx, ref), t,
+        const ref = i ? branches[i - 1] : "HEAD";
+        return actionButton(`gc-reflog-ref-${i}`, refLabel(ref), null, t,
           { compact: true, active: ref === s.ref });
-      })).h(Math.min(168, (s.branches.length + 1) * 24)).w_full().bg(t.raised)))
+      })).on_item_click((ref, cx) => {
+        if (s === reflog.state && s.choosing && (ref === "HEAD" || s.branches.includes(ref))) reflog.load(cx, ref);
+      }).h(Math.min(168, (branches.length + 1) * 24)).w_full().bg(t.raised)))
     .when(Boolean(s.selection && app.narrow), (e) => e.child(div().px(8).text_size(10).text_color(t.muted)
       .child(timeLabel(s.selection.time))))
     .when(s.loading || s.error || !s.entries.length, (e) => e.child(emptyState(
       s.loading ? "Reading reflog…" : s.error ? "Could not read reflog" : "No reflog entries",
       s.error ?? "", t, { glyph: "graph", error: Boolean(s.error) })))
-    .when(s.entries.length > 0, (e) => e.child(v_virtual_list(`gc-reflog-${app.ids.history}-${app.gen}-${s.ref}-${s.offset}`,
-      s.entries.length, 32, (i) => String(i),
-      (range) => s.entries.slice(range.start, range.end).map((entry, i) => row(entry, range.start + i)))
+    .when(entries.length > 0, (e) => e.child(v_virtual_list(`gc-reflog-${app.ids.history}-${app.gen}-${s.ref}-${s.offset}`,
+      entries.length, 32, (i) => String(i),
+      (range) => entries.slice(range.start, range.end).map((entry, i) => row(entry, range.start + i)))
+      .on_item_click((key, cx) => {
+        const entry = entries[Number(key)];
+        if (!entry || s !== reflog.state || s.entries !== entries) return;
+        s.selection = entry;
+        cx.notify();
+      })
       .flex_1().min_h(0).w_full()))
     .when(s.offset > 0 || s.more, (e) => e.child(h_flex().px(7).py(5).gap(5)
       .child(actionButton("gc-reflog-newer", "Newer", (cx) => reflog.load(cx, s.ref, Math.max(0, s.offset - 100)), t,

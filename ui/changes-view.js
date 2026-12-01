@@ -277,6 +277,7 @@ function diffPane(app, t, mono, cx) {
   const target = app.diffTarget();
   const entry = target ? app.findChangeEntry(d.key) : null;
   const actionable = !pairs && Boolean(target && entry && !entry.unmerged && !d.truncated && d.kind === "text");
+  const mark = actionable ? diffMark(t, app, target) : null;
   const matches = app.diffFind ? new Set(app.diffFindMatches()) : null;
   header.child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(10.5).text_color(t.foreground).child(d.path))
     .child(div().h(17).px(5).rounded(4).bg(t.raised).text_size(9).text_color(t.muted).child(side))
@@ -285,7 +286,7 @@ function diffPane(app, t, mono, cx) {
     .when(d.whitespace, (e) => e.child(div().h(17).px(5).rounded(4).bg(t.raised).text_size(9).text_color(t.muted).child("-w")))
     .child(diffToggles(app, t, "gcc-diffopt"));
   return pane.child(header)
-    .child(findStrip(app, t, "gcc-diffopt"))
+    .when(Boolean(app.diffFind), (e) => e.child(findStrip(app, t, "gcc-diffopt")))
     .when(Boolean(d.note), (e) => e.child(div().px(10).py(6).text_size(10.5).bg(t.raised).text_color(t.blocked).child(d.note)))
     .child(v_flex().id("gcc-diff-rows").relative().flex_1().min_h(0)
       // The pointer never reaches the rows themselves (handlers are refused
@@ -333,7 +334,7 @@ function diffPane(app, t, mono, cx) {
             return diffRow(row, deco ? deco[i] : null, t, mono, SYNTAX, band, mark);
           })).track_scroll(app.changeDiffScroll).size_full()))))
       .when(rows.length > 0, (e) => e.child(Scrollbar.vertical(app.ids.changeDiff).viewport_from_layout().absolute().inset_0()))
-      .when(actionable, (e) => e.child(diffMark(t, app, target)))
+      .when(Boolean(mark), (e) => e.child(mark))
       .when(actionable, (e) => e.child(diffActions(app, d, entry, target, t))));
 }
 

@@ -11,15 +11,18 @@ const compact = { compact: true };
 const folderName = (path) => asPath(path).split("/").at(-1);
 const displayRef = (ref) => ref.replace(/^refs\/(heads|remotes)\//, "");
 
+function groupActionDisabled(panel, kind) {
+  return Boolean(panel.job || panel.app.writing || panel.app.worktreeLocked()
+    || (kind === "new-tag" && !panel.list?.head)
+    || (kind === "new-branch" && !panel.list?.head && panel.app.repo.bare));
+}
+
 function branchRow(panel, item, t) {
   if (!item.row) {
-    const disabled = Boolean(panel.job || panel.app.writing || panel.app.worktreeLocked());
     return h_flex().h(ROW).flex_none().px(6).items_center().text_size(10)
       .child(div().flex_1().text_color(t.dim).child(item.label))
-      .when(Boolean(item.button), (e) => e.child(actionButton(`gbr-${item.kind}`, item.button,
-        (cx) => panel.openAsk(item.kind, null, cx), t, { ...compact, disabled: disabled
-          || (item.kind === "new-tag" && !panel.list?.head)
-          || (item.kind === "new-branch" && !panel.list?.head && panel.app.repo.bare) })));
+      .when(Boolean(item.button), (e) => e.child(actionButton(`gbr-${item.kind}`, item.button, null, t,
+        { ...compact, disabled: groupActionDisabled(panel, item.kind) })));
   }
   const { group, row } = item;
   const active = panel.selected === item;
@@ -31,14 +34,13 @@ function branchRow(panel, item, t) {
     : group === "tag" ? row.annotated ? "annotated" : "lightweight" : row.url;
   return h_flex().id(`gbr-row-${group}-${row.name}`).h(ROW).flex_none().px(6).gap(6).items_center().rounded(5)
     .text_size(11).cursor_pointer().when(active, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
-    .on_click((_e, cx) => panel.select(item, cx))
     .child(svg(icon(glyph)).size(11).flex_none().text_color(active ? t.accent : t.muted))
     .child(div().min_w(0).flex_1().truncate().text_color(active ? t.accent : t.foreground).child(row.name))
     .when(Boolean(right), (e) => e.child(div().max_w(155).truncate().text_size(9.5).text_color(t.dim).child(right)));
 }
 
 export function renderBranches(panel, t) {
-  const { app, rows, selected } = panel;
+  const { app, rows, selected, list } = panel;
   const top = app.narrow ? 68 : 46;
   return v_flex().id("gbranches").absolute().left(6).top(top)
     .w(Math.max(1, Math.min(360, (app.width || 360) - 12)))
@@ -59,6 +61,12 @@ export function renderBranches(panel, t) {
     .when(panel.loading, (e) => e.child(div().px(6).text_size(10.5).text_color(t.dim).child("Reading branches…")))
     .when(rows.length > 0, (e) => e.child(v_virtual_list("gbr-list", rows.length, ROW, (i) => rows[i].key,
       ({ start, end }) => rows.slice(start, end).map((item) => branchRow(panel, item, t)))
+      .on_item_click((key, cx) => {
+        if (!panel.open || panel.list !== list) return;
+        const item = panel.rows.find((row) => row.key === key);
+        if (item?.row) panel.select(item, cx);
+        else if (item?.button && !groupActionDisabled(panel, item.kind)) panel.openAsk(item.kind, null, cx);
+      })
       .h(Math.min(260, rows.length * ROW)).min_h(0).w_full()))
     .when(Boolean(selected), (e) => e.child(v_flex().id("gbr-actions").flex_none().gap(4).p(6)
       .rounded(6).bg(t.surface).border_1().border_color(t.border)

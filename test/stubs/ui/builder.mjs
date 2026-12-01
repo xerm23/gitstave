@@ -1,8 +1,15 @@
 // Element-tree stand-in for GPUI's builder API, used by the UI-layer tests.
-// It records children and accepts every fluent method, so the real views run
+// It records children and known fluent methods, so the real views run
 // under Node. `v_virtual_list` really calls the row builder, with the visible
 // range the test asks for, which is what lets a test exercise the row builder
 // from a layout-like call.
+import { styles } from "./styles.mjs";
+
+const scrollMethods = new Set([
+  "overflow_scroll", "overflow_x_scroll", "overflow_y_scroll",
+  "overflow_scrollbar", "overflow_x_scrollbar", "overflow_y_scrollbar",
+]);
+
 export class El {
   constructor(tag = "div") {
     this.tag = tag;
@@ -12,7 +19,8 @@ export class El {
     this._proxy = new Proxy(this, {
       get: (t, p, r) => {
         if (p in t) return Reflect.get(t, p, r);
-        return (...args) => { t.calls.push(String(p)); return args.length ? t.self() : t.self(); };
+        if (styles.has(p) || scrollMethods.has(p)) return () => { t.calls.push(p); return t.self(); };
+        if (typeof p === "string") throw new TypeError(`Unknown GPUI builder method: ${p}`);
       },
     });
     return this._proxy;
@@ -31,13 +39,19 @@ export class El {
   max_h(value) { return this.set("max_h", value); }
   size(...args) { return this.set("size", args); }
   spin(ms) { this.calls.push("spin"); return this.set("spin", ms); }
-  child(c) { if (c !== undefined && c !== null) this._children.push(c); return this.self(); }
+  child(c) {
+    if (!(c instanceof El) && !["string", "number", "boolean"].includes(typeof c)) {
+      throw new TypeError("child(value) expects an element, a string, a number, or a boolean");
+    }
+    this._children.push(c);
+    return this.self();
+  }
   text_color(color) { return this.set("color", color); }
   bg(color) { return this.set("background", color); }
   border_color(color) { return this.set("borderColor", color); }
-  children(list) { for (const c of list ?? []) this.child(c); return this.self(); }
+  children(list) { for (const c of list) this.child(c); return this.self(); }
   when(cond, fn) { if (cond) fn(this.self()); return this.self(); }
-  hover(_fn) { return this.self(); }
+  hover(fn) { fn(new El(this.tag)); return this.self(); }
   on_click(fn) { this.attrs.on_click = fn; return this.self(); }
   on_change(fn) { return this.set("on_change", fn); }
   on_double_click(_fn) { return this.self(); }
@@ -50,6 +64,7 @@ export class El {
   on_scroll_wheel(fn) { return this.set("on_scroll_wheel", fn); }
   on_hover(_fn) { return this.self(); }
   on_key_down(_fn) { return this.self(); }
+  on_modifiers_changed(fn) { return this.set("on_modifiers_changed", fn); }
   on_resize(fn) { return this.set("on_resize", fn); }
   on_size_change(fn) { return this.set("on_size_change", fn); }
   on_item_click(fn) { this.attrs.on_item_click = fn; return this.self(); }
@@ -102,6 +117,14 @@ function virtualList(id, count, rowH, keyFn, renderFn) {
 
 export const v_virtual_list = (id, count, rowH, keyFn, renderFn) =>
   virtualList(id, count, rowH, keyFn, renderFn);
+
+// Dispatch through the owning list when a test selects a rendered row.
+export function clickListItem(list, target, cx) {
+  const contains = (el) => el === target || el?._children?.some(contains);
+  const index = list._children.findIndex(contains);
+  if (index < 0) throw new Error("The row is outside the list");
+  list.attrs.on_item_click(list.attrs.keys[index], cx);
+}
 
 export const Scrollbar = {
   new: (id) => make("scrollbar").set("id", id),

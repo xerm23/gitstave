@@ -11,6 +11,7 @@ import { languageOf, tokenizeLine } from "./syntax.js";
 
 const promptKey = "gitstave.prompted";
 export const conflictLockReason = "Finish resolving conflicts in Changes.";
+const blockChoices = ["a", "b", "ab", "ba"];
 const records = () => shared(promptKey) ?? {};
 const pathKey = (value) => {
   const path = asPath(value).replace(/^\/\/\?\/UNC\//i, "//").replace(/^\/\/\?\//, "");
@@ -329,7 +330,9 @@ export class ConflictWorkspace {
       for (let i = 0; index < parse.blocks.length && i < 128 && Date.now() < deadline; i++) {
         const block = parse.blocks[index], name = sides[side], lines = block[name];
         if (line === -1) {
-          if (side === 0) push({ block, index }, 28);
+          if (side === 0) {
+            for (const choice of blockChoices) push({ block, index, choice }, 24);
+          }
           if (lines) push({ side: name });
           line = 0;
         } else if (line < (lines?.length ?? 0)) {

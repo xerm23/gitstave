@@ -4,6 +4,7 @@ import { execFile } from "node:child_process";
 import { registerHooks } from "node:module";
 import { cleanup, commit, initRepo, sh, temp, write } from "./helpers.js";
 import { Host, makeBench } from "./stubs/ui/host.mjs";
+import { clickListItem } from "./stubs/ui/builder.mjs";
 
 after(cleanup);
 
@@ -56,7 +57,12 @@ async function fixture(t) {
   };
   const find = (id) => findNode(app.render(host.cx), id);
   const click = (id) => {
-    const node = find(id);
+    const tree = app.render(host.cx);
+    const node = findNode(tree, id);
+    const { ref, offset } = app.reflog.state;
+    const listId = id.startsWith("gc-reflog-ref-") ? `gc-reflog-refs-${app.ids.history}`
+      : id.startsWith("gc-reflog-row-") ? `gc-reflog-${app.ids.history}-${app.gen}-${ref}-${offset}` : null;
+    if (node && listId) return clickListItem(findNode(tree, listId), node, host.cx);
     assert.ok(node?.attrs.on_click, `Missing clickable control ${id}`);
     node.attrs.on_click({}, host.cx);
   };

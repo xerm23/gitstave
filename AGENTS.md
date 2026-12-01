@@ -26,6 +26,9 @@ node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/u
 # Pure modules, no hooks
 node --test test/diff-rows.test.mjs test/cache.test.mjs test/conflict-blocks.test.mjs
 
+# Native render and virtual-list fixtures, both palettes
+node --test test/runtime-render.test.mjs
+
 # One test: use the hooks of the file's suite. A pattern that matches nothing
 # still reports one pass, so check the test name in the output.
 node --import ./test/stubs/hooks.mjs --test --test-name-pattern="message-only amend" test/actions.test.mjs
@@ -38,11 +41,13 @@ herdr-app check .
 ```
 
 `herdr-app check` stops early on purpose: `init` returns and `render` draws a placeholder when `checking()` is true. It catches load and import errors, but no real view code runs.
+The runtime render suite checks real views and eagerly builds virtual-list rows with native elements in an isolated Herdr home. The installed check does not lay out deferred rows, so the suite also enforces the host's row-handler restriction.
 
 ## Finishing a change
 
 1. Add or update tests for every behavior change or fix. A new test file also goes into the commands above and into `test/README.md`, which describes what each suite covers.
 2. Run the suites covering the touched code. A change to a Git module also needs the UI suites when a shape or export the controller uses changed.
+   Run the native render suite for UI changes.
 3. Run `herdr-app check .`.
 4. Once those pass, run `./deploy.ps1` without asking. Do not deploy a change that fails them.
 
@@ -83,6 +88,7 @@ The header comments of `history.js`, `changes.js` and `stashes.js` are the contr
 **Branches popup.** `ui/branches.js` owns the popup state and handles checkout from History. Loading the popup takes five parallel Git reads, including the fetch refspecs that identify remote branches, and runs only on demand. `ui/branches-view.js` draws the filtered list with a virtual list and paints confirmations above the body.
 
 **Conflict workspace.** `ui/conflict-workspace.js` claims the popup once per worktree operation in `shared("gitstave.prompted")`. Manual mode replaces Changes through `ui/conflict-view.js`, locks worktree writes at the controller and queued callbacks, and scopes resolve-undo to paths seen in this step. Fetch stays available. Merge tool opens a Herdr terminal after the queued review recheck. The launch releases the queue and the folder watch picks up the result. The workspace parses and colors selected conflict blocks across timer turns outside render.
+The preview gives each block choice its own virtual row so the list's click handler can dispatch the choice by key.
 
 **Agent resolution.** `ui/agent-job.js` claims one job per Git directory in `shared("gitstave.jobs")` before awaiting any host calls. A job reattaches by terminal address and label, and reads Git once the turn ends to choose the review outcome. Worktree writes check the lock both in the controller and the queued callback. `ui/agent-job-view.js` draws progress from the watched Changes state and the local clock without persisting it.
 
@@ -91,6 +97,7 @@ The header comments of `history.js`, `changes.js` and `stashes.js` are the contr
 ## Constraints that are easy to break
 
 - **Never call `cx.notify()` or `cx.spawn()` inside a render or virtual-list builder.** The host refuses it, and it once wedged pagination. Set a flag and let a timer act on it (`requestMore` / `pumpMore`). The UI stub host throws on violations.
+- **Attach row handlers to the virtual list.** Herdr's row builders reject event registration. Use `on_item_click` or `on_item_secondary_click` with a stable row key.
 - **Keep work inside render short.** The host interrupts long scripts, and an interrupted render retries forever. Diff decoration is sliced for this reason (`DECO_SLICE`, `pumpDeco`).
 - **Dialogs paint last in `render`**, or the body covers them while they still block input.
 - **Coordinates:** event positions and `on_size_change` sizes are window pixels; divide by `settings().zoom` before comparing with layout values.

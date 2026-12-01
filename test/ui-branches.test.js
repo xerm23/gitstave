@@ -4,6 +4,7 @@ import { execFile } from "node:child_process";
 import { registerHooks } from "node:module";
 import { cleanup, commit, initRepo, sh, temp, write } from "./helpers.js";
 import { clearStorage, Host, makeBench } from "./stubs/ui/host.mjs";
+import { clickListItem } from "./stubs/ui/builder.mjs";
 
 test.after(cleanup);
 
@@ -68,7 +69,9 @@ async function fixture(t, setup = () => {}) {
   await settle();
   const element = (id) => find(app.render(host.cx), id);
   const click = (id) => {
-    const node = element(id);
+    const tree = app.render(host.cx);
+    const node = find(tree, id);
+    if (node && id.startsWith("gbr-row-")) return clickListItem(find(tree, "gbr-list"), node, host.cx);
     assert.ok(node?.attrs.on_click, `Expected clickable ${id}`);
     node.attrs.on_click({}, host.cx);
   };

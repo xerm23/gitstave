@@ -7,6 +7,7 @@ import { syntaxColors } from "./syntax.js";
 const button = (id, label, click, t, opts) => actionButton(`gc-conflict-${id}`, label, click, t, { compact: true, ...opts });
 const note = (label, t) => div().text_size(11).text_color(t.muted).child(label);
 const header = (label, t) => div().font_semibold().text_color(t.foreground).child(label);
+const blockLabels = { a: "Use A", b: "Use B", ab: "Both (A then B)", ba: "Both (B then A)" };
 
 function dialog(id, child, t) {
   return v_flex().id(`gc-conflict-${id}`).absolute().inset_0().items_center().justify_center().bg(`${t.background}e6`)
@@ -80,11 +81,8 @@ function codePreview(app, t, mono) {
   if (!rows.length) return note(preview.note ?? "No staged differences.", t);
   const renderRow = (row) => {
     if (row.block) {
-      const choices = [["a", "Use A"], ["b", "Use B"],
-        ["ab", "Both (A then B)"], ["ba", "Both (B then A)"]];
-      return h_flex().h(28).items_center().overflow_x_scrollbar().gap(4).px(5).bg(t.raised)
-        .children(choices.map(([choice, label]) => button(`block-${row.index}-${choice}`, label, (cx) =>
-          workspace.run("block", cx, { path: preview.path, text: preview.text, block: row.block, choice }), t, { disabled: app.writing })));
+      return h_flex().h(24).items_center().px(5).bg(t.raised)
+        .child(button(`block-${row.index}-${row.choice}`, blockLabels[row.choice], null, t, { disabled: app.writing }));
     }
     if (row.side) {
       const title = row.side === "base" ? "Base" : row.side === "a" ? `A · ${sides[0]}` : `B · ${sides[1]}`;
@@ -95,7 +93,12 @@ function codePreview(app, t, mono) {
       .child(diffText(row.kind === undefined ? { ...row, kind: " " } : row, row.runs ? { runs: row.runs } : null, t, mono, syntax));
   };
   return v_virtual_list("gc-conflict-preview", rows.length, preview.heights, (i) => String(i),
-    ({ start, end }) => rows.slice(start, end).map(renderRow)).flex_1().min_h(0);
+    ({ start, end }) => rows.slice(start, end).map(renderRow))
+    .on_item_click((key, cx) => {
+      const row = rows[Number(key)];
+      if (!row?.block || workspace.manual?.preview !== preview) return;
+      workspace.run("block", cx, { path: preview.path, text: preview.text, block: row.block, choice: row.choice });
+    }).flex_1().min_h(0);
 }
 
 export function conflictView(app, t, mono) {
@@ -155,5 +158,5 @@ export function conflictView(app, t, mono) {
             .child(run("tool", "Merge tool", { disabled: blocked || !app.canLaunchTerminal() }))
             .child(run("mark", "Mark resolved", { primary: true })))
           .when(!remaining && !isStaged && !file?.undo, (e) => e.child(note("No staged differences for this file.", t))))
-        .child(codePreview(app, t, mono))));
+        .when(Boolean(manual.preview), (e) => e.child(codePreview(app, t, mono)))));
 }

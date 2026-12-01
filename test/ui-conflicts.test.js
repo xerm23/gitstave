@@ -4,6 +4,7 @@ import { registerHooks } from "node:module";
 import { cleanup, temp, write } from "./helpers.js";
 import { divergent, runGit, startOperation } from "./operation-fixtures.js";
 import { clearStorage, Host, makeBench, sleep } from "./stubs/ui/host.mjs";
+import { clickListItem } from "./stubs/ui/builder.mjs";
 import { exec } from "./stubs/host.mjs";
 
 registerHooks({
@@ -237,7 +238,8 @@ test("block controls, marker confirmation and Undo are connected to the real wor
   await ui.settled();
   assert.match(content(element(client, ui, "gc-conflict-confirm")), /still contains conflict markers/);
   click(client, ui, "gc-conflict-cancel");
-  click(client, ui, "gc-conflict-block-0-b");
+  const tree = client.render(ui.host.cx);
+  clickListItem(find(tree, "gc-conflict-preview"), find(tree, "gc-conflict-block-0-b"), ui.host.cx);
   await ui.settled();
   assert.match(runGit(fixture.dir, ["status", "--short"]), /UU one.txt/);
   assert.equal(element(client, ui, "gc-conflict-block-0-b"), null);

@@ -9,6 +9,7 @@ From the repository root:
 node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs test/search.test.mjs test/commit-extras.test.js test/operations.test.js test/conflicts.test.mjs test/remote.test.js test/branches.test.mjs
 node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-refresh.test.js test/ui-cache.test.js test/ui-held.test.js test/ui-search.test.js test/ui-operations.test.js test/ui-commit.test.js test/ui-conflicts.test.js test/ui-remote.test.js test/ui-branches.test.js test/ui-agent-job.test.js
 node --test test/diff-rows.test.mjs test/cache.test.mjs test/conflict-blocks.test.mjs
+node --test test/runtime-render.test.mjs
 ```
 
 - `changes.test.mjs`: status grouping and review tokens, staged/unstaged
@@ -263,3 +264,9 @@ Fixtures live in the system temp folder and are removed when each file ends.
   operations, live push destinations and unavailable remotes.
 - `ui-undo.test.js` drives the real Reflog and Undo controls against Git,
   including a named reflog, branch creation, reset, and stale confirmation.
+- `runtime-render.test.mjs` runs the real controller and native GPUI builders
+  in an isolated Herdr check, with seeded snapshots, narrow and wide
+  layouts, and both palettes. It checks every rendered overlay against the
+  case inventory, eagerly materializes virtual-list rows with the host's
+  handler rule, and reports the case on a throw or interruption. Native
+  cases are skipped when `herdr-app` is unavailable.

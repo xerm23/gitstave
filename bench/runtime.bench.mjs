@@ -1,7 +1,7 @@
 // Runs bench/runtime/main.js in Herdr's real JavaScript runtime (QuickJS, no
 // JIT) through `herdr-app check`, against a patched copy of the mod's sources:
-// the host's async calls never answer, internals are exported, and virtual
-// lists hand their row builders over, since a check never lays anything out. Uses a private
+// startup reads stay off, internals are exported, and virtual lists hand over
+// their row builders since a check never lays anything out. Uses a private
 // HERDR_APP_HOME, so the installed app and its data are never touched.
 import { execFileSync, spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -12,16 +12,11 @@ import { stats } from "./measure.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
-const HERDR_SHIM = `export * from "herdr";
-const never = () => new Promise(() => {});
-export const checking = () => false, exec = never, readTextFile = never, watchFolder = never, nextCommand = never;
-export const props = () => ({ folder: null });
-`;
 const BASE_SHIM = `export * from "gpui-base";
 import { v_virtual_list as real } from "gpui-base";
 export function v_virtual_list(id, count, size, key, build) {
   const px = Array.isArray(size) ? 24 : size;
-  (globalThis.__lists ??= []).push(() => build({ start: 0, end: Math.min(count, Math.ceil(760 / px) + 4) })); // what layout asks for
+  globalThis.__lists?.push(() => build({ start: 0, end: Math.min(count, Math.ceil(760 / px) + 4) })); // what layout asks for
   return real(id, count, size, key, build);
 }
 `;
@@ -39,7 +34,6 @@ function buildMod() {
   for (const file of sources) {
     const up = file.startsWith("ui/") ? "../" : "./";
     let text = readFileSync(join(ROOT, file), "utf8")
-      .replace(/from "herdr"/g, `from "${up}shim-herdr.js"`)
       .replace(/from "gpui-base"/g, `from "${up}shim-base.js"`);
     const names = EXPORTS[file] ?? [];
     if (names.length) text += `\nexport { ${names.map((n) => `${n} as __${n}`).join(", ")} };\n`;
@@ -47,7 +41,6 @@ function buildMod() {
   }
   cpSync(join(ROOT, "icons"), join(dir, "icons"), { recursive: true });
   for (const f of ["mod.json", "gpui-shell.json"]) cpSync(join(ROOT, f), join(dir, f));
-  writeFileSync(join(dir, "shim-herdr.js"), HERDR_SHIM);
   writeFileSync(join(dir, "shim-base.js"), BASE_SHIM);
   cpSync(join(ROOT, "bench/runtime/main.js"), join(dir, "main.js"));
   return dir;

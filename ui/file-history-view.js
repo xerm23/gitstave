@@ -20,11 +20,10 @@ function stamp(seconds) {
   return `${pad2(d.getDate())} ${MONTHS[d.getMonth()]} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 }
 
-function commitRow(app, commit, selected, t, mono) {
+function commitRow(commit, selected, t, mono) {
   return h_flex().id(`gcfh-${commit.hash}`).w_full().h(COMMIT_ROW).flex_none().px(9).gap(7).items_center()
     .when(selected, (e) => e.bg(t.selected))
     .when(!selected, (e) => e.hover((s) => s.bg(t.hover)))
-    .on_click((_e, cx) => app.selectFileHistoryCommit(cx, commit.hash))
     .child(svg(icon("commit")).size(11).flex_none().text_color(selected ? t.accent : t.dim))
     .child(div().w(64).flex_none().font_family(mono).text_size(10.5).text_color(selected ? t.accent : t.dim).child(commit.short ?? commit.hash.slice(0, 8)))
     .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.foreground).child(commit.subject))
@@ -110,7 +109,8 @@ function detailBody(app, fh, t, mono) {
     .when(Boolean(d.message && d.message.split("\n").slice(1).join("\n").trim()), (e) => e.child(v_flex().pt(2)
       .children(d.message.split("\n").slice(1).join("\n").trim().split("\n").slice(0, 6).map((line) =>
         div().text_size(11).text_color(t.muted).child(line || " ")))));
-  return v_flex().flex_1().min_h(0).child(meta).child(diffPane(app, fh, t, mono));
+  return v_flex().flex_1().min_h(0).child(meta)
+    .when(Boolean(fh.diff), (e) => e.child(diffPane(app, fh, t, mono)));
 }
 
 export function renderFileHistory(app, t, mono, cx) {
@@ -135,7 +135,10 @@ export function renderFileHistory(app, t, mono, cx) {
     .when(fh.commits.length > 0, (e) => e.child(v_virtual_list(app.ids.fileHistory, fh.commits.length, COMMIT_ROW,
       (i) => fh.commits[i]?.hash ?? String(i),
       (range) => fh.commits.slice(range.start, range.end).map((commit, k) =>
-        commitRow(app, commit, fh.selected === commit.hash, t, mono)))
+        commitRow(commit, fh.selected === commit.hash, t, mono)))
+      .on_item_click((hash, cx) => {
+        if (app.fileHistory === fh) app.selectFileHistoryCommit(cx, hash);
+      })
       .track_scroll(app.fileHistoryScroll)
       .size_full()))
     .when(fh.commits.length > 0, (e) => e.child(Scrollbar.vertical(app.ids.fileHistory).viewport_from_layout().absolute().inset_0()));

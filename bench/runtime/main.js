@@ -54,7 +54,7 @@ const historyState = (n, refCount, lanes = 1) => {
 function client(cx, view) {
   const c = new Gitstave();
   c.init({}, cx);
-  Object.assign(c, { view, width: 1200, height: 800, narrow: false, wide: true, validated: true, resolving: false, switchingTo: null, folderProblem: null,
+  Object.assign(c, { view, checkingMode: false, width: 1200, height: 800, narrow: false, wide: true, validated: true, resolving: false, switchingTo: null, folderProblem: null,
     repo: { root: "D:/x", gitDir: "D:/x/.git", commonDir: "D:/x/.git", branch: "main", head: hex(0) } });
   return c;
 }
@@ -67,7 +67,12 @@ const withChanges = (cx, n, diffLines = 0) => {
 };
 
 // What layout runs after a render: every virtual list's visible rows.
-const rowsOf = (c, cx) => { globalThis.__lists = []; c.render(cx); const lists = globalThis.__lists; return { run: () => { for (const build of lists) build(); } }; };
+function rowsOf(c, cx) {
+  const lists = globalThis.__lists = [];
+  try { c.render(cx); }
+  finally { delete globalThis.__lists; }
+  return { run: () => { for (const build of lists) build(); } };
+}
 
 // --- cases: (size, cx) -> { run(arg, cx), before?() }. Only run() is timed. ---
 const CASES = {
