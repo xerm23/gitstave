@@ -20,3 +20,13 @@ Only if History is still slow in very large repositories, and after measuring wh
 ## Backlog of the plan
 
 Phase 12 of `improvements-plan.md` lists ideas without a specification. None is implemented.
+
+## Findings left by the last review
+
+All minor, from the review of `39cb921`. Line numbers are of that commit.
+
+- `changes.js:2180`: with `merge.autostash=true`, History's merge stashes the whole worktree without the stash guards. A tracked file replaced by a folder of ignored files loses them, and the result is ok. Pass `--no-autostash` to the merge, as Pull and Rebase do, and test it.
+- `changes.js:1497` (`applyProblem`): Git's directory-rename detection can write a stash's new file to another folder, over an ignored file the check never looks at. Try `-c merge.directoryRenames=false` on the apply, or narrow the README's claim.
+- `changes.js:1463` (`hiddenEditProblem`): reads the whole `ls-files -v` listing, and Herdr allows 8 MiB of output per command, which is roughly 80,000 to 140,000 files. Filter inside a shell alias so only marked paths come back, with an end marker as in `listFolders`. What Herdr does above the limit is unknown.
+- `changes.js:1449` (`firstDifferent`): applying a stash over many identical ignored CRLF files runs one command per file, about 270 ms each. Hash a whole path group in one alias.
+- `changes.js:1562` (`worktreeState`): on Windows, a deleted `tool` beside an untracked `tool.exe` cannot be fingerprinted, so its Discard refuses. Nothing is lost.
