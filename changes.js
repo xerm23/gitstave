@@ -136,12 +136,20 @@
 //   for the dialog when supplied. It refuses as "dirty" when the path has
 //   local changes and the caller did not pass opts.force after asking.
 //   File restores and discards refuse obstructed parents and directory targets.
+//   A discard and a conflict write also refuse a file on disk whose name
+//   differs in case and belongs to another path; a restore asks about it.
+// - Commands that check files out (checkout, merge, cherry-pick, revert, hard
+//   reset, and in their own modules switch, rebase, pull and stash apply)
+//   refuse through overwriteProblem when Git would replace an ignored file.
 //
 // - Before touching Git it re-reads HEAD, the index and the selected entries.
 //   A changed HEAD/index (or selected content) returns "stale" without writing.
 // - `isCurrent`, when given, is called before the write starts and again just
 //   before the mutating command. It must return false once the person has
 //   switched worktrees; the write is then abandoned as "cancelled".
+// - Stage and unstage refuse a path that has become a folder with rows that
+//   are not selected. Selections too long for a command line go to Git in a
+//   file (gitWithPaths), or in groups where it takes none.
 // - Paths are literal pathspecs after `--`; renames act on both names. Unstage
 //   uses `git reset HEAD -- <paths>` (index only) or, before the first commit,
 //   `git rm --cached` so the working file survives.
@@ -1256,44 +1264,190 @@ export async function inPathGroups(paths, read) {
   }
 }
 
+// Names the filesystem may take for one another, going by case and by the
+// composed or decomposed form of an accent. Matches are checked on disk.
+const foldName = (name) => name.normalize("NFC").toUpperCase().toLowerCase();
+
+// Every folder is listed once, in one process for the whole group. `ls -p`
+// marks real folders with a slash and leaves links alone. A folder's heading
+// is its "./" path and a colon, which no entry can look like. The last line
+// proves that the output is complete. Git supplies ls on Windows as well.
+async function listFolders(repo, folders) {
+  const command = 'alias.gitstave-file-paths=!f() { ls -1Ap -- "$@" 2>/dev/null; echo //; }; f';
+  const listings = new Map();
+  await inPathGroups(["./.", ...folders], async (group) => {
+    const result = await git(rootOf(repo), [...READ, "-c", command, "gitstave-file-paths", "./.", ...group]);
+    if (result.code !== 0) throw new Error(gitMessage(result));
+    const lines = result.stdout.split("\n");
+    if (lines.pop() !== "" || lines.pop() !== "//") throw new Error("Could not list the folders to write.");
+    let listing = null;
+    for (const line of lines) {
+      if (line.startsWith("./") && line.endsWith(":")) {
+        listing = { names: new Map(), folded: new Map() };
+        listings.set(line.slice(0, -1), listing);
+      } else if (listing && line) {
+        const isFolder = line.endsWith("/");
+        const name = isFolder ? line.slice(0, -1) : line;
+        listing.names.set(name, isFolder);
+        listing.folded.set(foldName(name), name);
+      }
+    }
+  });
+  if (!listings.has("./.")) throw new Error("Could not list the worktree.");
+  return listings;
+}
+
+/** What is on disk at each path, following neither links nor the spelling:
+ *  { path, kind, at } with `at` spelled as on disk. "file" is a file or link
+ *  at the path, "folder" a folder there, "parent" a file or link in place of
+ *  one of its parent folders. Paths with nothing on disk are left out. */
+async function worktreeLayout(repo, paths) {
+  if (!paths.length) return [];
+  // A line break cannot be told apart in the listing, so refuse the check.
+  if (!paths.every((path) => validPath(path) && !path.includes("\n"))) throw new Error("Invalid working-copy path.");
+  const folders = new Set();
+  for (const path of paths) {
+    for (let slash = path.lastIndexOf("/"); slash > 0; slash = path.lastIndexOf("/", slash - 1)) {
+      const folder = "./" + path.slice(0, slash);
+      if (folders.has(folder)) break;
+      folders.add(folder);
+    }
+  }
+  const listings = await listFolders(repo, [...folders]);
+  const found = [], uncertain = [];
+  for (const path of paths) {
+    const parts = path.split("/");
+    let at = "", asked = ".", folded = false;
+    for (let i = 0; i < parts.length; i++) {
+      const listing = listings.get(i ? asked : "./.");
+      if (!listing) {
+        // Seen through a name that only folds to this one, on a filesystem
+        // that keeps the two apart.
+        if (folded) break;
+        throw new Error(`Could not list ${at}.`);
+      }
+      let name = parts[i];
+      if (!listing.names.has(name)) {
+        name = listing.folded.get(foldName(name));
+        if (name === undefined) break;
+        folded = true;
+      }
+      const isFolder = listing.names.get(name);
+      // Git composes the names it reads from disk, so those are the same.
+      if (name.normalize("NFC") === parts[i].normalize("NFC")) name = parts[i];
+      at += (i ? "/" : "") + name;
+      asked += "/" + parts[i];
+      const last = i === parts.length - 1;
+      if (isFolder && !last) continue;
+      const item = { path, kind: !last ? "parent" : isFolder ? "folder" : "file", at };
+      if (folded) uncertain.push({ item, asked });
+      else found.push(item);
+      break;
+    }
+  }
+  // Whether the path as spelled reaches that file is up to the filesystem.
+  const present = new Set();
+  const command = 'alias.gitstave-present=!f() { for p do '
+    + 'if test -e "$p" || test -L "$p"; then printf "%s\\0" "$p"; fi; done; }; f';
+  await inPathGroups([...new Set(uncertain.map(({ asked }) => asked))], async (group) => {
+    const result = await git(rootOf(repo), [...READ, "-c", command, "gitstave-present", ...group]);
+    if (result.code !== 0) throw new Error(gitMessage(result));
+    for (const path of result.stdout.split("\0")) present.add(path);
+  });
+  return [...found, ...uncertain.filter(({ asked }) => present.has(asked)).map(({ item }) => item)];
+}
+
 /** Where the filesystem does not have room for these paths as files:
  *  { kind: "parent" | "folder", at, path } for a parent that is a file or
  *  link, or a path that is now a folder. Looks from the root down without
  *  following links: an obstruction can be ignored or absent from the status. */
 export async function worktreeObstructions(repo, paths) {
-  if (!paths.every(validPath)) throw new Error("Invalid working-copy path.");
-  // As in worktreeState, Git supplies the shell and paths are argv data.
-  const command = 'alias.gitstave-file-paths=!f() { for path do '
-    + 'rest=$path; p=.; bad=; while test "${rest#*/}" != "$rest"; do '
-    + 'p="$p/${rest%%/*}"; rest=${rest#*/}; '
-    + 'if test -L "$p" || { test -e "$p" && ! test -d "$p"; }; then '
-    + 'printf "parent\\0%s\\0%s\\0" "${p#./}" "$path"; bad=1; break; fi; '
-    + 'done; p="./$path"; if test -z "$bad" && ! test -L "$p" && test -d "$p"; then '
-    + 'printf "folder\\0%s\\0%s\\0" "$path" "$path"; fi; '
-    + 'done; }; f';
-  const found = [];
-  await inPathGroups(paths, async (group) => {
-    const result = await git(rootOf(repo), [...READ, "-c", command, "gitstave-file-paths", ...group]);
-    if (result.code !== 0) throw new Error(gitMessage(result));
-    const fields = result.stdout.split("\0");
-    for (let i = 0; i + 2 < fields.length; i += 3) found.push({ kind: fields[i], at: fields[i + 1], path: fields[i + 2] });
-  });
-  return found;
+  return (await worktreeLayout(repo, paths)).filter(({ kind }) => kind !== "file");
 }
 
 /** Why a Git command must not write these paths as individual files, or null.
  *  Checked right before each such command. A failed check is a reason too,
- *  so it never escapes a write. */
-export async function worktreePathProblem(repo, paths) {
+ *  so it never escapes a write. A file spelled differently on disk is the
+ *  path's own unless the index, or the untracked files, hold it by its name.
+ *  `anyName` skips that check, for a caller that asks about such a file. */
+export async function worktreePathProblem(repo, paths, { anyName = false } = {}) {
   try {
-    const [first] = await worktreeObstructions(repo, paths);
-    if (!first) return null;
-    return first.kind === "parent"
-      ? `The parent ${first.at} of ${first.path} is not a real folder. Review the path again.`
-      : `${first.path} is now a folder. Review the path again.`;
+    const layout = await worktreeLayout(repo, paths);
+    const first = layout.find(({ kind }) => kind !== "file");
+    if (first) {
+      return first.kind === "parent"
+        ? `The parent ${first.at} of ${first.path} is not a real folder. Review the path again.`
+        : `${first.path} is now a folder. Review the path again.`;
+    }
+    const renamed = anyName ? [] : layout.filter(({ path, at }) => path !== at).map(({ at }) => at);
+    const foreign = await firstListed(repo, ["--cached", "--others"], renamed, (path) => renamed.includes(path));
+    return foreign ? `${foreign} on disk is a different file of the same name. Move it away first.` : null;
   } catch (error) {
     return error?.message || "Could not check the selected paths.";
   }
+}
+
+/** The first path of `git ls-files <flags> -- <paths>` that passes the test. */
+async function firstListed(repo, flags, paths, test) {
+  let first = null;
+  await inPathGroups([...new Set(paths)], async (group) => {
+    if (first) return;
+    const found = await git(rootOf(repo), [...READ, LITERAL, "ls-files", ...flags, "-z", "--", ...group]);
+    if (found.code !== 0) throw new Error(gitMessage(found));
+    first = found.stdout.split("\0").find((path) => path && test(path)) ?? null;
+  });
+  return first;
+}
+
+/** The first ignored file that writing these paths would replace, or null:
+ *  at a path, in a folder of that name, or in place of a parent, however it
+ *  is spelled on disk. Git protects the ones that are not ignored, except
+ *  from a hard reset, whose dialog is about the rows that show them. */
+async function ignoredInTheWay(repo, paths) {
+  const places = (await worktreeLayout(repo, paths)).flatMap(({ path, kind, at }) => kind === "parent" ? [at] : [path, at]);
+  return firstListed(repo, ["--others", "--ignored", "--exclude-standard"], places, () => true);
+}
+
+/** The paths a command writes, from Git's own name listing. */
+async function listedPaths(repo, args) {
+  const result = await git(rootOf(repo), [...READ, ...args]);
+  if (result.code !== 0) throw new Error(gitMessage(result));
+  return [...new Set(result.stdout.split("\0").map((path) => path.replace(/^\n+/, "")).filter(Boolean))];
+}
+
+/** What moving from one commit to another would write: the files that differ
+ *  and that the target has. `range` is ["from", "to"] or ["from...to"], and no
+ *  "from" stands for an unborn branch. */
+export function pathsWritten(repo, range) {
+  if (!range[0]) return listedPaths(repo, ["ls-tree", "-r", "--full-tree", "--name-only", "-z", range[1]]);
+  return listedPaths(repo, ["diff", "--name-only", "--no-renames", "--no-relative", "--diff-filter=d", "-z", ...range, "--"]);
+}
+
+/** Why a command that checks these files out must not run, or null. Called
+ *  in the queue right before it. `paths` is a list or the promise of one, and
+ *  `what` starts the sentence. A failed check is a reason too. */
+export async function overwriteProblem(repo, paths, what) {
+  try {
+    const covered = await ignoredInTheWay(repo, await paths);
+    if (!covered) return null;
+    return `${what} would overwrite the ignored ${covered}. Move it away first.`;
+  } catch (error) {
+    return error?.message || "Could not check the files to write.";
+  }
+}
+
+/** Stashing restores the paths of these rows, and Git then deletes whatever
+ *  took their place, ignored files included. Only files of the rows, all of
+ *  which the stash saves, may be there. Returns the first other one. */
+export async function unsavedInTheWay(repo, rows) {
+  const selected = new Set(rows.flatMap((row) => [row.path, row.origPath].filter(Boolean)));
+  const restored = new Set(rows.filter((row) => !row.untracked).flatMap((row) => [row.path, row.origPath].filter(Boolean)));
+  const found = await worktreeObstructions(repo, [...restored]);
+  const parent = found.find(({ kind, at }) => kind === "parent" && !selected.has(at));
+  if (parent) return parent.at;
+  // A nested repository is listed as its folder, and no stash holds its files.
+  return firstListed(repo, ["--others"], found.filter(({ kind }) => kind === "folder").map(({ at }) => at),
+    (path) => path.endsWith("/") || !selected.has(path));
 }
 
 /** The current content digest of each path's working-copy file, by path:
@@ -1302,23 +1456,33 @@ export async function worktreePathProblem(repo, paths) {
  *  longer match — catching same-status edits the review token cannot see. */
 export async function worktreeState(repo, paths) {
   const root = rootOf(repo);
-  const list = [...new Set(paths)];
-  if (!list.every(validPath)) throw new Error("Invalid working-copy path.");
+  const all = [...new Set(paths)];
+  if (!all.every(validPath)) throw new Error("Invalid working-copy path.");
   const state = Object.create(null);
-  if (!list.length) return state;
   // Git supplies a POSIX shell on Windows as well. Paths are positional
   // arguments, never interpolated into the script. Distinguish a link's
   // target text from regular-file bytes, and a missing file from a read error.
-  const command = 'alias.gitstave-state=!f() { for p do '
+  // The files are hashed together, by one process for the whole group.
+  const command = 'alias.gitstave-state=!f() { for p do shift; '
     + 'if test -L "$p"; then link=$(readlink "./$p" && printf .) || exit 1; '
     + 'printf "link:"; printf %s "$link" | git hash-object --stdin || exit 1; '
-    + 'elif test -f "$p"; then if test -x "$p"; then printf "executable:"; fi; '
-    + 'git hash-object --no-filters -- "$p" || exit 1; '
-    + 'elif test -e "$p"; then exit 1; else printf "missing\\n"; fi; done; }; f';
-  const check = await git(root, ["-c", command, "gitstave-state", ...list]);
-  const hashes = check.stdout.trimEnd().split("\n");
-  if (check.code !== 0 || list.length !== hashes.length) throw new Error("Could not fingerprint the selected files.");
-  list.forEach((p, i) => { state[p] = hashes[i] === "missing" ? null : hashes[i]; });
+    + 'elif test -f "$p"; then set -- "$@" "$p"; if test -x "$p"; then echo executable:; else echo file; fi; '
+    + 'elif test -e "$p"; then exit 1; else echo missing; fi; done; '
+    + 'echo; test $# -eq 0 || git hash-object --no-filters -- "$@"; }; f';
+  await inPathGroups(all, async (list) => {
+    const check = await git(root, ["-c", command, "gitstave-state", ...list]);
+    const [kinds, hashes] = check.stdout.split("\n\n").map((part) => part.split("\n").filter(Boolean));
+    const files = kinds?.filter((kind) => kind === "file" || kind === "executable:").length;
+    if (check.code !== 0 || list.length !== kinds.length || hashes?.length !== files) {
+      throw new Error("Could not fingerprint the selected files.");
+    }
+    let next = 0;
+    list.forEach((p, i) => {
+      const kind = kinds[i];
+      state[p] = kind === "missing" ? null : kind === "file" ? hashes[next++]
+        : kind === "executable:" ? kind + hashes[next++] : kind;
+    });
+  });
   return state;
 }
 
@@ -1344,17 +1508,18 @@ export function ignoreRule(path) {
   return `/${rule}`;
 }
 
-class PathListError extends Error {}
+export class PathListError extends Error {}
 
-// Keep bulk staging to one index write even when the paths cannot fit in
-// a Windows command line. The path list uses the same grant as hunk files.
-async function stageCommitPaths(root, paths, current) {
-  const args = [...READ, LITERAL, "add", "-A"];
+/** Runs a Git command on these paths, or returns null once it is not current.
+ *  Paths that cannot fit in a Windows command line go through a file, so it
+ *  stays one index write. The list uses the same grant as hunk files. Only a
+ *  PathListError means that Git never started. */
+export async function gitWithPaths(root, args, paths, current) {
   const bytes = paths.reduce((size, path) => size + path.length * 4 + 3, 0);
   // Writing the index runs the post-index-change hook.
   const options = { timeout: HOOK_TIMEOUT_MS };
   if (bytes < 24_000) return current() ? git(root, [...args, "--", ...paths], options) : null;
-  if (!PATCH_DIR) throw new PathListError("The app home could not be resolved for the staging path list.");
+  if (!PATCH_DIR) throw new PathListError("The app home could not be resolved for the path list.");
   const name = `gitstave-paths-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   const file = `${PATCH_DIR}/${name}`;
   try {
@@ -1362,12 +1527,25 @@ async function stageCommitPaths(root, paths, current) {
       await mkdir(PATCH_DIR, { recursive: true });
       await writeFile(file, paths.join("\0") + "\0", "utf8");
     } catch (error) {
-      throw new PathListError(error?.message ?? "Could not write the staging path list.");
+      throw new PathListError(error?.message ?? "Could not write the path list.");
     }
     return current() ? await git(root, [...args, `--pathspec-from-file=${file}`, "--pathspec-file-nul"], options) : null;
   } finally {
     try { await unlink(file); } catch {}
   }
+}
+
+// Literal Git pathspecs still recurse into directories. True if a selected
+// path was replaced by a folder holding rows that are not selected.
+function folderInPlace(paths, rows) {
+  const targets = new Set(paths);
+  for (const { path } of rows) {
+    if (targets.has(path)) continue;
+    for (let slash = path.indexOf("/"); slash !== -1; slash = path.indexOf("/", slash + 1)) {
+      if (targets.has(path.slice(0, slash))) return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -1490,20 +1668,12 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
         if (rows.some(({ key }) => reviewed.unstagedRenames?.[key] !== renames[key])) {
           return writeResult(act, "stale", "A selected rename changed. Review the changes again.", before);
         }
-        // Literal Git pathspecs still recurse into directories. Refuse if
-        // a reviewed file was replaced by a folder with unreviewed changes.
-        const targets = new Set(paths);
-        for (const { path } of before.groups.unstaged) {
-          if (targets.has(path)) continue;
-          for (let slash = path.indexOf("/"); slash !== -1; slash = path.indexOf("/", slash + 1)) {
-            if (targets.has(path.slice(0, slash))) {
-              return writeResult(act, "stale", "A reviewed file is now a folder. Review the changes again.", before);
-            }
-          }
+        if (folderInPlace(paths, before.groups.unstaged)) {
+          return writeResult(act, "stale", "A reviewed file is now a folder. Review the changes again.", before);
         }
         let staged;
         try {
-          staged = await stageCommitPaths(root, paths, current);
+          staged = await gitWithPaths(root, [...READ, LITERAL, "add", "-A"], paths, current);
         } catch (error) {
           if (error instanceof PathListError) return writeResult(act, "git-error", error.message, await refresh(repo));
           return writeResult(act, "unknown",
@@ -1626,8 +1796,11 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
         if (problem) return writeResult(act, "stale", problem, before);
         if (!current()) return writeResult(act, "cancelled", "The selected worktree changed.", before);
         try {
-          results.push(await git(root, [...READ, LITERAL, "restore", "--worktree", "--", ...paths], { timeout: HOOK_TIMEOUT_MS }));
-        } catch {
+          const restored = await gitWithPaths(root, [...READ, LITERAL, "restore", "--worktree"], paths, current);
+          if (!restored) return writeResult(act, "cancelled", "The selected worktree changed.", before);
+          results.push(restored);
+        } catch (error) {
+          if (error instanceof PathListError) return writeResult(act, "git-error", error.message, before);
           return writeResult(act, "unknown", "The restore result is unknown. Git may still be running.", await refresh(repo));
         }
       }
@@ -1637,7 +1810,11 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
         if (problem) return writeResult(act, "stale", problem, await refresh(repo));
         if (!current()) return writeResult(act, "cancelled", "The selected worktree changed.", await refresh(repo));
         try {
-          results.push(await git(root, [...READ, LITERAL, "clean", "-f", "--", ...untracked]));
+          // Clean takes no path list from a file.
+          await inPathGroups(untracked, async (group) => {
+            if (results.some(({ code }) => code !== 0)) return;
+            results.push(await git(root, [...READ, LITERAL, "clean", "-f", "--", ...group], { timeout: HOOK_TIMEOUT_MS }));
+          });
         } catch {
           return writeResult(act, "unknown", "The discard result is unknown. Git may still be running.", await refresh(repo));
         }
@@ -1682,21 +1859,24 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
       }
     }
     if (!paths.length) return writeResult(act, "invalid", "No path to act on.", before);
+    if (folderInPlace(paths, before.entries.filter(({ group }) => group === "conflict" || (group === "staged") === (act === "unstage")))) {
+      return writeResult(act, "stale", "A reviewed file is now a folder. Review the changes again.", before);
+    }
 
     let args;
     if (act === "stage") {
       // -A also records deletions and picks up untracked files, but only
       // for the paths after --.
-      args = [...READ, LITERAL, "add", "-A", "--", ...paths];
+      args = [...READ, LITERAL, "add", "-A"];
     } else if (before.head === null) {
       // Before the first commit there is no HEAD to reset to. Removing the
       // index entries leaves the working files exactly as they are; -f also
       // allows the working copy to differ from what was staged.
-      args = [...READ, LITERAL, "rm", "--cached", "-q", "-f", "--", ...paths];
+      args = [...READ, LITERAL, "rm", "--cached", "-q", "-f"];
     } else {
       // Index only: reset never touches the working tree, and it also clears
       // unmerged entries and intent-to-add entries.
-      args = [...READ, LITERAL, "reset", "-q", "HEAD", "--", ...paths];
+      args = [...READ, LITERAL, "reset", "-q", "HEAD"];
     }
 
     if (!current()) {
@@ -1704,10 +1884,12 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
     }
     let result;
     try {
-      result = await git(root, args, { timeout: HOOK_TIMEOUT_MS });
-    } catch {
+      result = await gitWithPaths(root, args, paths, current);
+    } catch (error) {
+      if (error instanceof PathListError) return writeResult(act, "git-error", error.message, before);
       return writeResult(act, "unknown", `The ${act} result is unknown. Git may still be running.`, await refresh(repo));
     }
+    if (!result) return writeResult(act, "cancelled", "The worktree is no longer the selected one.", before);
     const changes = await refresh(repo);
     if (result.code === 0) return writeResult(act, "ok", "", changes);
     return writeResult(act, "git-error", gitMessage(result), changes, result.stderr);
@@ -1732,6 +1914,25 @@ function validRefName(name) {
     && !name.includes("..") && !name.includes("@{") && !name.endsWith("/")
     && !name.endsWith(".") && !name.endsWith(".lock") && !name.startsWith("/")
     && name.split("/").every((part) => part && !part.startsWith(".") && !part.endsWith(".lock"));
+}
+
+/** The files a commit action writes, for the check right before it. */
+async function actionPaths(repo, act, before, shas, plan) {
+  const [sha] = shas;
+  if (act === "merge" && before.head) return pathsWritten(repo, [`${before.head}...${sha}`]);
+  if (act === "cherry-pick" || act === "revert") {
+    const revert = act === "revert";
+    if (plan.mainline != null) {
+      const parent = `${sha}^${plan.mainline}`;
+      return pathsWritten(repo, revert ? [sha, parent] : [parent, sha]);
+    }
+    return listedPaths(repo, ["-c", "log.showRoot=true", "-c", "log.showSignature=false", "log", "--no-walk", "--format=", "--name-only",
+      "--no-renames", "--no-relative", `--diff-filter=${revert ? "a" : "d"}`, "-z", ...shas, "--"]);
+  }
+  const written = await pathsWritten(repo, [before.head, sha]);
+  // A hard reset also rewrites every tracked file that has a row.
+  const rows = act === "reset" ? before.entries.filter(({ untracked }) => !untracked) : [];
+  return [...new Set([...written, ...rows.flatMap(({ path, origPath }) => origPath ? [path, origPath] : [path])])];
 }
 
 const RESET_MODES = new Set(["soft", "mixed", "hard"]);
@@ -1902,7 +2103,7 @@ export async function writeCommitAction(repo, action, plan = {}, isCurrent, open
       args = act === "cherry-pick" ? ["cherry-pick", ...shas] : ["revert", "--no-edit", ...shas];
     } else if (act === "branch") args = ["branch", plan.name.trim(), sha];
     else if (act === "tag") args = ["tag", "--no-sign", plan.name.trim(), sha];
-    else if (act === "merge") args = ["merge", "--no-edit", sha];
+    else if (act === "merge") args = ["merge", "--no-edit", "--no-autostash", sha];
     else if (act === "reset") args = ["reset", `--${RESET_MODES.has(String(plan.mode)) ? plan.mode : "mixed"}`, sha];
     else if (act === "cherry-pick") {
       args = plan.mainline != null ? ["cherry-pick", "-m", String(plan.mainline), sha] : ["cherry-pick", sha];
@@ -1914,6 +2115,12 @@ export async function writeCommitAction(repo, action, plan = {}, isCurrent, open
         : ["revert", "--no-edit", sha];
     }
 
+    const hard = act === "reset" && plan.mode === "hard";
+    if (hard || ["merge", "cherry-pick", "checkout", "revert"].includes(act)) {
+      const label = { merge: "Merging", "cherry-pick": "Cherry-picking", checkout: "Checking out", revert: "Reverting" }[act] ?? "Resetting";
+      const problem = await overwriteProblem(repo, actionPaths(repo, act, before, multi ? shas : [sha], plan), label);
+      if (problem) return writeResult(act, "stale", problem, before);
+    }
     if (!current()) {
       return writeResult(act, "cancelled", "The worktree is no longer the selected one.", before);
     }
@@ -1962,20 +2169,23 @@ export async function writeCommitAction(repo, action, plan = {}, isCurrent, open
 // ---- restore one file --------------------------------------------------------
 
 // Capture the content as well as HEAD/index: another edit can leave the
-// status letters unchanged. Ignored files are absent from readChanges but
-// Git can still overwrite them when restoring a path tracked in an old tree.
+// status letters unchanged. A file on disk is dirty unless the index holds
+// exactly that path and it has no row: an ignored file has none, and on some
+// filesystems the file there is another path whose name differs in case.
+// Git hides edits of assume-unchanged and skip-worktree files (their tag is
+// not H), so those count as dirty too.
 export async function restoreFileState(repo, path, before = null) {
   if (!before) {
-    const problem = await worktreePathProblem(repo, [path]);
+    const problem = await worktreePathProblem(repo, [path], { anyName: true });
     if (problem) throw new Error(problem);
   }
   const changes = before ?? await readChanges(repo);
   const fingerprint = (await worktreeState(repo, [path]))[path];
   let dirty = changes.entries.some((entry) => entry.path === path);
   if (!dirty && fingerprint !== null) {
-    const ignored = await git(repo.root, [...READ, LITERAL, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", path]);
-    if (ignored.code !== 0) throw new Error(gitMessage(ignored));
-    dirty = ignored.stdout.split("\0").includes(path);
+    const held = await git(repo.root, [...READ, LITERAL, "ls-files", "--cached", "-v", "-z", "--", path]);
+    if (held.code !== 0) throw new Error(gitMessage(held));
+    dirty = !held.stdout.split("\0").includes("H " + path);
   }
   return { review: changes.review, fingerprint, dirty };
 }
@@ -2034,7 +2244,7 @@ export async function writeRestoreFile(repo, reviewed, sha, path, isCurrent, opt
     }
     let state;
     try {
-      const problem = await worktreePathProblem(repo, [path]);
+      const problem = await worktreePathProblem(repo, [path], { anyName: true });
       if (problem) return writeResult(act, "stale", problem, before);
       state = await restoreFileState(repo, path, before);
     }
@@ -2045,7 +2255,7 @@ export async function writeRestoreFile(repo, reviewed, sha, path, isCurrent, opt
     if (state.dirty && !opts.force) {
       return writeResult(act, "dirty", `${path} has local changes. Review it and restore with them overwritten.`, before);
     }
-    const problem = await worktreePathProblem(repo, [path]);
+    const problem = await worktreePathProblem(repo, [path], { anyName: true });
     if (problem) return writeResult(act, "stale", problem, before);
     if (!current()) {
       return writeResult(act, "cancelled", "The worktree is no longer the selected one.", before);
@@ -2122,7 +2332,7 @@ async function writeIgnores(repo, act, before, keys, current) {
     }
     else return writeResult(act, "git-error", gitMessage(check), before);
   }
-  let added = [];
+  const added = [];
   if (needed.length && !current()) {
     return writeResult(act, "cancelled", "The worktree is no longer the selected one.", before);
   }
@@ -2145,9 +2355,15 @@ async function writeIgnores(repo, act, before, keys, current) {
       + 'now=missing; if test -f "$file"; then now=$(git hash-object --no-filters -- "$file") || return 1; fi; '
       + 'if test -L "$file" || test "$old" != "$now"; then echo ".gitignore changed during the write" >&2; return 1; fi; '
       + 'mv -f "$lock" "$file"; }; f';
-    const write = await git(root, ["-c", command, "gitstave-ignore", ...needed.flatMap(item => [item.rule, item.nested ? "yes" : "no"])]);
-    if (write.code !== 0) return writeResult(act, "git-error", gitMessage(write), await refresh(repo));
-    added = write.stdout.trim().split(/\s+/).filter(Boolean).map(n => needed[Number(n) - 1].path);
+    const nested = new Map(needed.map((item) => [item.rule, item]));
+    let failed = null;
+    await inPathGroups([...nested.keys()], async (group) => {
+      if (failed) return;
+      const write = await git(root, ["-c", command, "gitstave-ignore", ...group.flatMap((rule) => [rule, nested.get(rule).nested ? "yes" : "no"])]);
+      if (write.code !== 0) failed = write;
+      else added.push(...write.stdout.trim().split(/\s+/).filter(Boolean).map((n) => nested.get(group[Number(n) - 1]).path));
+    });
+    if (failed) return writeResult(act, "git-error", gitMessage(failed), await refresh(repo));
   }
 
   // The verification: every rule just written must actually ignore its path.

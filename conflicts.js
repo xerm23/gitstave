@@ -171,7 +171,8 @@ async function conflictMarkers(repo, path) {
 }
 
 /** Writes only the reviewed path, and only while the workspace still owns it.
- *  File writes refuse obstructed parents and directory targets. Undo checks
+ *  File writes refuse obstructed parents, directory targets, and a file on
+ *  disk whose name differs in case and belongs to another path. Undo checks
  *  this before restoring index stages as well as before recreating the file.
  *  Whole-file replacements require the preview digest, and ask before
  *  overwriting content that differs from Git's generated file. Undo always

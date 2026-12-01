@@ -44,8 +44,11 @@ the menu or drawer and pick a file. You can also right-click a file in the
 drawer to restore its working copy from that commit. Gitstave asks before
 overwriting local changes.
 Restore, Discard and conflict file actions refuse a file path blocked by a
-parent file or link, or replaced by a folder. Stash save and Apply refuse to
-overwrite ignored files that the stash does not save.
+parent file or link, or replaced by a folder. Stash save and Apply, switching,
+checking out, merging, pulling, rebasing, cherry-picking, reverting and a hard
+reset refuse to overwrite ignored files, and name the one to move away first.
+Where the filesystem ignores case, a file counts whatever its spelling. Stage
+and Unstage refuse a file that became a folder with files you did not select.
 
 Ctrl-click commits to select several. Exactly two selections open a
 comparison in click order. Open the row menu on a selected commit to

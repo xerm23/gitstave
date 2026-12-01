@@ -6,7 +6,7 @@ mod's `herdr` import to a small host that runs `git` with `execFile`.
 From the repository root:
 
 ```sh
-node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs test/search.test.mjs test/commit-extras.test.js test/operations.test.js test/conflicts.test.mjs test/remote.test.js test/branches.test.mjs test/undo.test.mjs
+node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs test/search.test.mjs test/commit-extras.test.js test/operations.test.js test/conflicts.test.mjs test/unreviewed.test.mjs test/remote.test.js test/branches.test.mjs test/undo.test.mjs
 node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-refresh.test.js test/ui-cache.test.js test/ui-held.test.js test/ui-search.test.js test/ui-operations.test.js test/ui-commit.test.js test/ui-conflicts.test.js test/ui-remote.test.js test/ui-branches.test.js test/ui-agent-job.test.js test/ui-undo.test.js
 node --test test/diff-rows.test.mjs test/cache.test.mjs test/conflict-blocks.test.mjs
 node --test test/runtime-render.test.mjs
@@ -42,6 +42,11 @@ node --test test/runtime-render.test.mjs
   cover obstructed Discard paths, both names of a reviewed intent-to-add
   rename, a changed rename source, reference-transaction hooks on stashes, and
   ignored files in the way of a stash save or apply.
+- `unreviewed.test.mjs` checks that no write removes or overwrites a file nobody
+  reviewed: ignored files in the way of a stash, switch, checkout, merge, pull,
+  rebase, cherry-pick, revert or hard reset, names that differ only in case,
+  paths that became folders, and selections of 1,200 paths. The case tests
+  skip on a case-sensitive filesystem.
 - `operations.test.js` drives Continue, Skip and Abort with a failing inherited
   editor across merge, both rebase backends, cherry-pick, revert and am. It also
   covers later rebase conflicts, aborting during a replayed merge, empty picks

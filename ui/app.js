@@ -6392,6 +6392,7 @@ export default class Gitstave extends View {
     try { this.worktreeInput?.release(); } catch {}
     try { this.searchScroll.release(); } catch {}
     try { this.searchBranchScroll.release(); } catch {}
+    try { this.conflict.previewScroll.release(); } catch {}
     if (this.menuToken) setShared("gitstave.menu." + this.menuToken, null);
     this.writeQueues.clear();
     await this.messageAgent.close();

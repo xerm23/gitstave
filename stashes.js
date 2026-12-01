@@ -35,7 +35,7 @@ import { git, gitError, HOOK_TIMEOUT_MS, READ } from "./git.js";
 import { recordDroppedStash } from "./undo-record.js";
 import {
   commonQueueKey, gitQueueKey, enqueueGit, readChanges, staleReason, validPath,
-  inPathGroups, worktreeObstructions,
+  gitWithPaths, overwriteProblem, PathListError, pathsWritten, unsavedInTheWay,
   MAX_DIFF_LINES, MAX_DIFF_BYTES,
 } from "./changes.js";
 
@@ -95,35 +95,41 @@ export function stashRestriction(groups, entries) {
   return "";
 }
 
-// Stashing restores the selected paths, and Git then deletes whatever took
-// their place, ignored files included. Only a selected obstruction is saved.
-async function unsavedInTheWay(repo, selected) {
-  const found = await worktreeObstructions(repo, [...selected]);
-  const parent = found.find(({ kind, at }) => kind === "parent" && !selected.has(at));
-  if (parent) return parent.at;
-  let unsaved = null;
-  await inPathGroups(found.filter(({ kind }) => kind === "folder").map(({ at }) => at), async (folders) => {
-    const inside = await git(repo.root, [...READ, LITERAL, "ls-files", "--others", "-z", "--", ...folders]);
-    if (inside.code !== 0) throw new Error(gitError(inside));
-    unsaved ??= inside.stdout.split("\0").find((path) => path && !selected.has(path)) ?? null;
-  });
-  return unsaved;
+/** The refusal shared by every `stash push`, or null: what it would delete
+ *  without saving it. `rows` are all the rows the stash takes. Called in the
+ *  queue right before the command. */
+export async function stashProblem(repo, rows) {
+  try {
+    const blocked = await unsavedInTheWay(repo, rows);
+    return blocked && `Stashing would overwrite ${blocked}, which the stash does not save. Move it away first.`;
+  } catch (error) {
+    return error?.message || "Could not check the files to stash.";
+  }
 }
 
-// Git keeps untracked files it would overwrite, but not ignored ones: at a
-// path the stash writes, in a folder of that name, or in place of a parent.
-async function ignoredInTheWay(repo, oid) {
-  const names = await git(repo.root, [...READ, "diff", "--name-only", "--no-renames", "--diff-filter=d", "-z", `${oid}^1`, oid]);
-  if (names.code !== 0) throw new Error(gitError(names));
-  const paths = names.stdout.split("\0").filter(Boolean);
-  const parents = (await worktreeObstructions(repo, paths)).map(({ at }) => at);
-  let ignored = null;
-  await inPathGroups([...new Set([...paths, ...parents])], async (group) => {
-    const found = await git(repo.root, [...READ, LITERAL, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", ...group]);
-    if (found.code !== 0) throw new Error(gitError(found));
-    ignored ??= found.stdout.split("\0").find(Boolean) ?? null;
-  });
-  return ignored;
+// `git stash push` hands its pathspecs to other Git commands as arguments, so
+// a list in a file does not lift the command line's limit, and it fails after
+// saving the stash. A long list is shortened to the folders whose rows are
+// all selected: [] means the whole worktree, null that it is still too long.
+function stashPathspecs(entries, selected) {
+  const fits = (paths) => paths.reduce((size, path) => size + path.length + 20, 0) < 28_000;
+  if (fits([...selected])) return [...selected];
+  const mixed = new Set();
+  for (const path of entries.flatMap((e) => [e.path, e.origPath].filter(Boolean))) {
+    if (selected.has(path)) continue;
+    mixed.add("");
+    for (let slash = path.indexOf("/"); slash !== -1; slash = path.indexOf("/", slash + 1)) mixed.add(path.slice(0, slash));
+  }
+  if (!mixed.size) return [];
+  const short = new Set();
+  for (const path of selected) {
+    let at = path;
+    for (let slash = path.indexOf("/"); slash !== -1; slash = path.indexOf("/", slash + 1)) {
+      if (!mixed.has(path.slice(0, slash))) { at = path.slice(0, slash); break; }
+    }
+    short.add(at);
+  }
+  return fits([...short]) ? [...short] : null;
 }
 
 /**
@@ -181,7 +187,7 @@ export async function createStash(repo, reviewed, entries, message = "", isCurre
     if (![...selected].every(validPath)) return result(act, "invalid", "Invalid stash path.", before);
     const text = typeof message === "string" ? message : "";
     if (text.includes("\0")) return result(act, "invalid", "The stash message cannot contain NUL.", before);
-    const args = [...READ, LITERAL, "stash", "push"];
+    const args = ["stash", "push"];
     const includeUntracked = before.groups.unstaged.some(e => e.untracked && selected.has(e.path));
     if (includeUntracked) args.push("--include-untracked");
     if (text.trim()) args.push("-m", text);
@@ -190,22 +196,26 @@ export async function createStash(repo, reviewed, entries, message = "", isCurre
     // pathspec. Git can create the stash and then fail its cleanup in that
     // case. Use its staged-only or whole-worktree operation when equivalent.
     const missing = before.groups.staged.some(e => e.rename || e.code === "D");
-    if (!missing) args.push("--", ...selected);
-    else if (!before.groups.unstaged.some(e => selected.has(e.path))) args.push("--staged");
-    if (!current()) return result(act, "cancelled", "The worktree is no longer the selected one.", before);
-    const blocked = await unsavedInTheWay(repo, selected).catch((error) => error);
-    if (blocked instanceof Error) return result(act, "git-error", blocked.message, before);
-    if (blocked) {
-      return result(act, "stale", `Stashing would overwrite ${blocked}, which the stash does not save. Move it away first.`, before);
+    const paths = missing ? [] : stashPathspecs(before.entries, selected);
+    if (!paths) {
+      return result(act, "invalid", "Too many separate files for one stash. Select whole folders, or everything.", before);
     }
+    // A whole stash cleans with a magic pathspec, which must not be literal.
+    args.unshift(...READ, ...(paths.length ? [LITERAL] : []));
+    if (missing && !before.groups.unstaged.some(e => selected.has(e.path))) args.push("--staged");
+    if (!current()) return result(act, "cancelled", "The worktree is no longer the selected one.", before);
+    const blocked = await stashProblem(repo, targets);
+    if (blocked) return result(act, "stale", blocked, before);
     if (!current()) return result(act, "cancelled", "The worktree is no longer the selected one.", before);
     let push;
     try {
-      push = await git(root, args, { timeout: HOOK_TIMEOUT_MS });
-    } catch {
+      push = paths.length ? await gitWithPaths(root, args, paths, current) : await git(root, args, { timeout: HOOK_TIMEOUT_MS });
+    } catch (error) {
+      if (error instanceof PathListError) return result(act, "git-error", error.message, before);
       return result(act, "unknown", "The stash save result is unknown. Git may still be running.",
         await readChanges(repo).catch(() => null));
     }
+    if (!push) return result(act, "cancelled", "The worktree is no longer the selected one.", before);
     if (push.code !== 0) {
       return result(act, "git-error", gitError(push, "git stash failed"), await readChanges(repo).catch(() => null));
     }
@@ -372,11 +382,8 @@ export async function applyStash(repo, { oid, restoreIndex = false }, isCurrent)
     if (restoreIndex) args.push("--index");
     args.push(oid);
     if (!current()) return result(act, "cancelled", "The worktree is no longer the selected one.");
-    const covered = await ignoredInTheWay(repo, oid).catch((error) => error);
-    if (covered instanceof Error) return result(act, "git-error", covered.message);
-    if (covered) {
-      return result(act, "stale", `Applying this stash would overwrite the ignored ${covered}. Move it away first.`);
-    }
+    const covered = await overwriteProblem(repo, pathsWritten(repo, [`${oid}^1`, oid]), "Applying this stash");
+    if (covered) return result(act, "stale", covered);
     if (!current()) return result(act, "cancelled", "The worktree is no longer the selected one.");
     let applied;
     try {

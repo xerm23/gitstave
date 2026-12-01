@@ -519,3 +519,12 @@ test("a file picked during a reload stays picked, and reloads queue instead of r
   assert.equal(manual.selected, other);
   assert.equal(manual.preview.path, other);
 });
+
+test("closing releases the preview's scroll handle before it waits for the message agent", async (t) => {
+  const { ui, client } = await manualMode(t, divergent({ steps: 1 }));
+  let released = 0;
+  client.conflict.previewScroll.release = () => { released++; };
+  const closing = client.close(ui.host.cx);
+  assert.equal(released, 1);
+  await closing;
+});

@@ -3,7 +3,7 @@
 // queue, then release it before running Git. Pushes send the reviewed OID to
 // one ref. Publish sets tracking separately after rechecking the worktree.
 import { git, gitError, gitInC, HOOK_TIMEOUT_MS, READ, resolveRepo, samePath } from "./git.js";
-import { enqueueGit, gitQueueKey, readChanges, staleReason, writeChanges } from "./changes.js";
+import { enqueueGit, gitQueueKey, overwriteProblem, pathsWritten, readChanges, staleReason, writeChanges } from "./changes.js";
 import { beginUndoPush, observeUndoPush, recordHeadUndo, uncertainUndoPushes } from "./undo-record.js";
 
 const HEADS = "refs/heads/";
@@ -530,6 +530,9 @@ async function pull(repo, plan, config, current) {
   const args = rebase
     ? ["rebase", "--no-autostash", "--no-autosquash", "--no-update-refs", "--no-fork-point", tip]
     : ["merge", "--no-edit", "--no-autostash", "--no-squash", fastForward ? "--ff-only" : "--no-ff", tip];
+  const covered = await overwriteProblem(repo, pathsWritten(repo, rebase ? [repo.head, tip] : [`${repo.head}...${tip}`]), "Pulling");
+  if (covered) return reply("stale", covered, fresh);
+  if (!current()) return cancelled();
   let result;
   try {
     result = await git(repo.root, args, { timeout: HOOK_TIMEOUT_MS });
