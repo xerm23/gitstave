@@ -164,3 +164,81 @@ test("Reflog follows the worktree and clears its branch selection on a switch", 
   click("gc-reflog-reset");
   assert.equal(app.rowAsk, null);
 });
+
+// Holds the Git commands that match until release.
+function hold(bench, match) {
+  const exec = bench.exec;
+  let release, hit;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const reached = new Promise((resolve) => { hit = resolve; });
+  bench.exec = async (program, args, options) => {
+    if (match(args)) { hit(); await gate; }
+    return exec(program, args, options);
+  };
+  return { reached, release() { bench.exec = exec; release(); } };
+}
+
+const reflogRead = (args) => args.includes("reflog");
+
+test("the Reflog keeps its rows and selection while it is read again", async (t) => {
+  const { root, base, app, host, click, find, settle } = await fixture(t);
+  click("gc-tab-reflog");
+  await settle();
+  click("gc-reflog-row-0");
+  const { entries, selection } = app.reflog.state;
+  let held = hold(host.bench, reflogRead);
+  app.onShown(host.cx);
+  await held.reached;
+  try {
+    assert.match(text(find("gc-reflog-row-0")), /base/);
+    assert.doesNotMatch(text(find("gc-reflog")), /Reading reflog/);
+    assert.equal(app.reflog.state.selection, selection);
+  } finally { held.release(); }
+  await settle();
+  assert.equal(app.reflog.state.entries, entries);
+  assert.equal(app.reflog.state.selection, selection);
+
+  // A newer entry shifts the rows. The picked one stays picked, and the click
+  // of an older frame picks nothing else.
+  commit(root, "new tip", { files: { file: "new\n" } });
+  const old = app.render(host.cx);
+  held = hold(host.bench, reflogRead);
+  app.reflog.load(host.cx);
+  await held.reached;
+  try {
+    click("gc-reflog-reset");
+    assert.equal(app.rowAsk.hash, base);
+    app.dismissCommitDialog();
+  } finally { held.release(); }
+  await settle();
+  assert.match(text(find("gc-reflog-row-0")), /new tip/);
+  const picked = app.reflog.state.selection;
+  assert.ok(picked);
+  assert.equal(picked, app.reflog.state.entries[1]);
+  clickListItem(findNode(old, `gc-reflog-${app.ids.history}-${app.gen}-HEAD-0`), findNode(old, "gc-reflog-row-0"), host.cx);
+  assert.equal(app.reflog.state.selection, picked);
+
+  const exec = host.bench.exec;
+  host.bench.exec = (program, args, options) => reflogRead(args)
+    ? Promise.reject(new Error("reflog broke")) : exec(program, args, options);
+  app.reflog.load(host.cx);
+  await settle();
+  host.bench.exec = exec;
+  assert.match(text(find("gc-reflog-error")), /reflog broke/);
+  assert.match(text(find("gc-reflog-row-0")), /new tip/);
+});
+
+test("the window coming back keeps the Reflog's older page", async (t) => {
+  const { root, base, app, host, click, find, settle } = await fixture(t);
+  write(root, ".git/logs/HEAD", Array.from({ length: 103 }, (_, i) =>
+    `${base} ${base} Test <t@example.com> ${1700000000 + i} +0000\tmove ${i}\n`).join(""));
+  click("gc-tab-reflog");
+  await settle();
+  click("gc-reflog-older");
+  await settle();
+  assert.equal(app.reflog.state.offset, 100);
+  app.onShown(host.cx);
+  await settle();
+  assert.equal(app.reflog.state.offset, 100);
+  assert.ok(find("gc-reflog-row-0"));
+});

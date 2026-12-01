@@ -438,3 +438,16 @@ for (const [outcome, extra] of Object.entries({
 })) cases[`Agent result ${outcome}`] = view(["gc-agent-result"], agentCase("done", outcome, extra));
 
 cases["Agent result continued without new commits"] = view(["Review the current step"], agentCase("done", "continued"));
+cases["Conflict blocks while a newer index is read"] = view(["gc-conflict-block-0-ba", "Resolving "], (app, cx, h) => {
+  cases["Conflict blocks"].setup(app, cx, h);
+  Object.assign(app.conflict.manual, { changes: app.changes, review: { staged: "older" }, loading: true });
+  app.changes = { ...app.changes, conflictCount: 0 };
+});
+cases["Reflog rows after a failed refresh"] = view(["gc-reflog-error", "gc-reflog-row-0"], (app, cx, h) => {
+  cases["Reflog refs and rows"].setup(app, cx, h);
+  Object.assign(app.reflog.state, { loaded: true, error: "Could not read the reflog." });
+});
+cases["Branches popup while reading again"] = view(["gbr-actions", "runtime-rows-gbr-list", "Reading…"], (app) => {
+  branches(app);
+  app.branches.loading = true;
+}, { check: ["renderBranches"] });

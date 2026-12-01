@@ -11,23 +11,37 @@ export class Reflog {
   reset() {
     this.state = { ref: "HEAD", branches: [], entries: [], offset: 0, more: false };
     this.ask = null;
+    this.read = null;
   }
 
-  load(cx, ref = this.state.ref, offset = 0) {
+  // Reading the same page again keeps its rows, and the picked entry, until the
+  // new ones are there. Another ref or page is a list of its own.
+  load(cx, ref = this.state.ref, offset = ref === this.state.ref ? this.state.offset : 0) {
     const { app } = this;
     if (!app.readable()) return;
     const { repo, gen } = app;
     const root = repo.root;
-    const state = this.state = { ...this.state, ref, offset, entries: [], more: false,
-      loading: true, error: null, choosing: false, selection: null };
+    const { state: old } = this;
+    const again = old.loaded && old.ref === ref && old.offset === offset;
+    const state = again ? old : this.state = { ...old, ref, offset, entries: [], more: false,
+      error: null, choosing: false, selection: null, loaded: false };
+    const read = this.read = {};
+    state.loading = true;
     cx.notify();
     cx.spawn(async (cx) => {
       try {
         const [branches, page] = await Promise.all([reflogBranches(repo), readReflog(repo, ref, offset)]);
-        if (this.state !== state || !app.current(gen, root)) return;
-        Object.assign(state, page, { branches });
+        if (this.read !== read || !app.current(gen, root)) return;
+        // A click on an older frame compares the array it drew.
+        if (JSON.stringify(page.entries) === JSON.stringify(state.entries)) page.entries = state.entries;
+        else {
+          const { selection } = state;
+          const same = (entry) => ["hash", "time", "message"].every((key) => entry[key] === selection[key]);
+          state.selection = selection && (page.entries.find(same) ?? null);
+        }
+        Object.assign(state, page, { branches, loaded: true, error: null });
       } catch (error) {
-        if (this.state !== state || !app.current(gen, root)) return;
+        if (this.read !== read || !app.current(gen, root)) return;
         state.error = String(error?.message ?? error);
       }
       state.loading = false;

@@ -21,9 +21,10 @@ const stopped = (terminal, turn) => terminal.status === "error" ||
   (["done", "idle"].includes(terminal.status) && terminal.turn > turn);
 export const agentTurnEnded = stopped;
 const running = (terminal) => live(terminal) && ["working", "blocked"].includes(terminal.status);
-// A reused terminal can still show the error of the turn before this one.
+// A reused terminal can still show the error of the turn before this one,
+// until this job has seen it work.
 const ended = (job, terminal) => stopped(terminal, job.turn) &&
-  (terminal.status !== "error" || !job.reused || terminal.turn > job.turn);
+  (terminal.status !== "error" || !job.reused || job.worked || terminal.turn > job.turn);
 const active = (job) => ["starting", "working", "blocked"].includes(job?.state);
 const locked = (job) => job && (active(job) ||
   (job.state === "failed" && LOCKED_OUTCOMES.includes(job.outcome)));
@@ -405,7 +406,10 @@ export class AgentJob {
     }
     const state = terminal?.status === "blocked" ? "blocked"
       : (terminal?.status === "working" || busy) ? "working" : job.state;
-    if (state !== job.state && job.state !== "failed") save(key, { ...job, state }, job);
+    const worked = Boolean(job.worked || terminal?.status === "working");
+    if ((state !== job.state || worked !== Boolean(job.worked)) && job.state !== "failed") {
+      save(key, { ...job, state, worked }, job);
+    }
     const elapsed = app.view === "changes" ? Math.floor((Date.now() - job.started) / 1000) : null;
     const frame = [job.token, state, waiting, elapsed, terminal?.status, job.address, job.stop, job.error];
     if (!app.hidden() && JSON.stringify(this.lastFrame) !== JSON.stringify(frame)) {
@@ -420,7 +424,7 @@ export class AgentJob {
     const blocked = terminal.status === "blocked";
     if (save(key, { ...job, state: blocked ? "blocked" : "working", outcome: null, stop: null, error: null,
       reused: true, turn: blocked && terminal.turn === turn ? turn - 1 : turn,
-      evaluatedTurn: null, missing: null, dismissed: false }, job)) cx.notify();
+      worked: terminal.status === "working", evaluatedTurn: null, missing: null, dismissed: false }, job)) cx.notify();
   }
 
   // One partial list must not unlock a worktree an agent is working in.

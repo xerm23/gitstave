@@ -395,3 +395,127 @@ test("manual mode on a bare sequencer offers Leave", async (t) => {
   assert.equal(element(client, ui, "gc-conflict-workspace"), null);
   assert.equal(client.conflict.locked(), false);
 });
+
+// Holds the Git commands that match until release.
+function hold(bench, match) {
+  const exec = bench.exec;
+  let release, hit;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const reached = new Promise((resolve) => { hit = resolve; });
+  bench.exec = async (program, args, options) => {
+    if (match(args)) { hit(); await gate; }
+    return exec(program, args, options);
+  };
+  return { reached, release() { bench.exec = exec; release(); } };
+}
+
+async function manualMode(t, fixture) {
+  startOperation(fixture, "merge");
+  const ui = await harness(t, fixture.dir);
+  const client = await ui.open();
+  click(client, ui, "gc-conflict-start");
+  await ui.settled();
+  return { ui, client };
+}
+// The digest read behind a conflict preview.
+const digestRead = (args) => args.some((arg) => arg.includes("hash-object"));
+
+test("an idle reload keeps the preview object drawn and its buttons usable", async (t) => {
+  const { ui, client } = await manualMode(t, divergent());
+  const { preview } = client.conflict.manual;
+  assert.ok(preview.rows.length);
+  const scrolls = client.conflict.previewScroll?.calls.length;
+  const held = hold(ui.host.bench, digestRead);
+  await refresh(client, ui);
+  await held.reached;
+  try {
+    assert.equal(client.conflict.manual.preview, preview);
+    assert.ok(element(client, ui, "gc-conflict-block-0-ba"));
+    for (const id of ["side2", "side3", "mark"]) {
+      assert.equal(element(client, ui, `gc-conflict-${id}`).attrs.opacity, undefined, id);
+    }
+  } finally { held.release(); }
+  await ui.settled();
+  assert.equal(client.conflict.manual.preview, preview);
+  assert.equal(client.conflict.previewScroll.calls.length, scrolls);
+});
+
+test("the old preview stays drawn while a changed file is read, and cannot write to it", async (t) => {
+  const fixture = divergent();
+  const { ui, client } = await manualMode(t, fixture);
+  const { preview } = client.conflict.manual;
+  const edited = preview.text.replace("main\n", "edited main\n");
+  assert.notEqual(edited, preview.text);
+  write(fixture.dir, "one.txt", edited);
+  const held = hold(ui.host.bench, digestRead);
+  await refresh(client, ui);
+  await held.reached;
+  let tree;
+  try {
+    tree = client.render(ui.host.cx);
+    assert.equal(client.conflict.manual.preview, preview);
+    assert.ok(find(tree, "gc-conflict-block-0-a"));
+    // The whole-file write carries the digest that is drawn.
+    client.conflict.run("side2", ui.host.cx);
+    assert.equal(client.writing, true);
+  } finally { held.release(); }
+  await ui.settled();
+  // The block of the older frame is dropped.
+  clickListItem(find(tree, "gc-conflict-preview"), find(tree, "gc-conflict-block-0-a"), ui.host.cx);
+  await ui.settled();
+  assert.match(runGit(fixture.dir, ["status", "--short"]), /UU one.txt/);
+  assert.equal(client.conflict.ask, null);
+  assert.match(content(element(client, ui, "gc-conflict-preview")), /edited main/);
+});
+
+test("files, header and preview change in one step when the index moved", async (t) => {
+  const fixture = divergent({ steps: 2 });
+  startOperation(fixture, "rebase");
+  const ui = await harness(t, fixture.dir);
+  const client = await ui.open();
+  click(client, ui, "gc-conflict-start");
+  await ui.settled();
+  runGit(fixture.dir, ["checkout", "--theirs", "--", "one.txt"]);
+  runGit(fixture.dir, ["add", "one.txt"]);
+  const held = hold(ui.host.bench, (args) => args.includes("diff") && args.includes("--cached"));
+  await refresh(client, ui);
+  await held.reached;
+  try {
+    assert.equal(client.changes.conflictCount, 0);
+    assert.match(content(element(client, ui, "gc-conflict-workspace")), /Resolving rebase/);
+    assert.ok(element(client, ui, "gc-conflict-block-0-a"));
+    assert.equal(element(client, ui, "gc-conflict-continue"), null);
+    // Nothing drawn can act on the newer index.
+    for (const id of ["side2", "mark", "workspace-abort", "block-0-a"]) {
+      assert.equal(element(client, ui, `gc-conflict-${id}`)?.attrs.opacity, 0.45, id);
+    }
+  } finally { held.release(); }
+  await ui.settled();
+  assert.match(content(element(client, ui, "gc-conflict-workspace")), /Review staged result/);
+  assert.equal(element(client, ui, "gc-conflict-continue").attrs.opacity, undefined);
+  const { preview } = client.conflict.manual;
+  await refresh(client, ui);
+  await ui.settled();
+  assert.equal(client.conflict.manual.preview, preview);
+});
+
+test("a file picked during a reload stays picked, and reloads queue instead of restarting", async (t) => {
+  const { ui, client } = await manualMode(t, divergent({ steps: 2 }));
+  const { manual } = client.conflict;
+  const other = manual.list.find((file) => file.path !== manual.selected).path;
+  const held = hold(ui.host.bench, digestRead);
+  await refresh(client, ui);
+  await held.reached;
+  const { read } = manual;
+  try {
+    await refresh(client, ui);
+    await refresh(client, ui);
+    assert.equal(manual.read, read);
+    client.conflict.select(other, ui.host.cx);
+    assert.equal(manual.preview, null);
+  } finally { held.release(); }
+  await ui.settled();
+  assert.notEqual(manual.read, read);
+  assert.equal(manual.selected, other);
+  assert.equal(manual.preview.path, other);
+});

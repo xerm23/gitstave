@@ -73,6 +73,8 @@ node --test test/runtime-render.test.mjs
 - `ui-branches.test.js` drives the branch badge, search, History entry points,
   checkout and deletion confirmations, and the conflict lock through real Git.
   It verifies the Changes write lock during checkout and the popup's status text.
+  It also holds reads of the popup, the Stashes tab and the push destination to
+  check that their old content stays, and that every dialog ends with a switch.
 - `ui-held.test.js` draws every frame of a worktree, space or scope switch with delayed reads: the old graph stays until the new one has loaded, with its selection, drawer and scroll position. Also the eviction and sweep of saved graphs.
 - `ui-refresh.test.js` covers the refresh policy: event backoff, the 20 s Changes poll, tab entry, hidden windows, unhealthy and failed watches, and the rested wait before commit details.
 - `ui-file-actions.test.js` covers Changes selection, filtering, file menus,
@@ -259,13 +261,14 @@ Fixtures live in the system temp folder and are removed when each file ends.
   write locks, Fetch during manual resolution, Merge tool launching a terminal
   and refreshing through the watch, keyboard focus and background tabs, Leave
   (also on a bare sequencer), staged review, marker confirmation,
-  edited-file overwrite confirmation and Undo.
+  edited-file overwrite confirmation and Undo. It also covers what stays drawn
+  during a reload and that held rows cannot write to a changed file or index.
 - `ui-agent-job.test.js` uses real Git and replaces only the Herdr terminal
   calls. It covers agent discovery and selection, launch and tab fallback, an
   atomic claim across copies, live progress, all repository outcomes, status
   and restart recovery, reuse on Continue, Stop and Take over, explicit lock
   recovery, refusal of open or queued writes, prompts after a question or Stop,
-  sends to a done terminal, incomplete terminal lists, dismissed and dropped
+  sends to a done terminal, incomplete terminal lists, a reused terminal's error, dismissed and dropped
   records, and conflict lists too long for a shared array.
 - `conflict-blocks.test.mjs` covers sliced parsing, all four choices, CRLF and
   missing final newlines, diff3/zdiff3 base, and whole-file fallbacks.
@@ -292,7 +295,8 @@ Fixtures live in the system temp folder and are removed when each file ends.
   operations, live push destinations and unavailable remotes.
 - `ui-undo.test.js` drives the real Reflog and Undo controls against Git,
   including a named reflog, branch creation, reset, stale confirmation, and
-  the upstream notice when restoring a tracking branch.
+  the upstream notice when restoring a tracking branch. It also covers the rows,
+  selection and page that stay while the Reflog is read again.
 - `runtime-render.test.mjs` runs the real controller and native GPUI builders
   in an isolated Herdr check, with seeded snapshots, narrow and wide
   layouts, and both palettes. It checks every rendered overlay against the

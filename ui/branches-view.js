@@ -50,7 +50,8 @@ export function renderBranches(panel, t) {
     .on_mouse_down("right", (_e, cx) => cx.stop_propagation())
     .child(h_flex().flex_none().px(6).gap(6).items_center().text_size(10)
       .child(div().flex_1().font_semibold().text_color(t.foreground).child("Branches"))
-      .when(Boolean(panel.job), (e) => e.child(div().text_color(t.dim).child("Running…"))))
+      .when(Boolean(panel.job), (e) => e.child(div().text_color(t.dim).child("Running…")))
+      .when(panel.loading && Boolean(list) && !panel.job, (e) => e.child(div().text_color(t.dim).child("Reading…"))))
     .child(h_flex().id("gbr-search").h(26).flex_none().px(6).gap(5).items_center()
       .rounded(5).bg(t.input).border_1().border_color(t.border)
       .child(svg(icon("search")).size(11).flex_none().text_color(t.dim))
@@ -58,7 +59,7 @@ export function renderBranches(panel, t) {
         .text_size(11).text_color(t.foreground)))
     .when(Boolean(panel.error), (e) => e.child(div().id("gbr-error").px(6).text_size(10.5)
       .text_color(t.ansi1).child(panel.error)))
-    .when(panel.loading, (e) => e.child(div().px(6).text_size(10.5).text_color(t.dim).child("Reading branches…")))
+    .when(panel.loading && !list, (e) => e.child(div().px(6).text_size(10.5).text_color(t.dim).child("Reading branches…")))
     .when(rows.length > 0, (e) => e.child(v_virtual_list("gbr-list", rows.length, ROW, (i) => rows[i].key,
       ({ start, end }) => rows.slice(start, end).map((item) => branchRow(panel, item, t)))
       .on_item_click((key, cx) => {
@@ -87,7 +88,9 @@ export function branchBackdrop(panel) {
 function actionsFor(panel, { group, row }, t) {
   const { app } = panel;
   const busy = Boolean(panel.job || app.writing);
-  const act = (id, label, callback, opts = {}) => actionButton(`gbr-${id}`, label, callback, t,
+  // A button of an older frame does nothing once its row has been replaced.
+  const act = (id, label, callback, opts = {}) => actionButton(`gbr-${id}`, label,
+    (cx) => { if (panel.selected?.row === row) callback(cx); }, t,
     { ...compact, ...opts, disabled: !opts.navigation
       && (busy || opts.disabled || (!opts.fetch && app.worktreeLocked())) });
   const ask = (id, label, kind, opts) => act(id, label, (cx) => panel.openAsk(kind, row, cx), opts);

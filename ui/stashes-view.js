@@ -84,15 +84,15 @@ function fileRow(app, file, i, t) {
 }
 
 function fileList(app, t) {
-  const files = app.stashes.files ?? [];
+  const { selected } = app.stashes, files = app.stashes.files ?? [];
   return div().size_full().relative()
     .when(!files.length && !app.stashes.filesLoading, (e) => e.child(div().px(10).py(6).text_size(10.5).text_color(t.dim)
       .child("The stash saved no visible file changes.")))
-    .when(app.stashes.filesLoading, (e) => e.child(div().px(10).py(6).text_size(10.5).text_color(t.dim).child("Reading the stash's files…")))
+    .when(app.stashes.filesLoading && !files.length, (e) => e.child(div().px(10).py(6).text_size(10.5).text_color(t.dim).child("Reading the stash's files…")))
     .when(files.length > 0, (e) => e.child(v_virtual_list(app.ids.stashFiles, files.length, FILE_ROW, (i) => files[i]?.path ?? String(i),
       (range) => files.slice(range.start, range.end).map((file, k) => fileRow(app, file, range.start + k, t)))
       .track_scroll(app.stashFilesScroll)
-      .on_item_click((path, cx) => app.openStashFileDiff(cx, app.stashes.selected, files.find(f => f.path === path)))
+      .on_item_click((path, cx) => app.openStashFileDiff(cx, selected, files.find(f => f.path === path)))
       .absolute().inset_0().size_full()))
     .when(files.length > 0, (e) => e.child(Scrollbar.vertical(app.ids.stashFiles).viewport_from_layout().absolute().inset_0()));
 }
@@ -172,7 +172,7 @@ export function renderStashes(app, t, mono, cx) {
   if (s.error && !s.list?.length) {
     return v_flex().flex_1().min_h(0).child(emptyState("Can't read the stash stack", s.error, t, { glyph: "folder", error: true }));
   }
-  if (s.loading && !s.list?.length) {
+  if (s.loading && !s.list) {
     return v_flex().flex_1().min_h(0).child(emptyState("Reading the stash stack…", "Saved working directories appear newest first.", t, { glyph: "folder" }));
   }
   const list = s.list ?? [];

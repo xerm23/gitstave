@@ -595,6 +595,8 @@ export default class Gitstave extends View {
   // query, the one-shot commit options, the file-history view, and the dialogs.
   // None of it is persisted in the snapshot.
   resetViewLocalState() {
+    this.dismissAsks();
+    this.diffSelect = null; this.diffHover = null; this.diffDrag = null; this.diffButtonPress = null;
     this.reflog.reset();
     this.conflict.reset();
     this.agentJob.reset();
@@ -614,12 +616,7 @@ export default class Gitstave extends View {
     this.diffFindField.set_value("");
     this.diffFindFocused = false;
     this.diffOptions = { whitespace: false, context: 3, side: false };
-    this.restoreAsk = null;
-    this.dismissWorktreeAsk();
     this.fileHistory = null;
-    this.discardRowsAsk = null;
-    this.stashAsk = null;
-    this.dropAsk = null;
     this.stashes = freshStashes();
     this.stashesStale = false;
     if (this.menuToken) { setShared("gitstave.menu." + this.menuToken, null); this.menuToken = null; }
@@ -629,19 +626,37 @@ export default class Gitstave extends View {
     return !this.closed && this.gen === gen && Boolean(this.repo) && samePath(this.repo.root, root);
   }
 
-  resetLoads() {
+  // Every dialog and menu that holds a worktree's state. All of them go when the
+  // generation moves: what they captured is refused from then on, a read they
+  // wait for is dropped, and one left behind keeps the keyboard. The conflict
+  // prompt, its confirmation and the agent's are checked against their own
+  // record and go with their modules in `resetViewLocalState`.
+  dismissAsks() {
     this.branches.reset();
+    this.reflog.ask = null;
     this.rowMenu = null;
     this.rowMenuItem = null;
     this.commitMenu = null;
     this.recentCommitAsk = null;
     this.dismissCommitDialog();
+    this.discardAsk = null;
+    this.discardRowsAsk = null;
+    this.stashAsk = null;
+    this.dropAsk = null;
+    this.restoreAsk = null;
+    this.dismissWorktreeAsk();
+    this.operationAsk = null;
+    this.remoteAsk = null;
+    this.remoteOpen = false;
+    this.worktreesOpen = false;
+  }
+
+  resetLoads() {
+    this.dismissAsks();
     this.historyDrag = false;
     this.stashBusy = false; this.stashActionBusy = null; this.stashSeq++;
     this.historyBusy = false; this.historyAgain = false; this.historyAgainNow = false; this.historySeq++;
     this.changesBusy = false; this.changesAgain = false; this.changesAgainDirty = false; this.changesAgainNow = false; this.changesSeq++;
-    this.operationAsk = null;
-    this.remoteAsk = null;
     this.remoteRejected = null;
     this.remoteTracking = null;
     this.operationEmpty = false;
@@ -852,8 +867,8 @@ export default class Gitstave extends View {
       // history, changes or worktree read is spent on a stack that moved.
       stash: (cx) => this.watched("stash", () => this.queueStashes(cx)),
       config: (cx) => {
-        this.commitPushInfo = null;
-        if (this.commitShift || this.commitPushArmed || this.commitMenu) this.loadCommitPush(cx);
+        if (this.commitShift || this.commitPushArmed || this.commitMenu) this.loadCommitPush(cx, true);
+        else this.commitPushInfo = null;
       },
     });
   }
@@ -1872,10 +1887,11 @@ export default class Gitstave extends View {
     if (this.history.compareKey === key && this.history.compare) return;
     const gen = this.gen, root = repo.root;
     const seq = ++this.compareSeq;
+    // A retried read keeps its error on screen until it has answered.
+    if (this.history.compareKey !== key) this.history.compareError = null;
     this.history.compareKey = key;
     this.history.compare = null;
     this.history.compareLoading = true;
-    this.history.compareError = null;
     if (this.view === "history") cx.notify();
     cx.spawn(async (cx) => {
       try {
@@ -1883,6 +1899,7 @@ export default class Gitstave extends View {
         if (!this.current(gen, root) || this.compareSeq !== seq
           || this.history.pair?.from !== pair.from || this.history.pair?.to !== pair.to) return;
         this.history.compare = compare;
+        this.history.compareError = null;
         this.history.compareLoading = false;
         cx.notify();
       } catch (e) {
@@ -2004,9 +2021,9 @@ export default class Gitstave extends View {
     if (this.history.detailsKey === key && this.history.details) return;
     const gen = this.gen, root = repo.root;
     const seq = ++this.detailsSeq;
+    if (this.history.detailsKey !== key) this.history.detailsError = null;
     this.history.detailsKey = key;
     this.history.detailsLoading = true;
-    this.history.detailsError = null;
     if (this.history.details?.sha !== sha) this.history.details = null;
     if (this.view === "history") cx.notify();
     const started = Date.now();
@@ -2014,6 +2031,7 @@ export default class Gitstave extends View {
       const details = await commitDetails(repo, sha, this.history.parent);
       if (!this.current(gen, root) || this.detailsSeq !== seq || this.history.selected !== sha) return;
       this.history.details = details;
+      this.history.detailsError = null;
       this.history.parent = details.parent;
       this.history.detailsKey = `${details.sha}|${details.parent ?? ""}`;
       this.metrics.detailsRead = Date.now() - started;
@@ -3606,13 +3624,22 @@ export default class Gitstave extends View {
     this.commit(cx, shift);
   }
 
-  loadCommitPush(cx) {
-    const { repo, gen } = this, branch = this.changes.branch;
-    if (!repo || !this.validated || !branch || this.commitPushInfo?.branch === branch) return;
-    const state = this.commitPushInfo = { branch };
+  // A reread keeps the destination on screen until the new one is there. The
+  // commit checks it again in its queue, so a click before that can't go astray.
+  loadCommitPush(cx, again = false) {
+    const { repo, gen } = this, branch = this.changes.branch, old = this.commitPushInfo;
+    if (!repo || !this.validated || !branch) { if (again) this.commitPushInfo = null; return; }
+    if (old?.branch === branch && !again) return;
+    const state = this.commitPushInfo = { ...(old?.branch === branch ? old : null), branch };
     cx.spawn(async (cx) => {
-      try { state.data = await readCommitPush({ ...repo, branch }); }
-      catch (error) { state.error = String(error?.message ?? error); }
+      try {
+        const data = await readCommitPush({ ...repo, branch });
+        if (JSON.stringify(data) !== JSON.stringify(state.data)) state.data = data;
+        state.error = null;
+      } catch (error) {
+        state.data = undefined;
+        state.error = String(error?.message ?? error);
+      }
       if (this.commitPushInfo === state && this.current(gen, repo.root)
         && (this.commitMenu || this.commitShift || this.commitPushArmed)) cx.notify();
     });
@@ -3656,9 +3683,8 @@ export default class Gitstave extends View {
   toggleCommitMenu(cx) {
     if (this.commitMenu) { this.dismissCommitMenu(cx); return; }
     this.commitShift = this.commitPointer = false;
-    this.commitPushInfo = null;
     this.commitMenu = {};
-    this.loadCommitPush(cx);
+    this.loadCommitPush(cx, true);
     this.handle.focus();
     cx.notify();
   }
@@ -3907,8 +3933,8 @@ export default class Gitstave extends View {
     this.commitPushRetry = result.retry ?? null;
     const head = result.retry?.repo.head ?? this.changes.head;
     this.remoteRejected = result.rejected ? { ...result.rejected, gen, repo: { ...repo, head } } : null;
-    this.commitPushInfo = null;
-    if (this.commitShift || this.commitMenu || this.commitPushArmed) this.loadCommitPush(cx);
+    if (this.commitShift || this.commitMenu || this.commitPushArmed) this.loadCommitPush(cx, true);
+    else this.commitPushInfo = null;
     this.refreshChanges(cx, { refresh: true, quiet: true });
     cx.notify();
   }
@@ -5040,11 +5066,7 @@ export default class Gitstave extends View {
         const kept = prev.selected && list.some((e) => e.oid === prev.selected) ? prev.selected : null;
         // With nothing kept, the newest entry is the one the tab opens on.
         const selected = kept ?? (list.length ? list[0].oid : null);
-        this.stashes = {
-          ...prev, list, loaded: true, loading: false, error: null, selected,
-          files: null, filesLoading: false, diff: null, diffKey: null, diffLoading: false,
-        };
-        if (selected) this.loadStashFiles(cx, selected, { keep: false });
+        this.showStashes(cx, list, selected);
         cx.notify();
       } catch (e) {
         if (this.stashSeq === seq && this.current(gen, root)) {
@@ -5067,11 +5089,26 @@ export default class Gitstave extends View {
       ...this.stashes, selected: oid, files: null, filesLoading: false,
       diff: null, diffKey: null, diffLoading: false,
     };
-    this.loadStashFiles(cx, oid, { keep: false });
+    this.loadStashFiles(cx, oid);
     cx.notify();
   }
 
-  loadStashFiles(cx, oid, opts = {}) {
+  // A stash never changes under its object id, so the one that stays selected
+  // keeps its files and preview. Only what has not been read is read again.
+  showStashes(cx, list, selected) {
+    const prev = this.stashes, next = { ...prev, list, loaded: true, loading: false, error: null, selected };
+    if (selected && selected === prev.selected) {
+      this.stashes = next;
+      const { diff } = prev, file = diff && prev.files?.find((item) => item.path === diff.path);
+      if (!prev.files) this.loadStashFiles(cx, selected);
+      else if (file && (diff.loading || diff.failed)) this.openStashFileDiff(cx, selected, file, { force: true });
+      return;
+    }
+    this.stashes = { ...next, files: null, filesLoading: false, diff: null, diffKey: null, diffLoading: false };
+    if (selected) this.loadStashFiles(cx, selected);
+  }
+
+  loadStashFiles(cx, oid) {
     const repo = this.repo;
     if (!repo) return;
     const gen = this.gen, root = repo.root;
@@ -5083,7 +5120,7 @@ export default class Gitstave extends View {
         this.stashes = { ...this.stashes, files, filesLoading: false };
         // The preview follows the first changed file, saved untracked files
         // included, so selecting a stash reveals its diff right away.
-        if (!opts.keep || !this.stashes.diff) {
+        if (!this.stashes.diff) {
           const first = files[0];
           if (first) this.openStashFileDiff(cx, oid, first);
           else this.stashes = { ...this.stashes, diff: null, diffKey: null };
@@ -5098,18 +5135,20 @@ export default class Gitstave extends View {
     });
   }
 
-  openStashFileDiff(cx, oid, file) {
+  openStashFileDiff(cx, oid, file, opts = {}) {
     const repo = this.repo;
-    if (!repo || !file) return;
-    const key = `${oid}:${file.path}`;
-    if (this.stashes.diffKey === key && this.stashes.diff) return;
-    this.stashes = { ...this.stashes, diff: { key, path: file.path, untracked: file.untracked, rows: [], loading: true }, diffKey: key, diffLoading: true };
+    if (!repo || !file || this.stashes.selected !== oid) return;
+    const key = `${oid}:${file.path}`, old = this.stashes.diff;
+    if (this.stashes.diffKey === key && old && !opts.force) return;
+    // A retried read keeps its note until it has answered.
+    const note = old?.key === key ? old.note : undefined;
+    this.stashes = { ...this.stashes, diff: { note, key, path: file.path, untracked: file.untracked, rows: [], loading: true }, diffKey: key, diffLoading: true };
     const gen = this.gen, root = repo.root;
     cx.notify();
     cx.spawn(async (cx) => {
       try {
         const raw = await stashFileDiff(repo, oid, file);
-        if (!this.current(gen, root) || this.stashes.diffKey !== key) return;
+        if (!this.current(gen, root) || this.stashes.diffKey !== key || !this.stashes.diff?.loading) return;
         const rows = raw.kind === "text" ? parseDiffRows(raw.text) : [];
         this.stashes = {
           ...this.stashes,
@@ -5120,9 +5159,9 @@ export default class Gitstave extends View {
         try { this.stashDiffScroll.scroll_to_item(0); } catch {}
         cx.notify();
       } catch (e) {
-        if (this.current(gen, root) && this.stashes.diffKey === key) {
+        if (this.current(gen, root) && this.stashes.diffKey === key && this.stashes.diff?.loading) {
           this.stashes = { ...this.stashes, diffLoading: false,
-            diff: { key, path: file.path, untracked: file.untracked, rows: [], note: String(e?.message ?? e), loading: false } };
+            diff: { key, path: file.path, untracked: file.untracked, rows: [], note: String(e?.message ?? e), loading: false, failed: true } };
           cx.notify();
         }
       }
@@ -5220,9 +5259,7 @@ export default class Gitstave extends View {
   applyStashList(cx, list) {
     const prev = this.stashes;
     const selected = prev.selected && list.some((e) => e.oid === prev.selected) ? prev.selected : null;
-    this.stashes = { ...prev, list, loaded: true, loading: false, error: null, selected,
-      files: null, filesLoading: false, diff: null, diffKey: null, diffLoading: false };
-    if (selected) this.loadStashFiles(cx, selected, { keep: false });
+    this.showStashes(cx, list, selected);
   }
 
   // ---- file history -----------------------------------------------------

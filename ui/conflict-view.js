@@ -88,7 +88,7 @@ function codePreview(app, t, mono) {
   const renderRow = (row) => {
     if (row.block) {
       return h_flex().h(24).items_center().px(5).bg(t.raised)
-        .child(button(`block-${row.index}-${row.choice}`, blockLabels[row.choice], null, t, { disabled: app.writing }));
+        .child(button(`block-${row.index}-${row.choice}`, blockLabels[row.choice], null, t, { disabled: app.writing || workspace.outdated() }));
     }
     if (row.side) {
       const title = row.side === "base" ? "Base" : row.side === "a" ? `A · ${sides[0]}` : `B · ${sides[1]}`;
@@ -102,21 +102,23 @@ function codePreview(app, t, mono) {
     ({ start, end }) => rows.slice(start, end).map(renderRow))
     .on_item_click((key, cx) => {
       const row = rows[Number(key)];
-      if (!row?.block || workspace.manual?.preview !== preview) return;
+      if (!row?.block || workspace.manual?.preview !== preview || workspace.outdated()) return;
       workspace.run("block", cx, { path: preview.path, text: preview.text, block: row.block, choice: row.choice });
-    }).flex_1().min_h(0);
+    }).track_scroll(workspace.previewScroll).flex_1().min_h(0);
 }
 
 export function conflictView(app, t, mono) {
   const workspace = app.conflict, manual = workspace.manual;
   if (!manual) return v_flex().flex_1().child(note("Loading conflict workspace…", t));
-  const op = app.changes.operation;
-  const remaining = app.changes.conflictCount;
-  const staged = app.changes.groups.staged;
+  // The header belongs to the files below it, not to a newer read of Changes.
+  const shown = manual.changes ?? app.changes;
+  const op = shown.operation;
+  const remaining = shown.conflictCount;
+  const staged = shown.groups.staged;
   const file = workspace.selectedFile();
   const sides = workspace.sideNames();
   const isStaged = !remaining && staged.some((entry) => entry.path === manual.selected);
-  const blocked = app.writing || manual.loading;
+  const blocked = app.writing || Boolean(manual.loading && !manual.changes) || workspace.outdated();
   const worktreeReviewed = manual.preview?.path === file?.path && manual.preview && "digest" in manual.preview;
   const overwrites = { disabled: blocked || !worktreeReviewed };
   const total = manual.paths.length, done = Math.max(0, total - remaining);
@@ -152,7 +154,9 @@ export function conflictView(app, t, mono) {
               .child(div().min_w(0).truncate().child(item.path))
               .when(item.submodule, (row) => row.child(note("Submodule", t)))
               .when(item.undo && !item.submodule, (row) => row.child(note("Undo", t)))))
-          .on_item_click((path, cx) => workspace.select(path, cx)).flex_1().min_h(0))))
+          .on_item_click((path, cx) => {
+            if (workspace.manual === manual && manual.list === files) workspace.select(path, cx);
+          }).flex_1().min_h(0))))
       .child(v_flex().flex_1().min_w(0).min_h(0)
         .child(h_flex().flex_none().px(6).py(4).gap(4).items_center().flex_wrap()
           .when(Boolean(manual.selected), (e) => e.child(div().min_w(0).truncate().child(manual.selected)))

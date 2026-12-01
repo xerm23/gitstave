@@ -928,3 +928,35 @@ test("the progress of 5,000 conflicts is counted once per read of Changes", asyn
   assert.match(content(ui.at(app, "gc-agent-card")), /1 of 5000 files resolved/);
   assert.equal(reads, 4999);
 });
+
+test("a reused terminal's error ends the job once it has been seen working, also without a new turn", async (t) => {
+  const { dir } = merge({ steps: 2 });
+  const ui = harness(t, dir), app = await ui.open();
+  await ui.start(app);
+  await ui.finish(app, "error");
+  const terminal = ui.b.terminals[0];
+  terminal.status = "idle";
+  // The send is answered before the agent shows any status of its own.
+  ui.b.hc = async () => success({ started: true, turn: terminal.turn });
+  ui.click(app, "gc-agent-retry");
+  await ui.settled();
+  assert.equal(ui.job().reused, true);
+  // The error of the turn before, shown again before the agent works.
+  terminal.status = "error";
+  await ui.tick(app);
+  assert.equal(ui.job().state, "starting");
+  terminal.status = "working";
+  await ui.tick(app);
+  assert.equal(ui.job().state, "working");
+  terminal.status = "error";
+  await ui.tick(app);
+  assert.equal(ui.job().state, "failed");
+  assert.equal(ui.job().outcome, "remaining");
+  // Followed again after that, in the same turn.
+  terminal.status = "working";
+  await ui.tick(app);
+  assert.equal(ui.job().state, "working");
+  terminal.status = "error";
+  await ui.tick(app);
+  assert.equal(ui.job().outcome, "remaining");
+});

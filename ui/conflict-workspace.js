@@ -1,5 +1,6 @@
 // Owns the prompt and workspace for the current worktree. The shared record
 // is claimed in one script turn, before painting the prompt in its owner.
+import { VirtualListScrollHandle } from "gpui-base";
 import { panes, run, shared, setShared } from "herdr";
 import { changeDiff } from "../changes.js";
 import { readConflicts, conflictSideNames, readConflictDigest, readConflictPreview, startConflictPreview, writeConflict } from "../conflicts.js";
@@ -13,6 +14,8 @@ import { languageOf, tokenizeLine } from "./syntax.js";
 
 const promptKey = "gitstave.prompted";
 export const conflictLockReason = "Finish resolving conflicts in Changes.";
+const READ_LIMIT_MS = 180_000;
+const nextTurn = (cx) => new Promise((resolve) => cx.timer.after(1, resolve));
 const blockChoices = ["a", "b", "ab", "ba"];
 const records = () => shared(promptKey) ?? {};
 const pathKey = (value) => {
@@ -68,6 +71,7 @@ function workingAgent(root, worktrees) {
 export class ConflictWorkspace {
   constructor(app) {
     this.app = app;
+    this.previewScroll = VirtualListScrollHandle.new();
     this.reset();
   }
 
@@ -158,12 +162,11 @@ export class ConflictWorkspace {
     if (paths.length && this.manual.step !== step) {
       this.manual.step = step;
       this.manual.paths = record?.paths ?? paths;
-      this.manual.selected = null;
       this.ask = null;
     } else if (record?.step === step) {
       this.manual.paths = record.paths;
     }
-    if (dirty || this.manual.review?.staged !== c.review.staged || this.manual.loadedStep !== step) this.load(cx);
+    if (dirty || this.manual.loadedStaged !== c.review.staged || this.manual.loadedStep !== step) this.load(cx);
   }
 
   showing() {
@@ -250,106 +253,158 @@ export class ConflictWorkspace {
     cx.notify();
   }
 
+  // Files, sides and preview are read aside and swapped in together, so the
+  // screen keeps what it showed, and a write the state it was drawn from, until
+  // then. One read runs at a time: in a storm of events the next one waits.
   load(cx) {
     const { app, manual } = this;
     const { repo, gen, changes } = app, root = repo.root;
-    const read = {};
+    if (manual.read?.gen === gen && manual.read.busy && Date.now() - manual.read.started < READ_LIMIT_MS) {
+      manual.again = true;
+      return;
+    }
+    const read = { gen, started: Date.now(), busy: true };
+    const { review } = changes, step = stepKey(changes), paths = manual.paths;
     manual.loading = true;
+    manual.again = false;
     manual.read = read;
-    manual.review = changes.review;
-    manual.loadedStep = stepKey(changes);
+    manual.loadedStaged = review.staged;
+    manual.loadedStep = step;
     cx.spawn(async (cx) => {
+      const current = () => this.manual === manual && manual.read === read && app.current(gen, root);
       try {
         const [files, sides] = await Promise.all([
-          readConflicts(repo, changes, manual.paths),
-          changes.conflictCount && (manual.namesStep !== manual.step || !manual.sides)
+          readConflicts(repo, changes, paths),
+          changes.conflictCount && (manual.namesStep !== step || !manual.sides)
             ? conflictSideNames(repo, changes) : manual.sides,
         ]);
-        if (!app.current(gen, root) || this.manual !== manual || manual.read !== read) return;
-        manual.files = new Map(files.map((file) => [file.path, file]));
-        manual.sides = app.stashConflict ? [sides?.[0], "Stashed changes"] : sides;
-        manual.namesStep = manual.step;
-        manual.error = null;
+        if (!current()) return;
         const staged = changes.groups.staged;
         const stagedPaths = new Set(staged.map(({ path }) => path));
-        manual.list = changes.conflictCount ? files : [...staged.map((entry) => ({ ...entry, resolved: true })),
-          ...files.filter((file) => !stagedPaths.has(file.path))];
-        manual.fileHeights = manual.list.map(() => 24);
-        const selected = manual.selected;
-        const next = !changes.conflictCount && staged.length
-          ? (staged.find((entry) => entry.path === selected) ?? staged[0]).path
-          : (files.find((entry) => entry.path === selected) ?? files.find((entry) => !entry.resolved) ?? files[0])?.path;
-        this.select(next, cx);
+        const next = {
+          changes, review, files: new Map(files.map((file) => [file.path, file])),
+          sides: app.stashConflict ? [sides?.[0], "Stashed changes"] : sides, namesStep: step,
+          list: changes.conflictCount ? files : [...staged.map((entry) => ({ ...entry, resolved: true })),
+            ...files.filter((file) => !stagedPaths.has(file.path))],
+        };
+        next.fileHeights = next.list.map(() => 24);
+        let selected, preview, error;
+        do {
+          // A new step starts at its own first file. A file picked while this
+          // was reading is the one to show.
+          selected = manual.selected;
+          const keep = manual.landedStep === step ? selected : null;
+          next.selected = !changes.conflictCount && staged.length
+            ? (staged.find((entry) => entry.path === keep) ?? staged[0]).path
+            : (files.find((entry) => entry.path === keep) ?? files.find((entry) => !entry.resolved) ?? files[0])?.path;
+          error = null;
+          try {
+            preview = await this.readPreview(next, next.selected, current, cx);
+          } catch (e) {
+            error = String(e?.message ?? e);
+            preview = manual.preview?.path === next.selected ? manual.preview : null;
+          }
+          if (!current()) return;
+        } while (manual.selected !== selected);
+        manual.previewTicket = null;
+        Object.assign(manual, next, { landedStep: step, error });
+        this.showPreview(preview);
       } catch (error) {
-        if (this.manual === manual && manual.read === read) {
+        if (current()) {
           manual.error = String(error?.message ?? error);
           manual.loadedStep = null;
         }
       } finally {
+        read.busy = false;
         if (this.manual === manual && manual.read === read) {
           manual.loading = false;
+          // The repository was opened again meanwhile: the next sync reloads.
+          if (!app.current(gen, root)) manual.loadedStep = null;
+          else if (manual.again) this.load(cx);
           cx.notify();
         }
       }
     });
   }
 
+  // Whether Changes has moved on from the drawn state. A write from it would
+  // be refused, and Continue would act on something that is not on screen.
+  outdated() {
+    const { manual } = this, { changes } = this.app;
+    return Boolean(manual?.changes && (manual.review?.staged !== changes.review?.staged || manual.landedStep !== stepKey(changes)));
+  }
+
   select(path, cx) {
     const { app, manual } = this;
-    if (!manual) return;
+    if (!manual?.list) return;
     const { repo, gen } = app;
     manual.selected = path;
-    manual.preview = null;
-    const review = !app.changes.conflictCount;
-    const file = review ? app.changes.groups.staged.find((entry) => entry.path === path)
-      : manual.files.get(path);
+    if (manual.preview?.path !== path) manual.preview = null;
     const ticket = {};
-    const operation = app.changes.operation;
     manual.previewTicket = ticket;
     cx.notify();
-    if (!file) return;
     cx.spawn(async (cx) => {
       const current = () => this.manual === manual && manual.previewTicket === ticket && app.current(gen, repo.root);
       if (!current()) return;
       try {
-        if (review) {
-          const diff = await changeDiff(repo, file);
-          if (current()) {
-            const rows = diff.text ? parseDiffRows(diff.text) : [];
-            manual.preview = { rows, heights: rows.map(() => 20), note: diff.note };
-            cx.notify();
-          }
-        } else {
-          const snapshot = await readConflictPreview(repo, file);
-          if (!current() || !snapshot) return;
-          const parse = startConflictPreview(snapshot.text), language = languageOf(path);
-          const turn = (cx) => {
-            if (!current()) return;
-            parseConflictSlice(parse, Date.now() + 4);
-            if (!parse.done) { cx.timer.after(1, turn); return; }
-            if (parse.unsupported) {
-              manual.preview = { path, digest: snapshot.digest, unsupported: true };
-              cx.notify();
-              return;
-            }
-            const incoming = operation ? null : parse.blocks[0]?.incoming?.slice(0, 64);
-            this.color(parse, path, snapshot.digest, language, incoming, current, cx);
-          };
-          turn(cx);
-        }
+        const preview = await this.readPreview(manual, path, current, cx);
+        if (!current()) return;
+        this.showPreview(preview);
       } catch (error) {
-        if (current()) { manual.error = String(error?.message ?? error); cx.notify(); }
+        if (!current()) return;
+        manual.error = String(error?.message ?? error);
       }
+      cx.notify();
     });
   }
 
-  color(parse, path, digest, language, incoming, current, cx) {
+  showPreview(preview) {
+    const { manual } = this;
+    manual.preview = preview ?? null;
+    if (manual.previewPath === preview?.path) return;
+    manual.previewPath = preview?.path;
+    try { this.previewScroll.scroll_to_item(0, "top"); } catch {}
+  }
+
+  // The preview of one file of a loaded state. Content that did not change
+  // gives back the object on screen.
+  async readPreview({ changes, files }, path, current, cx) {
+    const { repo } = this.app;
+    const held = () => this.manual.preview?.path === path ? this.manual.preview : null;
+    if (!changes.conflictCount) {
+      const file = changes.groups.staged.find((entry) => entry.path === path);
+      if (!file) return null;
+      const { text, note } = await changeDiff(repo, file);
+      if (!current()) return null;
+      const old = held();
+      if (old?.review && old.text === text && old.note === note) return old;
+      const rows = text ? parseDiffRows(text) : [];
+      return { path, review: true, text, rows, heights: rows.map(() => 20), note };
+    }
+    const file = files.get(path), snapshot = file && await readConflictPreview(repo, file);
+    if (!snapshot || !current()) return null;
+    const { digest, text } = snapshot, operation = Boolean(changes.operation);
+    const old = held();
+    if (old?.rows && !old.review && old.digest === digest && old.text === text && old.operation === operation) return old;
+    const parse = startConflictPreview(text), language = languageOf(path);
+    for (;;) {
+      parseConflictSlice(parse, Date.now() + 4);
+      if (parse.done) break;
+      await nextTurn(cx);
+      if (!current()) return null;
+    }
+    if (parse.unsupported) return old?.unsupported && old.digest === digest ? old : { path, digest, unsupported: true };
+    const incoming = operation ? null : parse.blocks[0]?.incoming?.slice(0, 64);
+    const { rows, heights } = await this.color(parse, language, current, cx);
+    return { path, digest, text: parse.text, rows, heights, incoming, operation };
+  }
+
+  async color(parse, language, current, cx) {
     const sides = ["a", "base", "b"];
     const rows = [], heights = [];
     const push = (row, height = 20) => { rows.push(row); heights.push(height); };
     let index = 0, side = 0, line = -1, state = null;
-    const turn = (cx) => {
-      if (!current()) return;
+    for (;;) {
       const deadline = Date.now() + 4;
       for (let i = 0; index < parse.blocks.length && i < 128 && Date.now() < deadline; i++) {
         const block = parse.blocks[index], name = sides[side], lines = block[name];
@@ -370,10 +425,9 @@ export class ConflictWorkspace {
           if (++side === sides.length) { side = 0; index++; }
         }
       }
-      if (index < parse.blocks.length) cx.timer.after(1, turn);
-      else { this.manual.preview = { path, digest, text: parse.text, rows, heights, incoming }; cx.notify(); }
-    };
-    turn(cx);
+      if (index >= parse.blocks.length || !current()) return { rows, heights };
+      await nextTurn(cx);
+    }
   }
 
   selectedFile() {
@@ -395,7 +449,7 @@ export class ConflictWorkspace {
     if (!review) return;
     if (!checked && (action === "side2" || action === "side3" || action === "delete" ||
       (action === "keep" && file.fileMode === "000000"))) {
-      if (manual.loading || manual.preview?.path !== file.path || !("digest" in manual.preview)) return;
+      if (manual.preview?.path !== file.path || !("digest" in manual.preview)) return;
       options = { digest: manual.preview.digest };
     }
     if (action === "tool") {

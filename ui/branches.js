@@ -38,6 +38,7 @@ export class Branches {
     this.open = false;
     this.loading = false;
     this.list = null;
+    this.stale = false;
     this.error = null;
     this.selected = null;
     this.rows = [];
@@ -72,28 +73,33 @@ export class Branches {
     this.read = null;
     this.loading = false;
     this.list = null;
+    this.error = null;
     this.rows = [];
     this.selected = null;
     this.app.handle.focus();
     cx.notify();
   }
 
+  // The list stays, and its rows usable, until the next one is there. A write
+  // carries the OIDs of the list it was picked from, so a moved ref is refused.
   load(cx) {
     const { repo, gen } = this.app;
     const request = this.read = {};
     this.loading = true;
-    this.error = null;
-    this.list = null;
-    this.selected = null;
-    this.filter();
     cx.notify();
     cx.spawn(async (cx) => {
       let list, error;
       try { list = await readBranches(repo); }
       catch (e) { error = String(e?.message ?? e); }
       if (this.read !== request || !this.app.current(gen, repo.root)) return;
-      Object.assign(this, { loading: false, list, error });
-      this.filter();
+      Object.assign(this, { loading: false, error });
+      if (list) {
+        const key = this.selected?.key;
+        this.list = list;
+        this.stale = false;
+        this.filter();
+        this.selected = this.rows.find((item) => item.row && item.key === key) ?? null;
+      }
       cx.notify();
       if (list && request.source) {
         const { name, sha, state } = request.source;
@@ -173,7 +179,7 @@ export class Branches {
     if (this.job) return;
     this.ask = null;
     this.app.handle.focus();
-    if (this.open && !this.list) this.load(cx);
+    if (this.open && (!this.list || this.stale)) this.load(cx);
     cx.notify();
   }
 
@@ -343,7 +349,7 @@ export class Branches {
       } else if (ask) {
         ask.error = result.message;
         ask.finished = ["unknown", "stale", "cancelled"].includes(result.code);
-        if (ask.finished && this.open) this.list = null;
+        if (ask.finished && this.open) this.stale = true;
       } else if (this.open) {
         this.error = result.message;
       }

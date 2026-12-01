@@ -60,12 +60,17 @@ export function renderReflog(app, t, mono) {
         return actionButton(`gc-reflog-ref-${i}`, refLabel(ref), null, t,
           { compact: true, active: ref === s.ref });
       })).on_item_click((ref, cx) => {
-        if (s === reflog.state && s.choosing && (ref === "HEAD" || s.branches.includes(ref))) reflog.load(cx, ref);
+        if (s === reflog.state && s.choosing && (ref === "HEAD" || s.branches.includes(ref))) {
+          s.choosing = false;
+          reflog.load(cx, ref);
+        }
       }).h(Math.min(168, (branches.length + 1) * 24)).w_full().bg(t.raised)))
     .when(Boolean(s.selection && app.narrow), (e) => e.child(div().px(8).text_size(10).text_color(t.muted)
       .child(timeLabel(s.selection.time))))
-    .when(s.loading || s.error || !s.entries.length, (e) => e.child(emptyState(
-      s.loading ? "Reading reflog…" : s.error ? "Could not read reflog" : "No reflog entries",
+    .when(Boolean(s.error) && entries.length > 0, (e) => e.child(div().id("gc-reflog-error").flex_none().px(8).py(4)
+      .text_size(10.5).text_color(t.ansi1).child(s.error)))
+    .when(!entries.length, (e) => e.child(emptyState(
+      s.error ? "Could not read reflog" : s.loaded ? "No reflog entries" : "Reading reflog…",
       s.error ?? "", t, { glyph: "graph", error: Boolean(s.error) })))
     .when(entries.length > 0, (e) => e.child(v_virtual_list(`gc-reflog-${app.ids.history}-${app.gen}-${s.ref}-${s.offset}`,
       entries.length, 32, (i) => String(i),

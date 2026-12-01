@@ -337,3 +337,188 @@ test("a rebase conflict opens the Changes conflict prompt, locks branch writes a
   await ui.settle();
   assert.equal(ui.calls.filter((args) => args.join(" ") === "fetch -- origin").length, before + 1);
 });
+
+// Holds the Git commands that match until release.
+function hold(bench, match) {
+  const exec = bench.exec;
+  let release, hit;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const reached = new Promise((resolve) => { hit = resolve; });
+  bench.exec = async (program, args, options) => {
+    if (match(args)) { hit(); await gate; }
+    return exec(program, args, options);
+  };
+  return { reached, release() { bench.exec = exec; release(); } };
+}
+
+test("the open popup keeps its rows and the picked branch while it is read again", async (t) => {
+  const ui = await fixture(t, (root) => { git(root, "branch", "other"); git(root, "branch", "spare"); });
+  await ui.popup();
+  ui.click("gbr-row-local-other");
+  const { list } = ui.app.branches;
+  const old = ui.app.render(ui.host.cx);
+  const held = hold(ui.host.bench, readList);
+  ui.app.branches.load(ui.host.cx);
+  await held.reached;
+  try {
+    assert.equal(ui.app.branches.list, list);
+    assert.ok(ui.element("gbr-row-local-spare"));
+    assert.ok(ui.element("gbr-checkout"));
+    assert.doesNotMatch(words(ui.element("gbranches")), /Reading branches/);
+  } finally { held.release(); }
+  await ui.settle();
+  assert.notEqual(ui.app.branches.list, list);
+  assert.equal(ui.app.branches.selected.key, "local:other");
+  assert.ok(ui.element("gbr-checkout"));
+  // A button of the frame before belongs to a row that is gone.
+  find(old, "gbr-delete").attrs.on_click({}, ui.host.cx);
+  assert.equal(ui.app.branches.ask, null);
+
+  // Held rows carry their own OID: a branch that moved meanwhile is refused.
+  const moved = git(ui.root, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "Moved");
+  git(ui.root, "update-ref", "refs/heads/other", moved);
+  ui.click("gbr-delete");
+  ui.click("gbr-ask-ok");
+  await ui.settle();
+  assert.equal(git(ui.root, "rev-parse", "refs/heads/other"), moved);
+  assert.ok(ui.app.branches.ask.error);
+  // The rows behind the refused dialog are still drawn.
+  assert.ok(ui.element("gbr-row-local-spare"));
+  ui.click("gbr-ask-cancel");
+  await ui.settle();
+  assert.equal(ui.app.branches.list.locals.find((row) => row.name === "other").sha, moved);
+
+  const { exec } = ui.host.bench;
+  ui.host.bench.exec = (program, args, options) => readList(args)
+    ? Promise.reject(new Error("refs broke")) : exec(program, args, options);
+  ui.app.branches.load(ui.host.cx);
+  await ui.settle();
+  assert.match(words(ui.element("gbr-error")), /refs broke/);
+  assert.ok(ui.element("gbr-row-local-spare"));
+});
+
+test("the Stashes tab keeps its files and diff while the stack is read again", async (t) => {
+  const ui = await fixture(t, (root) => {
+    write(root, "shared.txt", "stashed\n");
+    git(root, "stash", "push", "-m", "kept");
+  });
+  ui.app.setView("stashes", ui.host.cx);
+  await ui.settle();
+  const { files, diff } = ui.app.stashes;
+  assert.ok(files.length && diff.rows.length);
+  write(ui.root, "shared.txt", "newer\n");
+  git(ui.root, "stash", "push", "-m", "newer");
+  const held = hold(ui.host.bench, (args) => !args.includes("stash"));
+  ui.app.refreshStashes(ui.host.cx, { quiet: true });
+  try {
+    const deadline = Date.now() + 20000;
+    while (ui.app.stashes.list.length < 2 && Date.now() < deadline) await delay(20);
+    assert.equal(ui.app.stashes.list.length, 2);
+    assert.equal(ui.app.stashes.files, files);
+    assert.equal(ui.app.stashes.diff, diff);
+  } finally { held.release(); }
+  await ui.settle();
+  assert.equal(ui.app.stashes.diff, diff);
+  assert.equal(ui.app.stashes.list[1].oid, ui.app.stashes.selected);
+
+  // An empty stack is content too.
+  git(ui.root, "stash", "clear");
+  ui.app.refreshStashes(ui.host.cx);
+  await ui.settle();
+  const again = hold(ui.host.bench, (args) => args.includes("stash"));
+  ui.app.refreshStashes(ui.host.cx);
+  await again.reached;
+  try { assert.match(words(ui.app.render(ui.host.cx)), /No stashes/); }
+  finally { again.release(); }
+  await ui.settle();
+});
+
+test("a config change keeps the push destination drawn until it is read again", async (t) => {
+  const ui = await fixture(t, remoteFixture);
+  ui.app.setView("changes", ui.host.cx);
+  await ui.settle();
+  ui.app.toggleCommitMenu(ui.host.cx);
+  await ui.settle();
+  const info = ui.app.commitPushInfo, { data } = info;
+  assert.equal(data.branch, "main");
+  const held = hold(ui.host.bench, (args) => args.includes("config"));
+  for (const watch of ui.host.bench.watches) watch.emit([`${ui.root}/.git/config`]);
+  try {
+    const deadline = Date.now() + 20000;
+    while (ui.app.commitPushInfo === info && Date.now() < deadline) await delay(5);
+    assert.notEqual(ui.app.commitPushInfo, info);
+    assert.equal(ui.app.commitPushInfo.data, data);
+  } finally { held.release(); }
+  await ui.settle();
+  assert.equal(ui.app.commitPushInfo.data, data);
+});
+
+test("every dialog and menu goes with the worktree it was opened for", async (t) => {
+  const ui = await fixture(t, (root) => {
+    const sibling = temp("gitstave-ui-branches-sibling-");
+    git(root, "worktree", "add", "-b", "sibling", sibling);
+    return { sibling };
+  });
+  const { app } = ui, { cx } = ui.host;
+  const open = () => {
+    const at = { gen: app.gen, root: ui.root };
+    app.discardAsk = { path: "shared.txt", lines: [1], patch: "x" };
+    for (const key of ["discardRowsAsk", "stashAsk", "dropAsk", "restoreAsk", "worktreeAsk", "operationAsk", "remoteAsk",
+      "rowAsk", "recentCommitAsk", "commitMenu", "rowMenu"]) app[key] = { ...at };
+    app.worktreesOpen = app.remoteOpen = app.branches.open = true;
+    app.branches.ask = { ...at };
+    app.reflog.ask = { ...at, busy: true };
+  };
+  const left = () => [
+    ...Object.keys(app).filter((key) => /(Ask|Menu|Open)$/.test(key) && app[key]),
+    ...["branches", "reflog", "conflict", "agentJob"].filter((key) => app[key].ask || app[key].open === true),
+  ];
+  open();
+  app.diffSelect = { start: 0, end: 1 };
+  app.selectWorktree(ui.paths.sibling, cx);
+  assert.deepEqual(left(), []);
+  assert.equal(app.diffSelect, null);
+  await ui.settle();
+  open();
+  app.openPath(cx, ui.root);
+  assert.deepEqual(left(), []);
+  await ui.settle();
+  // Opening the same folder again drops the reads a dialog waits for.
+  open();
+  app.openPath(cx, app.repo.root);
+  assert.deepEqual(left(), []);
+  await ui.settle();
+  app.inputFocused = false;
+  app.keyDown({ key: "3", keystroke: "ctrl-3", modifiers: {} , stop_propagation() {} }, { ...cx, stop_propagation() {} });
+  assert.equal(app.view, "stashes");
+  await ui.settle();
+});
+
+test("a commit or comparison that failed to load keeps its error while it is read again", async (t) => {
+  let tip;
+  const ui = await fixture(t, (root) => { tip = commit(root, "Tip", { files: { "shared.txt": "tip\n" } }); });
+  const { app, host } = ui, { exec } = host.bench;
+  const broken = () => { host.bench.exec = () => Promise.reject(new Error("objects broke")); };
+  for (const [open, read] of [
+    [() => app.selectCommit(tip, host.cx), () => app.scheduleDetails(host.cx, true)],
+    [() => {
+      app.history.selected = tip;
+      app.history.pair = { from: ui.base, to: tip };
+      app.openComparison(host.cx);
+    }, () => app.loadComparison(host.cx)],
+  ]) {
+    broken();
+    open();
+    await ui.settle();
+    assert.match(words(app.render(host.cx)), /objects broke/);
+    host.bench.exec = exec;
+    const held = hold(host.bench, () => true);
+    app.lastMessage = null;
+    read();
+    await held.reached;
+    try { assert.match(words(app.render(host.cx)), /objects broke/); }
+    finally { held.release(); }
+    await ui.settle();
+    assert.doesNotMatch(words(app.render(host.cx)), /objects broke/);
+  }
+});
