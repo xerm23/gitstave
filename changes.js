@@ -120,6 +120,9 @@
 //   cherry-pick or a revert takes every commit in one git command, in the
 //   order given: the caller passes cherry-picks oldest first and reverts
 //   newest first, and a list holding a merge is refused as invalid.
+// - Commit, amend, merge, reset and rebase journal the before and after refs
+//   for ref-only Undo. Merge and rebase can keep a pending record across
+//   Continue or Skip when Gitstave started the operation.
 // - writeDiffLines stages, unstages or discards the picked rows of one file's
 //   displayed diff, through `git apply` with a patch rebuilt to carry only
 //   those rows. It rides the same queue and the same review token, and refuses
@@ -159,6 +162,7 @@
 //   bytes and line endings, skipping paths already ignored, and reporting
 //   paths a nested ignore file keeps visible after the write.
 import { git, HOOK_TIMEOUT_MS } from "./git.js";
+import { prepareInteractiveUndo, recordHeadUndo, recordInteractiveUndo, recordOperationUndo } from "./undo-record.js";
 import { appHome, readTextFile } from "herdr";
 // Hunk patches and large Commit all path lists reach Git as files since
 // Herdr's exec takes no stdin. The host grants one write root for them,
@@ -1160,12 +1164,14 @@ export async function writeOperation(repo, reviewed, action, isCurrent) {
     } catch {
       const changes = await refresh(repo);
       if (changes && !changes.conflictCount && (reset ? !changes.bisect : !changes.operation)) {
+        if (!reset) await recordOperationUndo(repo, before, changes, action, true);
         return writeResult(action, "ok", "", changes);
       }
       return writeResult(action, "unknown",
         `The ${action} result is unknown. Git may still be running — check the repository before trying again.`, changes);
     }
     const changes = await refresh(repo);
+    if (!reset) await recordOperationUndo(repo, before, changes, action, result.code === 0);
     if (changes?.conflictCount && (!before.conflictCount || operationKey(before.operation) !== operationKey(changes.operation))) {
       return writeResult(action, "conflict", gitMessage(result), changes, result.stderr);
     }
@@ -1401,6 +1407,7 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
         // no caller retries it by itself.
         const changes = await refresh(repo);
         if (changes && (changes.head ?? null) !== (before.head ?? null)) {
+          await recordHeadUndo(repo, amend ? "amend" : "commit", before, changes);
           return writeResult(act, "ok", amend ? "Amended HEAD." : "", changes);
         }
         return writeResult(act, "unknown",
@@ -1409,7 +1416,10 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
           changes);
       }
       const changes = await refresh(repo);
-      if (commit.code === 0) return writeResult(act, "ok", amend ? "Amended HEAD." : "", changes);
+      if (commit.code === 0) {
+        await recordHeadUndo(repo, amend ? "amend" : "commit", before, changes);
+        return writeResult(act, "ok", amend ? "Amended HEAD." : "", changes);
+      }
       return writeResult(act, "commit-failed", gitMessage(commit) + (!changes || changes.stagedCount ? stagedMessage : ""), changes, commit.stderr);
     }
 
@@ -1679,8 +1689,10 @@ export async function writeCommitAction(repo, action, plan = {}, isCurrent, open
       }
       const ancestry = await git(root, [...READ, "merge-base", "--is-ancestor", sha, before.head]);
       if (ancestry.code !== 0) return writeResult(act, "stale", "The rebase base is no longer an ancestor.", before);
+      const undo = await prepareInteractiveUndo(repo, before, sha);
       if (!current()) return writeResult(act, "cancelled", "The rebase dialog is no longer current.", before);
       await openRebase();
+      recordInteractiveUndo(repo, undo);
       return writeResult(act, "ok", "Interactive rebase requested in a new terminal tab.", null);
     }
 
@@ -1758,12 +1770,14 @@ export async function writeCommitAction(repo, action, plan = {}, isCurrent, open
       const done = Boolean(!multi && changes && changes.conflictCount === 0 && (
         (act === "merge" || act === "cherry-pick" || act === "revert") ? moved
         : (act === "checkout" || act === "reset") ? head === sha && moved : false));
+      if (act === "merge" || act === "reset") await recordHeadUndo(repo, act, before, changes, done);
       if (done) return writeResult(act, "ok", "", changes);
       return writeResult(act, "unknown",
         `The ${act} result is unknown. Git may still be running — check the repository before trying again.`,
         changes);
     }
     const changes = await refresh(repo);
+    if (act === "merge" || act === "reset") await recordHeadUndo(repo, act, before, changes, result.code === 0);
     if (result.code === 0) return writeResult(act, "ok", "", changes);
     const message = gitMessage(result);
     // A merge, cherry-pick or revert that stops on conflicts leaves its state

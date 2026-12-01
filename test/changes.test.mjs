@@ -20,6 +20,7 @@ const modDir = dirname(here);
 const harness = mkdtempSync(join(tmpdir(), "gc-changes-harness-"));
 writeFileSync(join(harness, "package.json"), '{"type":"module"}\n');
 cpSync(join(modDir, "changes.js"), join(harness, "changes.js"));
+cpSync(join(modDir, "undo-record.js"), join(harness, "undo-record.js"));
 // changes.js resolves its patch directory from the app home at load time,
 // so the harness directory stands in for it before the module imports.
 globalThis.__gcAppHome = harness;

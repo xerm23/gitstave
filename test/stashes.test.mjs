@@ -22,6 +22,7 @@ const modDir = dirname(here);
 const harness = mkdtempSync(join(tmpdir(), "gc-stashes-harness-"));
 writeFileSync(join(harness, "package.json"), '{"type":"module"}\n');
 cpSync(join(modDir, "changes.js"), join(harness, "changes.js"));
+cpSync(join(modDir, "undo-record.js"), join(harness, "undo-record.js"));
 cpSync(join(modDir, "stashes.js"), join(harness, "stashes.js"));
 globalThis.__gcAppHome = harness;
 writeFileSync(join(harness, "git.js"), `

@@ -9,7 +9,8 @@
 // Writes serialize across linked worktrees as well as coordinating with each
 // worktree's own write queue: a stash mutation first takes the shared
 // (common-directory) queue, then the active worktree's, so it cannot interleave
-// with a stage or commit racing in either place.
+// with a stage or commit racing in either place. A successful drop records
+// the removed object and remaining stack for ref-only Undo.
 //
 // Shapes
 //
@@ -26,6 +27,7 @@
 //
 // Write results follow changes.js: { ok, action, code, message, changes }.
 import { git, gitError, READ } from "./git.js";
+import { recordDroppedStash } from "./undo-record.js";
 import {
   commonQueueKey, gitQueueKey, enqueueGit, readChanges, staleReason, validPath,
   MAX_DIFF_LINES, MAX_DIFF_BYTES,
@@ -354,6 +356,7 @@ export async function dropStash(repo, { index, oid, stack }, isCurrent) {
   return enqueueStash(repo, async () => {
     if (!current()) return result(act, "cancelled", "The worktree is no longer the selected one.");
     if (!objectId(oid)) return result(act, "invalid", "Invalid stash identity.");
+    const before = await readChanges(repo).catch(() => null);
     const fresh = await listStashes(repo);
     const at = fresh.list.find((entry) => entry.index === index);
     if (!at || at.oid !== oid || (stack && (fresh.list.length !== stack.length
@@ -366,6 +369,10 @@ export async function dropStash(repo, { index, oid, stack }, isCurrent) {
     const next = await listStashes(repo);
     if (dropped.code !== 0) {
       return result(act, "git-error", gitError(dropped, "git stash drop failed"), null, { list: next.list });
+    }
+    const remaining = fresh.list.filter((entry) => entry.index !== index);
+    if (before && remaining.length === next.list.length && remaining.every((entry, i) => entry.oid === next.list[i].oid)) {
+      recordDroppedStash(repo, before, at, next.list);
     }
     return result(act, "ok", "Dropped the stash.", null, { list: next.list });
   });

@@ -23,6 +23,7 @@ process.env.GIT_EDITOR = "true";
 const harness = mkdtempSync(join(tmpdir(), "gc-token-harness-"));
 writeFileSync(join(harness, "package.json"), '{"type":"module"}\n');
 cpSync(join(modDir, "changes.js"), join(harness, "changes.js"));
+cpSync(join(modDir, "undo-record.js"), join(harness, "undo-record.js"));
 globalThis.__gcAppHome = harness;
 // A git.js that counts the processes the module starts.
 globalThis.__gitCalls = [];

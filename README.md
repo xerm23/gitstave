@@ -53,6 +53,20 @@ Click the branch badge to open Branches. Search local branches, remote-tracking 
 - Rename or delete branches, set or unset an upstream, fast-forward a branch that is free in all worktrees, or rebase the current branch onto a selected branch. Rebases that stop on conflicts open the Changes conflict workspace. Deleting an unmerged branch takes a second confirmation.
 - Create lightweight, annotated or signed tags, push them to a selected remote, or delete them locally or on a remote. Add, edit, rename or remove remotes, and fetch a remote with optional pruning. Deleting a branch or tag on a remote requires confirmation that names the remote.
 
+## Undo and Reflog
+
+Use **Undo?** in the footer to review the latest recoverable Gitstave action
+in this worktree during the current session. You can undo a commit, amend,
+merge, reset, rebase, local branch deletion, or stash drop. Undo restores
+commit and branch refs while preserving the current index and working files. Uncommitted changes lost to a hard reset
+cannot be recovered. Undo refuses a moved ref or changed stash stack.
+It also refuses a rewind of published commits or when publication cannot be
+verified. Use the reviewed **Force push** action for remote history changes.
+
+Undo restores a dropped stash by its original object ID at the top of the
+stack. The **Reflog** tab (Ctrl+4) shows recent HEAD or local branch activity.
+Select an entry to create a branch at that commit or open the reset dialog.
+
 ## Git operations
 
 The bar at the top of Local Changes shows an active merge, rebase, cherry-pick, revert, or mail patch application. It shows progress for a rebase or mail patch series and explains when continuing an edit stop will amend the current commit. Stage resolutions before clicking **Continue**. Gitstave asks before continuing with leftover conflict markers or binary resolutions it could not check. Use **Skip** where Git supports it, including when a cherry-pick or mail patch has nothing left to commit. Gitstave asks before skipping a step with local changes and before aborting an operation.

@@ -21,6 +21,7 @@ const modDir = dirname(here);
 const harness = mkdtempSync(join(tmpdir(), "gc-actions-harness-"));
 writeFileSync(join(harness, "package.json"), '{"type":"module"}\n');
 cpSync(join(modDir, "changes.js"), join(harness, "changes.js"));
+cpSync(join(modDir, "undo-record.js"), join(harness, "undo-record.js"));
 globalThis.__gcAppHome = harness;
 writeFileSync(join(harness, "git.js"), `
 import { execFile } from "node:child_process";

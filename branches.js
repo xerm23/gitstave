@@ -37,6 +37,7 @@
 import { git, gitError, READ, HOOK_TIMEOUT_MS, listWorktrees, resolveRepo, samePath } from "./git.js";
 import { readHead, refName } from "./history.js";
 import { gitQueueKey, commonQueueKey, enqueueGit, readChanges, staleReason } from "./changes.js";
+import { beginUndoPush, recordDeletedBranch, recordHeadUndo } from "./undo-record.js";
 import { fetchRemote, pushRemoteRef, readRemotes, remoteTracking } from "./remote.js";
 
 const objectId = (s) => typeof s === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(s) && !/^0+$/.test(s);
@@ -332,19 +333,21 @@ export async function writeBranch(repo, action, plan = {}, isCurrent) {
     }
     // The branch must still be where the popup saw it; a moved branch would
     // rename, delete or fast-forward the wrong tip.
-    if (act !== "rebase" && plan.sha != null) {
-      const at = await refAt(root, `refs/heads/${name}`);
-      if (at !== plan.sha) {
-        return result("branch", "stale", `${name} moved since the popup was opened. Open it again.`, before);
-      }
+    const deleting = act === "delete" || act === "force-delete";
+    const ref = `refs/heads/${name}`;
+    const at = deleting || (act !== "rebase" && plan.sha != null) ? await refAt(root, ref) : null;
+    if ((deleting && !at) || (act !== "rebase" && plan.sha != null && at !== plan.sha)) {
+      return result("branch", "stale", `${name} moved since the popup was opened. Open it again.`, before);
     }
+    let onto = null;
     if (act === "rebase") {
       const { ontoRef } = plan;
       if (!branchRef(ontoRef)) return result("branch", "invalid", "Choose a branch to rebase onto.", before);
       if (ontoRef === `refs/heads/${before.branch}`) {
         return result("branch", "invalid", "Choose a different branch to rebase onto.", before);
       }
-      if (plan.ontoSha != null && (await refAt(root, ontoRef)) !== plan.ontoSha) {
+      onto = await refAt(root, ontoRef);
+      if (!onto || (plan.ontoSha != null && onto !== plan.ontoSha)) {
         return result("branch", "stale", "The branch to rebase onto moved. Open the popup again.", before);
       }
     }
@@ -380,7 +383,7 @@ export async function writeBranch(repo, action, plan = {}, isCurrent) {
     else if (act === "unset-upstream") args = ["branch", "--unset-upstream", name];
     else if (act === "fast-forward") args = ["fetch", "--no-tags", "--no-prune", "--no-auto-maintenance",
       "--no-write-fetch-head", "--recurse-submodules=no", ".", `${plan.sourceSha ?? plan.source}:refs/heads/${name}`];
-    else args = ["-c", "rebase.updateRefs=false", "rebase", "--no-autostash", "--", plan.ontoSha ?? plan.ontoRef];
+    else args = ["-c", "rebase.updateRefs=false", "rebase", "--no-autostash", "--", onto];
 
     let outcome;
     try {
@@ -389,6 +392,7 @@ export async function writeBranch(repo, action, plan = {}, isCurrent) {
       outcome = await git(root, args, { timeout: HOOK_TIMEOUT_MS });
     } catch {
       const changes = await refresh(repo);
+      if (act === "rebase") await recordHeadUndo(repo, "rebase", before, changes, false, onto);
       // What cannot be shown to have landed stays unknown: a branch ref
       // write cannot be told from HEAD at all, and a rebase cut mid-hook
       // proves nothing either way.
@@ -396,7 +400,11 @@ export async function writeBranch(repo, action, plan = {}, isCurrent) {
         `The ${act} result is unknown. Git may still be running — check the repository before trying again.`, changes);
     }
     const changes = await refresh(repo);
-    if (outcome.code === 0) return result("branch", "ok", "", repo.bare ? null : changes);
+    if (act === "rebase") await recordHeadUndo(repo, "rebase", before, changes, outcome.code === 0, onto);
+    if (outcome.code === 0) {
+      if (deleting) recordDeletedBranch(repo, before, ref, at);
+      return result("branch", "ok", "", repo.bare ? null : changes);
+    }
     const message = gitError(outcome, `git ${act} failed`);
     // A rebase that stops on conflicts leaves its operation state behind:
     // report that shape so the Changes bar picks it up.
@@ -496,10 +504,16 @@ async function writeNetworkRef(repo, kind, action, plan, current) {
       const tracking = (await remoteTracking(repo))(localRef);
       if (tracking?.remote !== remote || tracking.ref !== ref) return changed(kind);
     }
-    return { remote, ref, urls: target.pushUrls };
+    return { remote, ref, urls: target.pushUrls, endPush: deleting ? null : beginUndoPush(repo) };
   });
   if (prepared.code) return prepared;
-  return pushRemoteRef(repo, prepared, deleting ? null : oid, deleting ? oid : null, current);
+  let pushed;
+  try {
+    pushed = await pushRemoteRef(repo, prepared, deleting ? null : oid, deleting ? oid : null, current);
+    return pushed;
+  } finally {
+    if (pushed?.code !== "unknown") prepared.endPush?.();
+  }
 }
 
 /** Configure a remote or run a reviewed fetch/deletion using remote.js. */

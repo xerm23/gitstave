@@ -26,6 +26,9 @@ import {
   putChanges, putHistory, putWorktrees, rememberRepo, rememberedRepo, sharedHistory, sharedHistoryFor, sweepStorage,
 } from "./cache.js";
 import { actionButton, branchBadge, chip, emptyState, metricText, tab } from "./chrome.js";
+import { renderReflog, undoButton, undoDialog } from "./reflog-view.js";
+import { Reflog } from "./reflog.js";
+import { undoRecord } from "../undo-record.js";
 import { laneColor } from "./lanes.js";
 import { renderHistory } from "./history-view.js";
 import { heldView } from "./held.js";
@@ -295,6 +298,7 @@ export default class Gitstave extends View {
     }
     this.drafts = new Map();
     this.view = props()?.view === "changes" ? "changes" : "history";
+    this.reflog = new Reflog(this);
     this.scope = "all";
     this.gen = 0;
     this.closed = false;
@@ -552,6 +556,7 @@ export default class Gitstave extends View {
   // query, the one-shot commit options, the file-history view, and the dialogs.
   // None of it is persisted in the snapshot.
   resetViewLocalState() {
+    this.reflog.reset();
     this.conflict.reset();
     this.agentJob.reset();
     this.filesQuery = "";
@@ -779,6 +784,7 @@ export default class Gitstave extends View {
     }
     if (!same || !this.watch.started) this.startWatches(cx);
     this.loadActive(cx, { refresh: true, initial: !same || opts.initial || opts.worktree, validate: Boolean(opts.worktree) });
+    if (this.view === "reflog") this.reflog.load(cx);
     cx.notify();
   }
 
@@ -949,7 +955,7 @@ export default class Gitstave extends View {
     if (now - this.lastPoll < POLL_MS) return;
     if (this.view === "changes") cx.spawn(async (cx) => this.refreshChanges(cx, { refresh: true, quiet: true, dirty: true }));
     else if (this.watch.healthy && !this.watchRestarted) { this.lastPoll = now; return this.pollWorktrees(cx); }
-    else this.readTab(cx);
+    else if (this.view !== "reflog") this.readTab(cx);
     this.lastPoll = now; this.watchRestarted = false;
     if (this.view !== "history") this.pollWorktrees(cx);
   }
@@ -960,7 +966,8 @@ export default class Gitstave extends View {
 
   // Reads the showing tab, quietly once it has loaded.
   readTab(cx) {
-    if (this.view === "stashes") this.refreshStashes(cx, { quiet: this.stashes.loaded });
+    if (this.view === "reflog") this.reflog.load(cx);
+    else if (this.view === "stashes") this.refreshStashes(cx, { quiet: this.stashes.loaded });
     else if (this.view === "history") cx.spawn(async (cx) => this.refreshHistory(cx, { refresh: true, quiet: this.history.loaded }));
     else cx.spawn(async (cx) => this.refreshChanges(cx, { refresh: true, initial: !this.changes.loaded, quiet: this.changes.loaded, dirty: true }));
   }
@@ -2314,6 +2321,21 @@ export default class Gitstave extends View {
     this.rowAsk = null;
   }
 
+  openRefAction(kind, target, cx) {
+    const { hash, short, subject, gen, root, head, branch } = target;
+    if (this.worktreeLocked() || !this.current(gen, root)) return;
+    const base = { kind, hash, short, subject, gen, root, head, branch, error: null, busy: false, conflicted: false };
+    if (kind === "reset") {
+      this.rowAsk = { ...base, mode: "mixed", hardAsk: false };
+    } else {
+      this.rowInput = InputState.new({ placeholder: kind === "branch" ? "Branch name" : "Tag name" });
+      this.rowInput.on("submit", (_e, eventCx) => this.commitAskExec(eventCx));
+      this.rowAsk = { ...base, name: "" };
+      try { this.rowInput.focus(); } catch {}
+    }
+    cx.notify();
+  }
+
   menuAction(id, cx) {
     if (CONFLICT_LOCKED_ACTIONS.has(id) && this.worktreeLocked()) return;
     const m = this.rowMenu;
@@ -2338,6 +2360,7 @@ export default class Gitstave extends View {
       cx.notify();
       return;
     }
+    if (id === "branch" || id === "tag" || id === "reset") return this.openRefAction(id, m, cx);
     const base = {
       kind: id, hash: m.hash, short: m.short, subject: m.subject,
       gen: m.gen, root: m.root, head: m.head, branch: m.branch,
@@ -2369,12 +2392,7 @@ export default class Gitstave extends View {
       cx.notify();
       return;
     }
-    if (id === "branch" || id === "tag") {
-      this.rowInput = InputState.new({ placeholder: id === "branch" ? "Branch name" : "Tag name" });
-      this.rowInput.on("submit", (_e, eventCx) => this.commitAskExec(eventCx));
-      this.rowAsk = { ...base, name: "" };
-      try { this.rowInput.focus(); } catch {}
-    } else if (id === "merge") {
+    if (id === "merge") {
       this.rowAsk = { ...base, sources: m.sources, source: m.sources[0] ?? null };
     } else if (id === "rebase") {
       if (!m.canRebase || !this.canLaunchTerminal()) { cx.notify(); return; }
@@ -2391,8 +2409,6 @@ export default class Gitstave extends View {
           cx.notify();
         }
       });
-    } else if (id === "reset") {
-      this.rowAsk = { ...base, mode: "mixed", hardAsk: false };
     } else {
       // cherry / checkout / revert; a merge commit asks for its mainline.
       this.rowAsk = { ...base, mainline: null, parentsInfo: m.parents.map((sha) => ({ sha, short: shortSha(sha) })) };
@@ -2466,7 +2482,7 @@ export default class Gitstave extends View {
     const prior = this.writeQueues.get(root) ?? Promise.resolve();
     const current = () => this.canWriteWorktree(gen, root) && this.rowAsk === ask;
     const openRebase = () => run("terminal.open", {
-      place: "tab", folder: root, argv: ["git", "rebase", "-i", "--rebase-merges", ask.hash],
+      place: "tab", folder: root, argv: ["git", "rebase", "-i", "--rebase-merges", "--no-update-refs", ask.hash],
     });
     const task = prior.catch(() => {}).then(() => writeCommitAction(repo, action, plan, current, openRebase));
     this.writeQueues.set(root, task.catch(() => {}));
@@ -5196,7 +5212,7 @@ export default class Gitstave extends View {
   // ---- view switching and refresh -------------------------------------
 
   setView(view, cx) {
-    if (view !== "history" && view !== "changes" && view !== "stashes") return;
+    if (!["history", "changes", "stashes", "reflog"].includes(view)) return;
     if (this.view === view && !this.fileHistory) { cx.notify(); return; }
     this.lastChangeClick = null;
     this.diffSelect = null; this.diffDrag = null; this.diffHover = null;
@@ -5282,6 +5298,7 @@ export default class Gitstave extends View {
       .when(Boolean(this.remoteAsk), (e) => e.child(remoteDialog(this, t)))
       .when(Boolean(this.operationAsk), (e) => e.child(operationDialog(this, t)))
       .when(Boolean(this.branches.ask), (e) => e.child(renderBranchAsk(this.branches, t)))
+      .when(Boolean(this.reflog.ask), (e) => e.child(undoDialog(this, t)))
       .when(Boolean(this.conflict.ask), (e) => e.child(conflictConfirmation(this, t)))
       .when(Boolean(this.conflict.prompt) && !this.agentJob.locked(), (e) => e.child(conflictPrompt(this, t)))
       .when(Boolean(this.agentJob.ask), (e) => e.child(agentConfirmation(this.agentJob, t)));
@@ -5485,6 +5502,7 @@ export default class Gitstave extends View {
           .child(tab("gc-tab-history", "History", this.view === "history", (cx) => this.setView("history", cx), t))
           .child(changesTab())
           .child(tab("gc-tab-stashes", "Stashes", this.view === "stashes", (cx) => this.setView("stashes", cx), t, this.stashes.loaded ? (this.stashes.list?.length ?? 0) : null))
+          .child(tab("gc-tab-reflog", "Reflog", this.view === "reflog", (cx) => this.setView("reflog", cx), t))
           .child(div().flex_1().min_w(0))
           .child(actionButton("gc-remote-menu", "Remote ▾", (cx) => {
             this.remoteOpen = !this.remoteOpen;
@@ -5503,6 +5521,7 @@ export default class Gitstave extends View {
       .child(tab("gc-tab-history", "History", this.view === "history", (cx) => this.setView("history", cx), t))
       .child(changesTab())
       .child(tab("gc-tab-stashes", "Stashes", this.view === "stashes", (cx) => this.setView("stashes", cx), t, this.stashes.loaded ? (this.stashes.list?.length ?? 0) : null))
+      .child(tab("gc-tab-reflog", "Reflog", this.view === "reflog", (cx) => this.setView("reflog", cx), t))
       .child(div().flex_1().min_w(0))
       .child(this.remoteButtons(t))
       .when(Boolean(close), (e) => e.child(close));
@@ -5565,6 +5584,7 @@ export default class Gitstave extends View {
         .child(actionButton("gc-pick-folder", "Choose folder…", (cx) => this.chooseFolder(cx), t, { primary: true, glyph: "folder" }))
         .child(div().h(30));
     }
+    if (this.view === "reflog") return renderReflog(this, t, mono);
     if (this.view === "stashes") return renderStashes(this, t, mono, cx);
     if (this.view === "history") return renderHistory(this, t, mono, cx);
     if (this.agentJob.locked()) return agentCard(this.agentJob, t);
@@ -5604,6 +5624,7 @@ export default class Gitstave extends View {
         })
         .child(this.lastMessage)))
       .child(div().flex_1())
+      .when(Boolean(undoRecord(repo)), (e) => e.child(undoButton(this, t)))
       .when(parts.length > 0 && !this.narrow, (e) => e.child(metricText(parts.join(" · "), t)))
       .when(this.watch.healthy && !this.narrow, (e) => e.child(div().size(5).rounded(3).bg(t.ansi2)));
   }
@@ -5624,6 +5645,11 @@ export default class Gitstave extends View {
         if (this.conflict.prompt) this.conflict.choose("later", cx);
         else this.conflict.confirm(false, cx);
       }
+      cx.stop_propagation();
+      return;
+    }
+    if (this.reflog.ask) {
+      if (key === "escape") this.reflog.cancel(cx);
       cx.stop_propagation();
       return;
     }
@@ -5741,10 +5767,17 @@ export default class Gitstave extends View {
         return;
       }
     }
-    if (ks === "ctrl-r") { this.refreshAll(cx); cx.stop_propagation(); return; }
+    if (ks === "ctrl-r") {
+      if (this.view === "reflog") this.reflog.load(cx);
+      else this.refreshAll(cx);
+      cx.stop_propagation();
+      return;
+    }
     if (ks === "ctrl-1" || ks === "ctrl-shift-h") { this.setView("history", cx); cx.stop_propagation(); return; }
     if (ks === "ctrl-2" || ks === "ctrl-shift-c") { this.setView("changes", cx); cx.stop_propagation(); return; }
     if (ks === "ctrl-3" || ks === "ctrl-shift-s") { this.setView("stashes", cx); cx.stop_propagation(); return; }
+    if (ks === "ctrl-4") { this.setView("reflog", cx); cx.stop_propagation(); return; }
+    if (this.view === "reflog") return;
     if (this.view === "changes" && this.worktreeLocked()) return;
     // `/` focuses the file search from anywhere in the Changes view, the
     // way `c` focuses the commit form; the context-menu key (or Shift+F10,

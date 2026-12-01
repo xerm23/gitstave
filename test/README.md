@@ -256,3 +256,10 @@ Fixtures live in the system temp folder and are removed when each file ends.
   revert with real Git. The History UI tests cover extended selection,
   keyboard menus and drawer actions. The diff UI tests cover context,
   whitespace, find, copying selected lines and side-by-side pairing.
+
+- `undo.test.mjs` covers ref-only Undo for commit, amend, reset, merge,
+  rebase, branch deletion and stash drop, with real Git. It exercises
+  stale reviews, reused branch names, changed stash stacks, active
+  operations, live push destinations and unavailable remotes.
+- `ui-undo.test.js` drives the real Reflog and Undo controls against Git,
+  including a named reflog, branch creation, reset, and stale confirmation.

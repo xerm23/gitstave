@@ -3,6 +3,7 @@
 // queue, then release it before running Git. Pushes name one destination.
 import { git, gitError, HOOK_TIMEOUT_MS, READ, resolveRepo, samePath } from "./git.js";
 import { enqueueGit, gitQueueKey, readChanges, staleReason } from "./changes.js";
+import { beginUndoPush, recordHeadUndo } from "./undo-record.js";
 
 const HEADS = "refs/heads/";
 const oid = (value) => typeof value === "string"
@@ -331,7 +332,9 @@ async function pull(repo, plan, config, current) {
   if (!fastForward && !plan.strategy) {
     return reply("choose-pull", "", fresh, { track, tip, review: fresh.review });
   }
-  const args = plan.strategy === "rebase"
+  const rebase = plan.strategy === "rebase";
+  const undoAction = rebase ? "rebase" : "merge";
+  const args = rebase
     ? ["rebase", "--no-autostash", "--no-autosquash", "--no-update-refs", "--no-fork-point", tip]
     : ["merge", "--no-edit", "--no-autostash", "--no-squash", fastForward ? "--ff-only" : "--no-ff", tip];
   let result;
@@ -341,11 +344,14 @@ async function pull(repo, plan, config, current) {
     const changes = await freshChanges(repo);
     if (changes?.branch === repo.branch && changes.head !== repo.head && !changes.operation && !changes.conflictCount
         && await ancestor(repo, tip, changes.head).catch(() => false)) {
+      await recordHeadUndo(repo, undoAction, fresh, changes, true, rebase ? tip : null);
       return reply("ok", "Pull complete.", changes);
     }
+    await recordHeadUndo(repo, undoAction, fresh, changes, false);
     return unknown("pull", changes);
   }
   const changes = await freshChanges(repo);
+  await recordHeadUndo(repo, undoAction, fresh, changes, result.code === 0, rebase ? tip : null);
   if (result.code === 0) return reply("ok", "Pull complete.", changes);
   return reply(changes?.conflictCount ? "conflict" : "git-error", gitError(result, "Pull failed"), changes);
 }
@@ -376,11 +382,21 @@ export async function writeRemote(repo, action, plan = {}, isCurrent = () => tru
       const prepared = await pushPlan(live, action, plan, config);
       if (prepared.code) return prepared;
       const latest = await resolveRepo(repo.root);
-      return latest?.head === repo.head && latest.branch === repo.branch && samePath(latest.gitDir, repo.gitDir)
-        ? prepared : stale();
+      if (latest?.head !== repo.head || latest.branch !== repo.branch || !samePath(latest.gitDir, repo.gitDir)) return stale();
+      if (action !== "review-force") prepared.endPush = beginUndoPush(live);
+      return prepared;
     });
     if (checked.code) return checked;
-    if (!checked.fetch) return await executePush(repo, action, plan, checked, current);
+    if (!checked.fetch) {
+      let result;
+      try {
+        result = await executePush(repo, action, plan, checked, current);
+        return result;
+      } finally {
+        // A timed-out Git process may still publish the recorded commit.
+        if (result?.code !== "unknown") checked.endPush?.();
+      }
+    }
     return await fetchRemote(repo, current);
   } catch (error) {
     return reply("git-error", String(error?.message ?? error));
