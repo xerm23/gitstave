@@ -121,6 +121,12 @@ The arrow beside **Commit** opens commit options, even when the main button is d
 
 Choosing a mode updates the main button. Press it to commit, or use the chip's **×** to clear that mode. **Skip hooks** uses Git's `--no-verify` for the commit. Modes and Skip hooks reset after a successful commit or a worktree switch. **Sign off** adds Git's `Signed-off-by` trailer and is remembered across the repository's worktrees. **Recent messages** shows up to eight messages from the current branch's first-parent history and asks before replacing a draft.
 
+Hold **Shift** to change the main button to **Commit & push**, or arm it from the menu. While editing a field, Shift changes the button only while the pointer is over it. The form shows the destination, any earlier commits included, or the reason pushing is unavailable. Commit & push sends the commit it just created to the branch's same-named upstream when that matches Git's configured push destination. If the push fails, the commit stays local and **Retry push** retries the same commit. Submitting from the description field pushes only when the menu mode is armed.
+
+Use **Commit & publish** for a branch without an upstream and choose a remote if there are several. To amend a published commit, select **Amend last commit**, then arm **Amend & review force push**. You can review the remote commits and confirm the force push after the local amend.
+
+**Commit to a new branch** carries the staged changes onto the branch you name. **Fixup into a commit** picks a recent commit and uses Git's generated fixup subject. **Write message with agent** asks an installed agent to draft from a snapshot of the staged diff. Gitstave fills the form only if the draft and index have stayed unchanged.
+
 **Publish** creates or updates a branch of the same name on a remote and sets it as the upstream. If several remotes are configured, Gitstave asks which to use. A branch that tracks a differently named remote branch also offers a separate action naming that destination. A local upstream is eligible for Publish to a configured remote.
 
 If a push is rejected because the remote has commits the local branch lacks, or if the branch and upstream have diverged, **Force push…** opens a review showing the remote tip and the commits that would leave the destination branch. Git verifies that exact tip before accepting the force push.

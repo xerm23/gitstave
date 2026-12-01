@@ -4,7 +4,8 @@ import { chmodSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { resolveRepo } from "../git.js";
 import { enqueueGit, gitQueueKey, readChanges, writeChanges } from "../changes.js";
-import { resolvePushTarget, writeRemote } from "../remote.js";
+import { commitForPush, readCommitPush, resolvePushTarget, retryCommitPush, writeCommitAndPush, writeRemote } from "../remote.js";
+import { undoPushPending } from "../undo-record.js";
 import { cleanup, commit, initRepo, sh, temp, write } from "./helpers.js";
 
 after(cleanup);
@@ -25,6 +26,178 @@ function fixture({ tracked = true } = {}) {
 }
 
 const ref = (dir, name) => sh(dir, ["rev-parse", "--verify", name]).trim();
+
+async function stageCommit(root) {
+  write(root, "incoming.txt", "staged for Commit & push\n");
+  sh(root, ["add", "incoming.txt"]);
+  const repo = await resolveRepo(root), changes = await readChanges(repo), info = await readCommitPush(repo);
+  return { repo, changes, info };
+}
+
+function hook(root, name, body) {
+  const path = join(root, ".git", "hooks", name);
+  writeFileSync(path, `#!/bin/sh\n${body}\n`);
+  chmodSync(path, 0o755);
+}
+
+test("Commit & push sends the new OID, runs pre-push hooks and releases the queue for staging", async () => {
+  const { root, origin, base } = fixture();
+  hook(root, "pre-commit", "exit 1");
+  hook(root, "pre-push", [
+    'touch "$PWD/push-hook-ran"', "n=0",
+    'while test "$n" -lt 400; do',
+    '  test ! -e "$PWD/push-hook-wait" || exit 0',
+    "  sleep 0.05", "  n=$((n + 1))", "done", "exit 1",
+  ].join("\n"));
+  const { repo, changes, info } = await stageCommit(root);
+  let done = false;
+  const pushing = writeCommitAndPush(repo, changes.review, [], "send it", { skipHooks: true }, { info }, () => true)
+    .finally(() => { done = true; });
+  try {
+    const deadline = Date.now() + 30000;
+    while (!done && !existsSync(join(root, "push-hook-ran")) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(existsSync(join(root, "push-hook-ran")));
+    assert.ok(undoPushPending(repo));
+    write(root, "later.txt", "later\n");
+    const current = await readChanges(repo);
+    const later = current.entries.find((entry) => entry.path === "later.txt");
+    const staged = await writeChanges(repo, current.review, "stage", [later]);
+    assert.equal(staged.code, "ok", staged.message);
+    assert.equal(ref(origin, "main"), base);
+  } finally {
+    write(root, "push-hook-wait", "");
+    await pushing;
+  }
+  const result = await pushing;
+  assert.equal(result.code, "ok", result.message);
+  assert.equal(ref(origin, "main"), ref(root, "HEAD"));
+  assert.ok(existsSync(join(root, "push-hook-ran")));
+  assert.equal(undoPushPending(repo), false);
+});
+
+test("a rejected push keeps the commit and Retry push sends it without another commit", async () => {
+  const { root, origin, base } = fixture();
+  hook(root, "pre-push", "exit 1");
+  const { repo, changes, info } = await stageCommit(root);
+  const result = await writeCommitAndPush(repo, changes.review, [], "keep this", {}, { info }, () => true);
+  assert.equal(result.code, "push-failed", result.message);
+  assert.match(result.message, /^Committed\. Push failed:/);
+  assert.equal(ref(origin, "main"), base);
+  const head = ref(root, "HEAD");
+  assert.notEqual(head, base);
+  assert.equal(result.retry.repo.head, head);
+  hook(root, "pre-push", "exit 0");
+  const retry = await retryCommitPush(result.retry, () => true);
+  assert.equal(retry.code, "ok", retry.message);
+  assert.equal(ref(origin, "main"), head);
+  assert.equal(ref(root, "HEAD"), head);
+});
+
+test("a non-fast-forward rejection keeps the commit and exposes the force-review destination", async () => {
+  const { root, origin, source } = fixture();
+  const ahead = commit(source, "remote work", { files: { "remote.txt": "remote\n" } });
+  sh(source, ["push", "origin", "main"]);
+  const { repo, changes, info } = await stageCommit(root);
+  const result = await writeCommitAndPush(repo, changes.review, [], "local work", {}, { info }, () => true);
+  assert.equal(result.code, "push-failed", result.message);
+  assert.equal(result.rejected?.target.ref, "refs/heads/main");
+  assert.equal(result.rejected?.target.remote, "origin");
+  assert.equal(result.retry?.repo.head, ref(root, "HEAD"));
+  assert.equal(ref(origin, "main"), ahead);
+});
+
+test("Commit & push refuses another-named upstreams and changed push remotes before committing", async () => {
+  const { root, origin, base } = fixture();
+  const other = temp();
+  sh(other, ["init", "-qb", "main", "--bare"]);
+  sh(root, ["remote", "add", "alternate", other]);
+  const { repo, changes, info } = await stageCommit(root);
+  sh(root, ["config", "branch.main.pushRemote", "alternate"]);
+  const refused = await writeCommitAndPush(repo, changes.review, [], "do not commit", {}, { info }, () => true);
+  assert.equal(refused.code, "stale", refused.message);
+  const switched = await readCommitPush(repo);
+  assert.equal((await writeCommitAndPush(repo, changes.review, [], "do not commit", {}, { info: switched }, () => true)).code, "invalid");
+  sh(root, ["config", "--unset", "branch.main.pushRemote"]);
+  sh(root, ["config", "remote.pushDefault", "alternate"]);
+  const defaulted = await readCommitPush(repo);
+  assert.equal((await writeCommitAndPush(repo, changes.review, [], "do not commit", {}, { info: defaulted }, () => true)).code, "invalid");
+  sh(root, ["config", "--unset", "remote.pushDefault"]);
+  sh(root, ["switch", "-qc", "other-name", "--track", "origin/main"]);
+  const newRepo = await resolveRepo(root);
+  const wrong = await writeCommitAndPush(newRepo, changes.review, [], "do not commit", {},
+    { info: await readCommitPush(newRepo) }, () => true);
+  assert.equal(wrong.code, "invalid", wrong.message);
+  assert.match(wrong.message, /Upstream is origin\/main.*Push targets/);
+  assert.equal(ref(root, "HEAD"), base);
+  assert.equal(ref(origin, "main"), base);
+});
+
+test("a same-tip branch switch or moved HEAD refuses before Commit & push", async () => {
+  const { root, origin, base } = fixture();
+  const { repo, changes, info } = await stageCommit(root);
+  sh(root, ["switch", "-qc", "sibling"]);
+  const push = () => writeCommitAndPush(repo, changes.review, [], "do not commit", {}, { info }, () => true);
+  assert.equal((await push()).code, "stale");
+  sh(root, ["switch", "main"]);
+  sh(root, ["commit", "-qm", "made elsewhere"]);
+  assert.equal((await push()).code, "stale");
+  assert.equal(ref(origin, "main"), base);
+});
+
+test("a post-commit hook that changes HEAD or switches branches cannot select the outgoing commit", async () => {
+  for (const command of ["git update-ref HEAD HEAD^", "git switch -q sibling"]) {
+    const { root, origin, base } = fixture();
+    sh(root, ["branch", "sibling"]);
+    hook(root, "post-commit", command);
+    const { repo, changes, info } = await stageCommit(root);
+    const result = await writeCommitAndPush(repo, changes.review, [], "local commit", {}, { info }, () => true);
+    assert.equal(result.code, "push-failed", result.message);
+    assert.equal(result.retry, undefined);
+    assert.equal(ref(origin, "main"), base);
+  }
+});
+
+test("a branch move between commit and push closes the reservation and sends nothing", async () => {
+  const { root, origin, base } = fixture();
+  const { repo, changes, info } = await stageCommit(root);
+  const result = await commitForPush(repo, changes.review, [], "local commit", {}, { info }, () => true);
+  assert.equal(result.code, "ok", result.message);
+  assert.ok(undoPushPending(repo));
+  sh(root, ["switch", "-qc", "elsewhere"]);
+  const pushed = await result.continuePush();
+  assert.equal(pushed.code, "push-failed", pushed.message);
+  assert.equal(pushed.retry, null);
+  assert.equal(ref(origin, "main"), base);
+  assert.equal(undoPushPending(repo), false);
+});
+
+test("a write lock acquired between commit and push keeps the commit local", async () => {
+  const { root, origin, base } = fixture();
+  const { repo, changes, info } = await stageCommit(root);
+  let writable = true;
+  const result = await commitForPush(repo, changes.review, [], "local commit", {}, { info }, () => writable);
+  assert.equal(result.code, "ok", result.message);
+  writable = false;
+  assert.equal((await result.continuePush()).code, "push-failed");
+  assert.notEqual(ref(root, "HEAD"), base);
+  assert.equal(ref(origin, "main"), base);
+  assert.equal(undoPushPending(repo), false);
+});
+
+test("Commit & publish sends the exact commit to the chosen remote and establishes tracking", async () => {
+  const { root, origin, base } = fixture({ tracked: false });
+  const other = temp();
+  sh(other, ["init", "-qb", "main", "--bare"]);
+  sh(root, ["remote", "add", "alternate", other]);
+  const { repo, changes, info } = await stageCommit(root);
+  const result = await writeCommitAndPush(repo, changes.review, [], "publish it", {}, { info, publish: "alternate" }, () => true);
+  assert.equal(result.code, "ok", result.message);
+  assert.equal(ref(other, "main"), ref(root, "HEAD"));
+  assert.equal(ref(origin, "main"), base);
+  assert.equal(result.changes.upstream, "alternate/main");
+});
 
 test("publish establishes tracking on a branch with no upstream", async () => {
   const { root, origin } = fixture({ tracked: false });

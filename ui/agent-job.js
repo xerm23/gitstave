@@ -15,6 +15,7 @@ const message = (error) => String(error?.message ?? error);
 const live = (terminal) => terminal?.state === "live";
 const stopped = (terminal, turn) => terminal.status === "error" ||
   (["done", "idle"].includes(terminal.status) && terminal.turn > turn);
+export const agentTurnEnded = stopped;
 const active = (job) => ["starting", "working", "blocked"].includes(job?.state);
 const locked = (job) => job && (active(job) ||
   (job.state === "failed" && ["remaining", "read-error", "send-error"].includes(job.outcome)));
@@ -81,6 +82,16 @@ function preferred({ key, name }) {
   return 2;
 }
 
+export async function installedAgents() {
+  return (await knownAgents()).filter((agent) => agent.installed && agent.run.length)
+    .sort((a, b) => preferred(a) - preferred(b));
+}
+
+export function launchAgent(agent, root, task, labels) {
+  return hc(["run", "--bg", "--json", "--no-parent", "--no-notify", "--cwd", root,
+    ...labels.flatMap(([key, value]) => ["--label", `${key}=${value}`]), "--", ...agent.run, task]);
+}
+
 export class AgentJob {
   constructor(app) {
     this.app = app;
@@ -111,8 +122,7 @@ export class AgentJob {
     const catalog = this.catalog = { loading: true, options: [] };
     cx.spawn(async (cx) => {
       try {
-        catalog.options = (await knownAgents()).filter((agent) => agent.installed && agent.run.length)
-          .sort((a, b) => preferred(a) - preferred(b));
+        catalog.options = await installedAgents();
         const pick = shared(PICK);
         catalog.selected = catalog.options.find((agent) => agent.key === pick) ?? catalog.options[0];
       } catch (error) {
@@ -199,12 +209,11 @@ export class AgentJob {
   }
 
   async launch(key, job, root, task, current, cx) {
-    const labels = ["--label", `${LABEL}=${job.label}`, "--label", `herdr.tab=${job.tab}`];
-    if (job.space) labels.push("--label", `herdr.space=${job.space}`);
+    const labels = [[LABEL, job.label], ["herdr.tab", job.tab]];
+    if (job.space) labels.push(["herdr.space", job.space]);
     let response;
     try {
-      response = await hc(["run", "--bg", "--json", "--no-parent", "--no-notify", "--cwd", root,
-        ...labels, "--", ...job.agent.run, task]);
+      response = await launchAgent(job.agent, root, task, labels);
     } catch (error) {
       // The host lost the reply. A labeled terminal can still appear.
       const pending = records()[key];

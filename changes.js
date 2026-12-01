@@ -151,6 +151,9 @@
 //   minutes by design. With opts.amend it appends `--amend`
 //   instead: the message always comes from the form (no editor), the tree is
 //   rewritten from the index, and an empty index rewrites only the message.
+//   Commit to a new branch checks the source branch and HEAD, switches with
+//   the index intact, and uses the shared ref queue for branch creation. Fixup
+//   checks the same source and lets Git generate the message for the picked OID.
 // - Discard (action "discard") restores tracked unstaged rows from the index
 //   with `git restore --worktree`, leaving the staged side alone, and deletes
 //   selected untracked rows with `git clean`. opts.expected carries the
@@ -1220,6 +1223,16 @@ export async function recentCommitMessages(repo) {
   return result.stdout.split("\0").map(splitCommitMessage).filter(({ subject, body }) => subject || body);
 }
 
+export async function recentFixupTargets(repo) {
+  if (!repo.head) return [];
+  const result = await git(rootOf(repo), [...READ, "log", "--first-parent", "-8", "-z", "--format=%H%x00%s", repo.head, "--"]);
+  if (result.code !== 0) throw new Error(gitMessage(result));
+  const fields = result.stdout.split("\0");
+  const commits = [];
+  for (let i = 0; i + 1 < fields.length; i += 2) commits.push({ oid: fields[i], subject: fields[i + 1] });
+  return commits;
+}
+
 // ---- working-copy fingerprints ---------------------------------------------
 
 /** The current content digest of each path's working-copy file, by path:
@@ -1299,8 +1312,10 @@ async function stageCommitPaths(root, paths, current) {
  * @param {Array<object|string>} entries selected rows (or their keys)
  * @param {string} message commit message
  * @param {boolean|(() => boolean)} [isCurrent] false once the worktree is no longer shown
- * @param {{amend?: boolean, all?: boolean, skipHooks?: boolean, signOff?: boolean, expected?: object|null}} [opts]
- *   all stages the supplied unstaged rows before committing. expected carries
+ * @param {{amend?: boolean, all?: boolean, skipHooks?: boolean, signOff?: boolean, newBranch?: string, fixup?: string, push?: object, expected?: object|null}} [opts]
+ *   all stages the supplied unstaged rows before committing. newBranch and
+ *   fixup select a new branch or a full fixup target OID. The remote writer's
+ *   push check and reservation run inside the queue. expected carries
  *   the working-copy digests a discard confirmation captured.
  * @returns {Promise<object>} WriteResult, as documented above.
  */
@@ -1312,10 +1327,11 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
   const keys = entryKeys(entries);
   const amend = Boolean(opts.amend);
   const all = Boolean(opts.all);
+  const { newBranch, fixup, push } = opts;
   const flags = [amend && "--amend", opts.skipHooks && "--no-verify", opts.signOff && "--signoff"].filter(Boolean);
   const expected = opts.expected ?? null;
 
-  return enqueue(queueKey(repo), async () => {
+  const write = () => enqueue(queueKey(repo), async () => {
     if (!current()) {
       return writeResult(act, "cancelled", "The worktree is no longer the selected one.", null);
     }
@@ -1345,6 +1361,16 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
         return writeResult(act, "unborn", "An unborn worktree has no commit to amend.", before);
       }
       if (all && amend) return writeResult(act, "invalid", "Choose one commit mode.", before);
+      if (newBranch != null && (typeof newBranch !== "string" || !newBranch || /^-|^@\{|\0/.test(newBranch)
+        || amend || all || fixup || push)) {
+        return writeResult(act, "invalid", "Enter a valid new branch name.", before);
+      }
+      if (fixup && (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(fixup) || amend || all || push)) {
+        return writeResult(act, "invalid", "Choose a recent commit to fix up.", before);
+      }
+      if ((newBranch || fixup) && (before.head !== repo.head || before.branch !== repo.branch)) {
+        return writeResult(act, "stale", "The branch or HEAD changed. Review the commit again.", before);
+      }
       if (all && !Array.isArray(reviewed?.keys)) {
         return writeResult(act, "invalid", "Commit all needs reviewed changes.", before);
       }
@@ -1352,12 +1378,28 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
         return writeResult(act, "nothing", "There are no staged files to commit.", before);
       }
       const text = typeof message === "string" ? message : "";
-      if (!text.trim()) return writeResult(act, "empty", "Enter a commit message.", before);
+      if (!fixup && !text.trim()) return writeResult(act, "empty", "Enter a commit message.", before);
       if (text.includes("\0")) return writeResult(act, "invalid", "The commit message cannot contain NUL.", before);
+      if (push) {
+        const refused = await push.check(before);
+        if (refused) return refused;
+      }
       if (!current()) {
         return writeResult(act, "cancelled", "The worktree is no longer the selected one.", before);
       }
-      const stagedMessage = all ? " The files remain staged." : "";
+      let stagedMessage = all ? " The files remain staged." : "";
+      if (newBranch) {
+        const switched = await git(root, ["switch", "--no-track", "-c", newBranch]);
+        if (switched.code !== 0) return writeResult(act, "git-error", gitMessage(switched), await refresh(repo), switched.stderr);
+        stagedMessage = ` Switched to ${newBranch}. The files remain staged.`;
+        const afterSwitch = await readChanges(repo);
+        const moved = staleReason(repo, reviewed ?? before.review, afterSwitch, []);
+        if (moved || afterSwitch.branch !== newBranch) {
+          return writeResult(act, "stale", (moved || "The branch changed before committing.") + stagedMessage, afterSwitch);
+        }
+        before = afterSwitch;
+        if (!current()) return writeResult(act, "cancelled", "The worktree is no longer selected." + stagedMessage, before);
+      }
       if (all && keys.length) {
         const selected = new Set(keys);
         const paths = before.groups.unstaged.filter((entry) => selected.has(entry.key)).map((entry) => entry.path);
@@ -1387,6 +1429,11 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
         if (staged.code !== 0) {
           return writeResult(act, "git-error", gitMessage(staged), await refresh(repo), staged.stderr);
         }
+        if (push) {
+          const stagedChanges = await readChanges(repo);
+          const refused = await push.check(stagedChanges);
+          if (refused) return { ...refused, message: refused.message + stagedMessage, changes: stagedChanges };
+        }
         if (!current()) {
           return writeResult(act, "cancelled", "The worktree is no longer the selected one." + stagedMessage, await refresh(repo));
         }
@@ -1397,7 +1444,10 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
       // host's maximum timeout applies.
       let commit;
       try {
-        commit = await git(root, ["--no-pager", "commit", ...flags, "-m", text],
+        const args = ["--no-pager", ...(push ? ["-c", "core.abbrev=no"] : []), "commit", ...flags];
+        if (fixup) args.push(`--fixup=${fixup}`);
+        else args.push("-m", text);
+        commit = await git(root, args,
           { timeout: HOOK_TIMEOUT_MS });
       } catch {
         // The host rejected the command — a timeout while a hook still runs,
@@ -1406,8 +1456,9 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
         // what is reported, never a plain failure, and with its own code so
         // no caller retries it by itself.
         const changes = await refresh(repo);
-        if (changes && (changes.head ?? null) !== (before.head ?? null)) {
+        if (changes && changes.branch === before.branch && (changes.head ?? null) !== (before.head ?? null)) {
           await recordHeadUndo(repo, amend ? "amend" : "commit", before, changes);
+          push?.reserve(null, changes);
           return writeResult(act, "ok", amend ? "Amended HEAD." : "", changes);
         }
         return writeResult(act, "unknown",
@@ -1418,6 +1469,7 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
       const changes = await refresh(repo);
       if (commit.code === 0) {
         await recordHeadUndo(repo, amend ? "amend" : "commit", before, changes);
+        push?.reserve(commit, changes);
         return writeResult(act, "ok", amend ? "Amended HEAD." : "", changes);
       }
       return writeResult(act, "commit-failed", gitMessage(commit) + (!changes || changes.stagedCount ? stagedMessage : ""), changes, commit.stderr);
@@ -1544,6 +1596,8 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
     if (result.code === 0) return writeResult(act, "ok", "", changes);
     return writeResult(act, "git-error", gitMessage(result), changes, result.stderr);
   });
+  const common = commonQueueKey(repo);
+  return newBranch && act === "commit" && common !== queueKey(repo) ? enqueue(common, write) : write();
 }
 
 // ---- commit actions ----------------------------------------------------------

@@ -137,7 +137,7 @@ function detail(app, t, mono, cx) {
     .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_semibold().text_color(entry ? t.foreground : t.dim)
       .child(entry ? (entry.message || "(no message)") : "Select a stash"))
     .when(Boolean(entry), (e) => e.child(chip(entry.selector, t.accent, t, { active: true, glyph: "folder" })));
-  const locked = app.conflict.locked();
+  const locked = app.worktreeLocked();
   const applyRow = h_flex().flex_none().px(8).py(6).gap(8).items_center().flex_wrap().border_b(1).border_color(t.border)
     .child(div().text_size(9.5).text_color(t.dim).child(entry ? stamp(entry.time) : ""))
     .child(div().flex_1())
@@ -157,7 +157,8 @@ function detail(app, t, mono, cx) {
       { compact: true, disabled: locked || !entry || Boolean(app.stashActionBusy) || app.writing || !app.validated }))
     .child(actionButton("gcs-drop", "Drop…", (cx) => entry && app.openDropStashAsk(entry, cx), t,
       { compact: true, disabled: locked || !entry || Boolean(app.stashActionBusy) }))
-    .when(locked, (e) => e.child(div().text_size(10).text_color(t.muted).child(conflictLockReason)));
+    .when(locked, (e) => e.child(div().text_size(10).text_color(t.muted)
+      .child(app.agentJob.locked() ? "The agent is resolving conflicts in this worktree." : conflictLockReason)));
   return v_flex().flex_1().min_h(0)
     .child(header)
     .when(Boolean(entry), (e) => e.child(applyRow))

@@ -342,7 +342,7 @@ function commitForm(app, t, mono, cx) {
   const c = app.changes;
   const button = app.commitButton();
   const warning = button.mode === "amend" ? amendWarning(c) : null;
-  return v_flex().flex_none().border_t(1).border_color(t.border).bg(t.surface).p(COMMIT_FORM_PAD).gap(5)
+  return v_flex().id("gcc-commit-form").flex_none().border_t(1).border_color(t.border).bg(t.surface).p(COMMIT_FORM_PAD).gap(5)
     // The native fields handle their own focus. Keep the view's background press off the form.
     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
     .child(Input.new(app.commitSubject).id("gcc-subject").h(28).w_full().text_size(11.5).text_color(t.foreground)
@@ -350,7 +350,7 @@ function commitForm(app, t, mono, cx) {
     .child(Textarea.new(app.commitBody).id("gcc-body").h(46).w_full().text_size(11).text_color(t.foreground)
       .bg(t.input).border_1().border_color(t.border).rounded(5).px(7).py(5))
     .child(h_flex().gap(7).items_center()
-      .when(Boolean(app.commitError), (e) => e.child(div().id("gcc-commit-error").flex_1().min_w(0).truncate().text_size(10).text_color(t.ansi1)
+      .when(Boolean(app.commitError) && !button.push, (e) => e.child(div().id("gcc-commit-error").flex_1().min_w(0).truncate().text_size(10).text_color(t.ansi1)
         .cursor_pointer().hover((s) => s.bg(t.hover))
         .on_click((_e, cx) => {
           cx.write_to_clipboard(String(app.commitError ?? ""));
@@ -358,8 +358,11 @@ function commitForm(app, t, mono, cx) {
           cx.notify();
         })
         .child(app.commitError)))
-      .when(!app.commitError, (e) => e.child(div().flex_1().min_w(0).text_size(9.5).text_color(warning ? t.blocked : t.dim)
-        .child(button.blocked || warning || (button.mode === "amend" ? "Amend rewrites HEAD." : ""))))
+      .when(!app.commitError || Boolean(button.push), (e) => e.child(div().flex_1().min_w(0).text_size(9.5).text_color(warning ? t.blocked : t.dim)
+        .child((button.push && button.blocked) || button.hint || (app.messageAgent.job ? "The agent is drafting a commit message…" : "")
+          || button.blocked || warning || (button.mode === "amend" ? "Amend rewrites HEAD." : ""))))
+      .when(Boolean(app.commitPushRetry), (e) => e.child(actionButton("gcc-retry-push", "Retry push",
+        (cx) => app.retryCommitPush(cx), t, { disabled: app.remoteDisabled("push") })))
       .child(commitControls(app, t, button)));
 }
 

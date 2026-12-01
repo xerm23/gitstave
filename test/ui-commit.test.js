@@ -1,13 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { join } from "node:path";
 import { cleanup, temp } from "./helpers.js";
 import { clearStorage, Host, makeBench } from "./stubs/ui/host.mjs";
+import { setShared } from "herdr";
 
 test.after(cleanup);
+globalThis.__gcAppHome = temp("gitstave-message-files-");
 
 // Only the app host is simulated. Exercise the actual Git reads and writes.
 registerHooks({
@@ -65,10 +67,10 @@ async function fixture(t) {
   await settle();
   const render = () => app.render(host.cx);
   const find = (id) => lookup(render(), id);
-  const click = (id) => {
+  const click = (id, modifiers = {}) => {
     const element = find(id);
     assert.ok(element?.attrs.on_click, `No clickable element ${id}`);
-    element.attrs.on_click({}, host.cx);
+    element.attrs.on_click({ modifiers }, host.cx);
   };
   const refresh = async () => {
     await app.refreshChanges(host.cx, { refresh: true, dirty: true });
@@ -117,6 +119,360 @@ test("the split menu opens with Commit disabled and Amend prefills an empty inde
   assert.equal(app.commitSubject.value(), "");
   click("gcc-commit-arrow");
   assert.doesNotMatch(words(find("gcc-commit-amend")), /already on upstream/);
+});
+
+function tracking(root) {
+  const remote = temp("gitstave-commit-origin-");
+  run(remote, "init", "-qb", "main", "--bare");
+  run(root, "remote", "add", "origin", remote);
+  run(root, "push", "-qu", "origin", "main");
+  return remote;
+}
+
+function stageFile(root, name = "stage.txt") {
+  writeFileSync(join(root, name), `${name}\n`);
+  run(root, "add", name);
+}
+
+function shift(ui, down) {
+  ui.find("gitstave").attrs.on_modifiers_changed({ modifiers: { shift: down } }, ui.host.cx);
+}
+
+function fieldEvent(ui, field, event) {
+  for (const fn of field._events[event] ?? []) fn({}, ui.host.cx);
+}
+
+test("Shift follows the focus and pointer and clears on release, an inactive window, menus and tab switches", async (t) => {
+  const ui = await fixture(t);
+  const { root, app, find, click, settle, refresh, host } = ui;
+  tracking(root);
+  stageFile(root);
+  await refresh();
+  const width = find("gcc-commit").attrs.w, redraws = host.bench.notifies;
+  shift(ui, true);
+  assert.equal(words(find("gcc-commit")), "Commit & push");
+  assert.equal(find("gcc-commit").attrs.w, width);
+  shift(ui, true);
+  assert.equal(host.bench.notifies, redraws + 1);
+  await settle();
+  shift(ui, false);
+  assert.equal(words(find("gcc-commit")), "Commit 1 file");
+  fieldEvent(ui, app.commitSubject, "focus");
+  shift(ui, true);
+  assert.equal(words(find("gcc-commit")), "Commit 1 file");
+  find("gcc-commit").attrs.on_mouse_move({ modifiers: { shift: true } }, host.cx);
+  assert.equal(words(find("gcc-commit")), "Commit & push");
+  find("gcc-commit").attrs.on_hover(false, host.cx);
+  assert.equal(words(find("gcc-commit")), "Commit 1 file");
+  fieldEvent(ui, app.commitSubject, "blur");
+  shift(ui, true);
+  host.bench.active = false;
+  assert.equal(words(find("gcc-commit")), "Commit 1 file");
+  host.bench.active = true;
+  assert.equal(words(find("gcc-commit")), "Commit 1 file");
+  shift(ui, true);
+  click("gcc-commit-arrow");
+  click("gcc-commit-arrow");
+  assert.equal(words(find("gcc-commit")), "Commit 1 file");
+  await settle();
+  shift(ui, true);
+  app.setView("history", host.cx);
+  app.setView("changes", host.cx);
+  assert.equal(words(find("gcc-commit")), "Commit 1 file");
+});
+
+test("both click/label mismatches do nothing, description submit ignores Shift, and the menu arms a fixed push", async (t) => {
+  const ui = await fixture(t);
+  const { root, app, find, click, settle, refresh } = ui;
+  const remote = tracking(root), base = run(root, "rev-parse", "HEAD");
+  stageFile(root);
+  await refresh();
+  app.commitSubject.set_value("Local only");
+  click("gcc-commit", { shift: true });
+  assert.equal(run(root, "rev-parse", "HEAD"), base);
+  assert.equal(words(find("gcc-commit")), "Commit & push");
+  await settle();
+  click("gcc-commit");
+  assert.equal(run(root, "rev-parse", "HEAD"), base);
+  assert.equal(words(find("gcc-commit")), "Commit 1 file");
+  shift(ui, true);
+  fieldEvent(ui, app.commitBody, "submit");
+  await settle();
+  assert.equal(run(root, "log", "-1", "--format=%s"), "Local only");
+  assert.equal(run(remote, "rev-parse", "main"), base);
+  stageFile(root, "second.txt");
+  await refresh();
+  app.commitSubject.set_value("Push from the menu");
+  click("gcc-commit-arrow");
+  await settle();
+  assert.match(words(find("gcc-commit-push")), /origin\/main, with 1 earlier commit/);
+  click("gcc-commit-push");
+  assert.equal(words(find("gcc-commit")), "Commit & push");
+  shift(ui, true);
+  shift(ui, false);
+  assert.equal(words(find("gcc-commit")), "Commit & push");
+  assert.equal(run(root, "log", "-1", "--format=%s"), "Local only");
+  fieldEvent(ui, app.commitBody, "submit");
+  await settle();
+  assert.equal(run(remote, "log", "-1", "--format=%s", "main"), "Push from the menu");
+  assert.equal(find("gcc-chip-push"), null);
+});
+
+test("Shift explains each unavailable push and never falls back to a commit", async (t) => {
+  const ui = await fixture(t);
+  const { root, app, find, click, settle, refresh } = ui;
+  stageFile(root);
+  const check = async (reason) => {
+    shift(ui, false);
+    click("gcc-commit-arrow");
+    await settle();
+    assert.match(words(find("gcc-commit-push")), reason);
+    click("gcc-commit-arrow");
+    shift(ui, true);
+    assert.equal(words(find("gcc-commit")), "Commit & push");
+    assert.equal(find("gcc-commit").attrs.opacity, 0.45);
+    assert.match(words(find("gcc-commit-form")), reason);
+    const old = run(root, "rev-parse", "HEAD");
+    app.commitSubject.set_value("must stay a draft");
+    click("gcc-commit", { shift: true });
+    assert.equal(run(root, "rev-parse", "HEAD"), old);
+  };
+  await refresh();
+  await check(/Publish the branch first/);
+  const remote = tracking(root);
+  run(root, "switch", "-q", "--detach");
+  await refresh();
+  await check(/Checkout a branch/);
+  run(root, "switch", "-qc", "topic", "--track", "origin/main");
+  await refresh();
+  await check(/Upstream is origin\/main.*Push targets/);
+  run(root, "switch", "-q", "main");
+  run(root, "branch", "local");
+  run(root, "branch", "-q", "-u", "local");
+  await refresh();
+  await check(/Upstream is local branch local.*Push targets/);
+  run(root, "branch", "-q", "-u", "origin/main");
+  run(root, "remote", "add", "elsewhere", remote);
+  run(root, "config", "branch.main.pushRemote", "elsewhere");
+  await refresh();
+  await check(/Upstream is origin\/main.*Push targets elsewhere\/main/);
+  run(root, "config", "--unset", "branch.main.pushRemote");
+  run(root, "config", "remote.origin.push", "main:other");
+  await check(/Upstream is origin\/main.*Push targets origin\/other/);
+  run(root, "config", "--unset", "remote.origin.push");
+  app.remoteBusy = { action: "fetch", repo: app.repo, gen: app.gen, started: Date.now() };
+  await check(/A remote action is in progress/);
+  app.remoteBusy = null;
+  shift(ui, false);
+  click("gcc-commit-arrow");
+  click("gcc-commit-amend");
+  await check(/Amending requires a force push/);
+  click("gcc-chip-amend");
+  const other = repo(temp("gitstave-commit-ahead-"));
+  run(other, "remote", "add", "origin", remote);
+  run(other, "fetch", "origin");
+  run(other, "reset", "--hard", "origin/main");
+  stageFile(other, "upstream.txt");
+  run(other, "commit", "-qm", "upstream is ahead");
+  run(other, "push", "origin", "main");
+  run(root, "fetch", "origin");
+  await refresh();
+  await check(/Pull first/);
+});
+
+test("the menu arms a new branch or a fixup and commits only after pressing the main button", async (t) => {
+  const { root, app, find, click, settle, refresh } = await fixture(t);
+  stageFile(root);
+  await refresh();
+  const base = run(root, "rev-parse", "HEAD");
+  click("gcc-commit-arrow");
+  click("gcc-commit-branch");
+  find("gcc-commit-branch-name").state.set_value("topic/for-review");
+  click("gcc-commit-branch-pick");
+  assert.equal(run(root, "branch", "--show-current"), "main");
+  app.commitSubject.set_value("Commit on topic");
+  click("gcc-commit");
+  await settle();
+  assert.equal(run(root, "branch", "--show-current"), "topic/for-review");
+  assert.equal(run(root, "rev-parse", "main"), base);
+  stageFile(root, "second.txt");
+  await refresh();
+  click("gcc-commit-arrow");
+  click("gcc-commit-fixup");
+  await settle();
+  click("gcc-recent-0");
+  assert.equal(words(find("gcc-commit")), "Fixup commit");
+  app.commitSubject.set_value("Draft for later");
+  assert.equal(run(root, "log", "-1", "--format=%s"), "Commit on topic");
+  click("gcc-commit");
+  await settle();
+  assert.equal(run(root, "log", "-1", "--format=%s"), "fixup! Commit on topic");
+  assert.equal(app.commitSubject.value(), "Draft for later");
+});
+
+test("a due Changes poll uses the commit's fresh status and skips the old open diff", async (t) => {
+  const { root, app, host, click, settle, refresh } = await fixture(t);
+  stageFile(root);
+  writeFileSync(join(root, "base.txt"), "unsaved side\n");
+  await refresh();
+  app.openChangeDiff(host.cx, app.changes.entries.find((entry) => entry.path === "base.txt"));
+  await settle();
+  const git = host.bench.exec, calls = [];
+  host.bench.exec = (program, args, options) => {
+    calls.push(args);
+    return git(program, args, options);
+  };
+  app.lastPoll = 0;
+  app.commitSubject.set_value("Use the commit status");
+  click("gcc-commit");
+  app.poll(host.cx);
+  await settle();
+  assert.equal(run(root, "log", "-1", "--format=%s"), "Use the commit status");
+  assert.equal(calls.filter((args) => args.includes("status")).length, 2);
+  assert.equal(calls.filter((args) => args.includes("diff")).length, 0);
+  assert.ok(app.lastPoll > 0);
+});
+
+test("a real Shift-click keeps a rejected commit and Retry push leaves HEAD unchanged", async (t) => {
+  const ui = await fixture(t);
+  const { root, app, find, click, settle, refresh } = ui;
+  const remote = tracking(root), base = run(root, "rev-parse", "HEAD");
+  const hook = join(root, ".git", "hooks", "pre-push");
+  writeFileSync(hook, "#!/bin/sh\nexit 1\n");
+  chmodSync(hook, 0o755);
+  stageFile(root);
+  await refresh();
+  app.commitSubject.set_value("Kept locally");
+  shift(ui, true);
+  await settle();
+  click("gcc-commit", { shift: true });
+  await settle();
+  const head = run(root, "rev-parse", "HEAD");
+  assert.notEqual(head, base);
+  assert.equal(run(remote, "rev-parse", "main"), base);
+  assert.equal(app.commitSubject.value(), "");
+  assert.match(words(find("gcc-commit-error")), /^Committed\. Push failed:/);
+  writeFileSync(hook, "#!/bin/sh\nexit 0\n");
+  click("gcc-retry-push");
+  await settle();
+  assert.equal(run(root, "rev-parse", "HEAD"), head);
+  assert.equal(run(remote, "rev-parse", "main"), head);
+  assert.equal(find("gcc-retry-push"), null);
+});
+
+test("Commit & publish chooses a remote and an amended published commit goes through the force lease dialog", async (t) => {
+  const { root, app, find, click, settle, refresh } = await fixture(t);
+  const remote = temp("gitstave-publish-one-"), other = temp("gitstave-publish-two-");
+  for (const [name, dir] of [["alpha", remote], ["beta", other]]) {
+    run(dir, "init", "-qb", "main", "--bare");
+    run(root, "remote", "add", name, dir);
+  }
+  stageFile(root);
+  await refresh();
+  click("gcc-commit-arrow");
+  await settle();
+  click("gcc-commit-publish");
+  assert.equal(words(find("gcc-publish-1")), "beta");
+  click("gcc-publish-1");
+  assert.equal(words(find("gcc-commit")), "Commit & publish");
+  app.commitSubject.set_value("Published");
+  click("gcc-commit");
+  await settle();
+  const published = run(other, "rev-parse", "main");
+  assert.equal(run(root, "rev-parse", "--symbolic-full-name", "@{upstream}"), "refs/remotes/beta/main");
+  assert.throws(() => run(remote, "rev-parse", "--verify", "main"));
+  click("gcc-commit-arrow");
+  click("gcc-commit-amend");
+  await settle();
+  click("gcc-commit-arrow");
+  await settle();
+  click("gcc-commit-force");
+  assert.equal(words(find("gcc-commit")), "Amend & review force push");
+  app.commitSubject.set_value("Amended");
+  click("gcc-commit");
+  await settle();
+  assert.equal(run(other, "rev-parse", "main"), published);
+  assert.match(words(find("gc-remote-ask")), /Force push to beta\/main.*Published/);
+  assert.equal(app.remoteAsk.expected, published);
+  click("gc-remote-confirm-force");
+  await settle();
+  assert.equal(run(other, "log", "-1", "--format=%s", "main"), "Amended");
+});
+
+test("the message agent reads a staged snapshot, fills only an untouched form, and drops a changed index", async (t) => {
+  const ui = await fixture(t);
+  const { root, app, click, settle, refresh, host } = ui;
+  const head = run(root, "rev-parse", "HEAD");
+  stageFile(root);
+  await refresh();
+  host.bench.knownAgents = () => [{ key: "codex", name: "Codex", installed: true, run: ["codex", "--no-daemon"] }];
+  let label;
+  host.bench.hc = (args) => {
+    if (args[0] === "run") {
+      label = args.find((value) => value.startsWith("gitstave.message=")).split("=")[1];
+      const cwd = args[args.indexOf("--cwd") + 1];
+      assert.notEqual(cwd.toLowerCase(), root.toLowerCase());
+      assert.match(readFileSync(join(cwd, label + ".diff"), "utf8"), /\+stage.txt/);
+      return { code: 0, stdout: '{"address":"draft-agent"}', stderr: "" };
+    }
+    assert.deepEqual(args, ["read", "--lines", "100", "draft-agent"]);
+    return { code: 0, stdout: `• ${label}_BEGIN\n  Suggested subject\n\n  Suggested body\n  ${label}_END\n`, stderr: "" };
+  };
+  const start = async () => {
+    host.bench.terminals = [];
+    click("gcc-commit-arrow");
+    click("gcc-commit-message-agent");
+    await settle();
+    click("gcc-message-agent-0");
+    await settle();
+    assert.ok(label);
+  };
+  const finish = async () => {
+    host.bench.terminals = [{ labels: { "gitstave.message": label }, address: "draft-agent", state: "live", status: "done", turn: 1 }];
+    app.messageAgent.tick(host.cx);
+    await settle();
+  };
+  await start();
+  await finish();
+  assert.equal(app.commitSubject.value(), "Suggested subject");
+  assert.equal(app.commitBody.value(), "Suggested body");
+  app.commitSubject.set_value("");
+  app.commitBody.set_value("");
+  await start();
+  app.commitSubject.set_value("I typed this");
+  fieldEvent(ui, app.commitSubject, "change");
+  await finish();
+  assert.equal(app.commitSubject.value(), "I typed this");
+  app.commitSubject.set_value("");
+  await start();
+  stageFile(root, "other.txt");
+  await finish();
+  assert.equal(app.commitSubject.value(), "");
+  assert.equal(run(root, "rev-parse", "HEAD"), head);
+  assert.deepEqual(run(root, "diff", "--cached", "--name-only").split("\n"), ["other.txt", "stage.txt"]);
+});
+
+test("an agent claim disables the commit button and dims Stashes Apply and Drop", async (t) => {
+  const { root, app, host, find, click, settle, refresh } = await fixture(t);
+  writeFileSync(join(root, "base.txt"), "saved\n");
+  run(root, "stash", "push", "-qm", "saved");
+  stageFile(root);
+  await refresh();
+  app.commitSubject.set_value("must wait");
+  const head = run(root, "rev-parse", "HEAD");
+  const commitClick = find("gcc-commit").attrs.on_click;
+  const key = app.agentJob.key();
+  setShared("gitstave.jobs", { [key]: { state: "working", token: "claim", started: Date.now(), agent: { name: "Agent" } } });
+  commitClick({ modifiers: {} }, host.cx);
+  await settle();
+  assert.equal(run(root, "rev-parse", "HEAD"), head);
+  app.setView("stashes", host.cx);
+  await settle();
+  assert.equal(find("gcs-apply").attrs.opacity, 0.45);
+  assert.equal(find("gcs-drop").attrs.opacity, 0.45);
+  setShared("gitstave.jobs", {});
+  assert.equal(find("gcs-apply").attrs.opacity, undefined);
+  assert.equal(find("gcs-drop").attrs.opacity, undefined);
 });
 
 test("Commit all and Skip hooks have removable chips and reset after a commit", async (t) => {

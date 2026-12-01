@@ -72,6 +72,7 @@ export function writeRestoreFile(_repo, _reviewed, sha, path, _isCurrent, opts =
 }
 
 export function recentCommitMessages() { return Promise.resolve([]); }
+export function recentFixupTargets() { return Promise.resolve([]); }
 
 export function writeDiffLines(_repo, _reviewed, entry, action, patch, picked) {
   const c = ctl();

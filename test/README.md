@@ -37,7 +37,8 @@ node --test test/runtime-render.test.mjs
 - `actions.test.mjs` and `stashes.test.mjs` exercise Changes actions and stash
   operations in disposable Git repositories. The Changes checks include
   Amend, Skip hooks, Sign off, and Commit all's reviewed paths, queue, and
-  staged files after hook failure.
+  staged files after hook failure. They also cover staged changes carried to a
+  new branch, hook failure there, fixup, and Undo recording.
 - `operations.test.js` drives Continue, Skip and Abort with a failing inherited
   editor across merge, both rebase backends, cherry-pick, revert and am. It also
   covers later rebase conflicts, aborting during a replayed merge, empty picks
@@ -53,7 +54,9 @@ node --test test/runtime-render.test.mjs
 - `remote.test.js` uses local bare remotes to verify publish and tracking,
   remote choice and stale branches, configured push targets, force-push
   review and broken leases, staging during a pre-push hook, and conflicts
-  after a divergent pull.
+  after a divergent pull. Commit & push checks the exact OID, separate commit
+  and push hooks, retry, publish and tracking, mismatched upstreams and push
+  configuration, and HEAD or branch moves before or after the commit.
 - `ui-remote.test.js` drives the header and dialogs through the real Git layer.
 - `branches.test.mjs` uses disposable checkouts and bare remotes for branch,
   tag and remote actions, including stale refs and destinations, checkout
@@ -72,6 +75,9 @@ node --test test/runtime-render.test.mjs
   button, Amend prefill and upstream warning, Commit all's visible scope
   and untracked count, removable chips, mode resets, repository-local
   Sign off, and Recent messages with confirmation for draft replacement.
+  It also drives Shift, focus, pointer and click reconciliation, unavailable
+  push reasons, retry, branch and fixup selection, publish choice and the force
+  lease dialog, message agent results, and the Stashes write lock.
 - `commit-actions.test.js`: the History row menu's writes through
   writeCommitAction(), each in its own disposable repository: branch and tag
   creation (with Git's duplicate-name error and ref-name validation), merge
@@ -268,5 +274,7 @@ Fixtures live in the system temp folder and are removed when each file ends.
   in an isolated Herdr check, with seeded snapshots, narrow and wide
   layouts, and both palettes. It checks every rendered overlay against the
   case inventory, eagerly materializes virtual-list rows with the host's
-  handler rule, and reports the case on a throw or interruption. Native
-  cases are skipped when `herdr-app` is unavailable.
+  handler rule, and reports the case on a throw or interruption. The commit
+  cases cover Shift and armed push states, blocked reasons, retry and unknown
+  results, the branch, publish, fixup and agent menus, and the force review
+  and Stashes lock. Native cases are skipped when `herdr-app` is unavailable.

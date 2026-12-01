@@ -59,10 +59,10 @@ export class El {
   on_mouse_up(_btn, _fn) { return this.self(); }
   on_mouse_down_out(fn) { return this.set("on_mouse_down_out", fn); }
   on_window_mouse_up(btn, fn) { return this.set("on_window_mouse_up:" + btn, fn); }
-  on_mouse_move(_fn) { return this.self(); }
+  on_mouse_move(fn) { return this.set("on_mouse_move", fn); }
   on_window_mouse_move(fn) { return this.set("on_window_mouse_move", fn); }
   on_scroll_wheel(fn) { return this.set("on_scroll_wheel", fn); }
-  on_hover(_fn) { return this.self(); }
+  on_hover(fn) { return this.set("on_hover", fn); }
   on_key_down(_fn) { return this.self(); }
   on_modifiers_changed(fn) { return this.set("on_modifiers_changed", fn); }
   on_resize(fn) { return this.set("on_resize", fn); }

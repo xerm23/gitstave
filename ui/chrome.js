@@ -13,7 +13,10 @@ export function actionButton(id, label, onClick, t, opts = {}) {
     .text_size(compact ? 11 : 11.5).text_color(fg)
     .when(!disabled, (e) => e.cursor_pointer().hover((s) => s.bg(primary ? t.solid : t.hover).text_color(primary ? t.solid_foreground : t.foreground)))
     .when(disabled, (e) => e.opacity(0.45))
-    .when(Boolean(onClick), (e) => e.on_click((_e, cx) => { if (!disabled) onClick(cx); }))
+    .when(Boolean(onClick), (e) => e.on_click((event, cx) => {
+      if (opts.reconcileClick) onClick(cx, event);
+      else if (!disabled) onClick(cx);
+    }))
     .when(Boolean(glyph), (e) => e.child(svg(icon(glyph)).size(compact ? 11 : 12).flex_none().text_color(fg)))
     .child(label)
     .when(Boolean(hint), (e) => e.child(div().text_color(disabled ? t.dim : t.dim).text_size(10.5).child(hint)));

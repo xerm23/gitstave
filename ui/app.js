@@ -11,10 +11,10 @@ import {
   resolveRepo, listWorktrees, historySnapshot, historyPage, commitDetails, commitDiff,
   compareDetails, compareDiff, commitAncestor, commitAvailable, rebaseRange, fileHistory,
 } from "../history.js";
-import { readChanges, changeDiff, writeChanges, writeDiffLines, writeCommitAction, writeOperation, writeRestoreFile, worktreeState, headCommitMessage, recentCommitMessages, restoreFileState } from "../changes.js";
+import { readChanges, changeDiff, writeChanges, writeDiffLines, writeCommitAction, writeOperation, writeRestoreFile, worktreeState, headCommitMessage, recentCommitMessages, recentFixupTargets, restoreFileState } from "../changes.js";
 import { listStashes, createStash, applyStash, dropStash, stashRestriction, stashFiles, stashFileDiff } from "../stashes.js";
 import { samePath as sameWorktreePath } from "../git.js";
-import { writeRemote } from "../remote.js";
+import { commitForPush, commitPushBlock, readCommitPush, retryCommitPush, writeRemote } from "../remote.js";
 import { searchCommits } from "../search.js";
 import { remoteCommitUrl, saveCommitPatch, createWorktreeAt } from "../commit-extras.js";
 import { openWithDefault, openWebUrl, revealPaths, externalDiff } from "./outside.js";
@@ -41,6 +41,7 @@ import { pullPreference, remoteDialog, remoteProgress } from "./remote-view.js";
 import { Branches } from "./branches.js";
 import { branchBackdrop, renderBranches, renderBranchAsk } from "./branches-view.js";
 import { AgentJob } from "./agent-job.js";
+import { MessageAgent } from "./message-agent.js";
 import { agentCard, agentConfirmation, agentIndicator, agentResult } from "./agent-job-view.js";
 import { amendBlock, commitBlock, commitButtonState, commitSignOff, FOOTER_HEIGHT, rememberCommitSignOff, renderCommitMenu, renderRecentAsk } from "./commit-menu.js";
 import { renderStashes } from "./stashes-view.js";
@@ -330,6 +331,7 @@ export default class Gitstave extends View {
     this.writing = false; this.pendingWrites = 0; this.writeQueues = new Map();
     this.conflict = new ConflictWorkspace(this);
     this.agentJob = new AgentJob(this);
+    this.messageAgent = new MessageAgent(this);
     this.lastMessage = null; this.commitError = null;
     this.changePress = null; this.lastChangeClick = null;
     this.changeFilesCollapsed = false;
@@ -343,6 +345,8 @@ export default class Gitstave extends View {
     this.searchFocused = false;
     this.resetCommitOptions();
     this.commitMenu = null;
+    this.commitPushInfo = null;
+    this.commitPushRetry = null;
     this.recentCommitAsk = null;
     // The rows container's size (logical pixels, from its on_size_change) and
     // the pill a press is currently on — see diffButtonAt and diffPressed.
@@ -450,6 +454,7 @@ export default class Gitstave extends View {
     this.dropAsk = null;
     this.menuToken = null;
     this.commitSubject = InputState.new({ placeholder: "Commit subject" });
+    this.commitBranchField = InputState.new({ placeholder: "New branch name" });
     this.commitBody = TextareaState.new({ placeholder: "Description", rows: 2 });
     this.searchField = InputState.new({ placeholder: "Search files…" });
     this.branches = new Branches(this);
@@ -466,13 +471,23 @@ export default class Gitstave extends View {
     this.diffOptions = { whitespace: false, context: 3, side: false };
     this.diffFind = null;
     for (const field of [this.commitSubject, this.commitBody]) {
-      field.on("focus", () => { this.inputFocused = true; });
+      field.on("focus", (_e, cx) => {
+        this.inputFocused = true;
+        if (!this.commitPointer) this.setCommitShift(false, cx);
+      });
       field.on("blur", () => { this.inputFocused = false; });
+      field.on("change", () => {
+        if (this.messageAgent.job) this.messageAgent.job.discarded = true;
+      });
     }
-    this.searchField.on("focus", () => { this.searchFocused = true; this.inputFocused = true; });
+    this.searchField.on("focus", (_e, cx) => {
+      this.searchFocused = true; this.inputFocused = true;
+      if (!this.commitPointer) this.setCommitShift(false, cx);
+    });
     this.searchField.on("blur", () => { this.searchFocused = false; this.inputFocused = false; });
     this.commitSubject.on("submit", (_e, _cx) => this.commitBody.focus());
     this.commitBody.on("submit", (_e, cx) => this.commit(cx));
+    this.commitBranchField.on("submit", (_e, cx) => this.chooseCommitBranch(cx));
     // Live filtering: every keystroke re-filters the list without an Enter.
     this.searchField.on("change", (_e, cx) => {
       this.filesQuery = String(this.searchField.value() ?? "");
@@ -485,7 +500,10 @@ export default class Gitstave extends View {
     this.commitSearch.on("blur", () => { this.commitSearchFocused = false; this.inputFocused = false; });
     this.commitSearch.on("change", (_e, cx) => this.searchTextChanged(cx));
     this.commitSearch.on("submit", (_e, cx) => this.runSearchNow(cx));
-    this.diffFindField.on("focus", () => { this.diffFindFocused = true; this.inputFocused = true; });
+    this.diffFindField.on("focus", (_e, cx) => {
+      this.diffFindFocused = true; this.inputFocused = true;
+      if (!this.commitPointer) this.setCommitShift(false, cx);
+    });
     this.diffFindField.on("blur", () => { this.diffFindFocused = false; this.inputFocused = false; });
     this.diffFindField.on("change", (_e, cx) => {
       if (this.diffFind) { this.diffFind.query = String(this.diffFindField.value() ?? ""); this.diffFind.at = 0; }
@@ -529,6 +547,11 @@ export default class Gitstave extends View {
       }
       if (!this.syncSpace(cx)) { this.pumpMore(cx); this.receiveMenuCommand(cx); }
       this.agentJob.sync(cx);
+      this.messageAgent.tick(cx);
+      if ((this.commitShift || this.commitPointer) && this.commitInputBlocked()) {
+        this.commitPointer = false;
+        this.setCommitShift(false, cx);
+      }
       this.conflict.sync(cx);
       this.pumpDeco(cx);
       this.watchVisibility(cx);
@@ -563,6 +586,8 @@ export default class Gitstave extends View {
     this.searchField.set_value("");
     this.searchFocused = false;
     this.resetCommitOptions();
+    this.commitPushInfo = null;
+    this.commitPushRetry = null;
     this.stashMessage.set_value("");
     this.commitSearch.set_value("");
     this.commitSearchFocused = false;
@@ -805,6 +830,10 @@ export default class Gitstave extends View {
       // A push or drop from another terminal wakes only the stash view: no
       // history, changes or worktree read is spent on a stack that moved.
       stash: (cx) => this.watched("stash", () => this.queueStashes(cx)),
+      config: (cx) => {
+        this.commitPushInfo = null;
+        if (this.commitShift || this.commitPushArmed || this.commitMenu) this.loadCommitPush(cx);
+      },
     });
   }
 
@@ -953,7 +982,12 @@ export default class Gitstave extends View {
     if (!this.readable() || this.hidden()) return;
     const now = Date.now();
     if (now - this.lastPoll < POLL_MS) return;
-    if (this.view === "changes") cx.spawn(async (cx) => this.refreshChanges(cx, { refresh: true, quiet: true, dirty: true }));
+    if (this.view === "changes") {
+      // The write is already obtaining fresh status. Let it finish before
+      // polling, so the poll doesn't also open a preview of the old index.
+      if (this.writing) return;
+      cx.spawn(async (cx) => this.refreshChanges(cx, { refresh: true, quiet: true, dirty: true }));
+    }
     else if (this.watch.healthy && !this.watchRestarted) { this.lastPoll = now; return this.pollWorktrees(cx); }
     else if (this.view !== "reflog") this.readTab(cx);
     this.lastPoll = now; this.watchRestarted = false;
@@ -2933,6 +2967,7 @@ export default class Gitstave extends View {
     try {
       const raw = await readChanges(repo);
       if (this.changesSeq !== seq || !this.current(gen, root)) return;
+      this.messageAgent.observe(raw);
       const oldKey = this.changes.diffKey, oldSig = this.changes.diffSignature;
       this.metrics.changesRead = Date.now() - started;
       const normalized = normalizeChanges(raw);
@@ -2999,6 +3034,7 @@ export default class Gitstave extends View {
   }
 
   applyChanges(normalized, opts = {}) {
+    this.messageAgent.observe(normalized);
     const old = this.changes;
     const existing = new Set(normalized.entries.map((e) => e.key));
     const selected = new Set([...old.selected].filter((key) => existing.has(key)));
@@ -3368,6 +3404,12 @@ export default class Gitstave extends View {
     this.amendHead = null;
     this.amendMessage = null;
     this.skipCommitHooks = false;
+    this.commitBranch = null;
+    this.commitFixup = null;
+    this.commitModeSource = null;
+    this.commitPushArmed = null;
+    this.commitShift = false;
+    this.commitPointer = false;
   }
 
   commitAllPlan() {
@@ -3380,21 +3422,130 @@ export default class Gitstave extends View {
     return { entries, count: paths.size, untracked: entries.filter((entry) => entry.untracked).length, review: this.changes.review };
   }
 
-  commitButton() {
-    return commitButtonState({
+  commitButton(push = Boolean(this.commitPushArmed || this.commitShift), plan = this.commitPushArmed ?? {}) {
+    const button = commitButtonState({
       changes: this.changes, mode: this.commitMode, all: this.commitAll,
       validated: this.validated, writing: this.writing,
     });
+    if (this.worktreeLocked()) button.blocked = "This worktree is locked.";
+    if (button.mode === "fixup" && this.commitFixup) button.hint = `Fixup for ${this.commitFixup.subject}.`;
+    if (!push) return button;
+    const c = this.changes, info = this.commitPushInfo?.data;
+    const blocked = this.remoteBusy || this.remoteAsk ? "A remote action is in progress."
+      : ["branch", "fixup"].includes(button.mode) ? "Clear the current commit mode before pushing."
+      : this.commitPushInfo?.error || commitPushBlock(c, info, { ...plan, amend: button.mode === "amend" });
+    const target = plan.publish ? `${plan.publish}/${c.branch}` : c.upstream;
+    const earlier = c.ahead - (button.mode === "amend" ? 1 : 0);
+    const hint = target && !blocked ? `${plan.publish ? "Publishes" : "Pushes"} to ${target}`
+      + (earlier > 0 ? `, with ${earlier} earlier commit${earlier === 1 ? "" : "s"}` : "") : null;
+    return { ...button, push, plan, info, head: c.head, branch: c.branch, blocked: blocked || button.blocked, hint,
+      label: plan.force ? "Amend & review force push" : plan.publish ? "Commit & publish" : "Commit & push" };
+  }
+
+  commitInputBlocked() {
+    return this.view !== "changes" || hostWindow()?.active === false || this.fileHistory
+      || this.commitMenu || this.recentCommitAsk || this.remoteAsk || this.operationAsk
+      || this.branches.open || this.branches.ask || this.reflog.ask || this.conflict.prompt
+      || this.conflict.ask || this.agentJob.ask || this.worktreesOpen || this.remoteOpen
+      || this.discardAsk || this.discardRowsAsk || this.rowAsk || this.stashAsk
+      || this.dropAsk || this.restoreAsk || this.worktreeAsk || this.worktreeLocked();
+  }
+
+  setCommitShift(shift, cx) {
+    if (this.commitShift === shift) return;
+    this.commitShift = shift;
+    if (shift) this.loadCommitPush(cx);
+    if (!this.commitPushArmed) cx?.notify();
+  }
+
+  commitModifiers(event, cx) {
+    if (this.commitPushArmed) return;
+    this.setCommitShift(!this.commitInputBlocked() && (!this.inputFocused || this.commitPointer) && Boolean(event.modifiers?.shift), cx);
+  }
+
+  commitPointerChanged(over, cx) {
+    this.commitPointer = over;
+    if (!over && this.inputFocused) this.setCommitShift(false, cx);
+  }
+
+  commitPointerMoved(event, cx) {
+    this.commitPointer = true;
+    this.commitModifiers(event, cx);
+  }
+
+  clickCommit(painted, event, cx) {
+    if (this.commitInputBlocked()) return;
+    const shift = Boolean(event.modifiers?.shift);
+    if (!this.commitPushArmed && Boolean(painted.push) !== shift) {
+      this.setCommitShift(shift, cx);
+      return;
+    }
+    const now = this.commitButton(Boolean(shift || this.commitPushArmed));
+    if (painted.blocked || painted.label !== now.label || (painted.push &&
+      (painted.info !== now.info || painted.branch !== now.branch || painted.head !== now.head
+        || painted.plan.publish !== now.plan.publish || painted.plan.force !== now.plan.force))) return;
+    this.commit(cx, shift);
+  }
+
+  loadCommitPush(cx) {
+    const { repo, gen } = this, branch = this.changes.branch;
+    if (!repo || !this.validated || !branch || this.commitPushInfo?.branch === branch) return;
+    const state = this.commitPushInfo = { branch };
+    cx.spawn(async (cx) => {
+      try { state.data = await readCommitPush({ ...repo, branch }); }
+      catch (error) { state.error = String(error?.message ?? error); }
+      if (this.commitPushInfo === state && this.current(gen, repo.root)
+        && (this.commitMenu || this.commitShift || this.commitPushArmed)) cx.notify();
+    });
+  }
+
+  armCommitPush(plan, cx) {
+    if (plan && this.commitButton(true, plan).blocked) return;
+    this.commitPushArmed = plan;
+    this.commitShift = false;
+    this.commitError = null;
+    this.dismissCommitMenu(cx);
+  }
+
+  openCommitPublish(remotes, cx) {
+    if (remotes.length === 1) this.armCommitPush({ publish: remotes[0] }, cx);
+    else {
+      this.commitMenu = { publish: remotes };
+      cx.notify();
+    }
+  }
+
+  openCommitBranch(cx) {
+    this.commitMenu = { newBranch: true, head: this.changes.head, source: this.changes.branch };
+    this.commitBranchField.set_value("");
+    this.commitBranchField.focus();
+    cx.notify();
+  }
+
+  commitBranchInput(t) {
+    return Input.new(this.commitBranchField).id("gcc-commit-branch-name").h(28).text_color(t.foreground);
+  }
+
+  chooseCommitBranch(cx) {
+    const menu = this.commitMenu, name = String(this.commitBranchField.value() ?? "").trim();
+    if (!menu?.newBranch || !name || commitBlock(this.changes, this.validated, this.writing) || this.worktreeLocked()) return;
+    this.setCommitMode("branch", cx);
+    this.commitBranch = name;
+    this.commitModeSource = { head: menu.head, branch: menu.source };
   }
 
   toggleCommitMenu(cx) {
     if (this.commitMenu) { this.dismissCommitMenu(cx); return; }
+    this.commitShift = this.commitPointer = false;
+    this.commitPushInfo = null;
     this.commitMenu = {};
+    this.loadCommitPush(cx);
     this.handle.focus();
     cx.notify();
   }
 
   dismissCommitMenu(cx) {
+    if (this.commitMenu?.newBranch) this.commitBranchField.blur();
     this.commitMenu = null;
     cx.notify();
   }
@@ -3405,6 +3556,7 @@ export default class Gitstave extends View {
     if (mode === "all" && !all?.count) return;
 
     this.commitMode = mode;
+    this.commitPushArmed = null;
     this.commitAll = all;
     this.amendHead = mode === "amend" ? this.changes.head : null;
     this.commitError = null;
@@ -3446,17 +3598,24 @@ export default class Gitstave extends View {
     cx.notify();
   }
 
-  openRecentMessages(cx) {
+  openRecentMessages(cx, fixup = false) {
     const repo = this.repo, head = this.changes.head, gen = this.gen;
     if (!repo || !head) return;
-    const menu = { recent: true, head };
+    const menu = { recent: true, fixup, head, branch: this.changes.branch };
     this.commitMenu = menu;
     cx.notify();
     cx.spawn(async (cx) => {
-      try { menu.messages = await recentCommitMessages({ ...repo, head }); }
+      try { menu.messages = await (fixup ? recentFixupTargets : recentCommitMessages)({ ...repo, head }); }
       catch (error) { menu.error = error?.message || "Could not read recent messages."; }
       if (this.current(gen, repo.root) && this.commitMenu === menu) cx.notify();
     });
+  }
+
+  chooseFixup(menu, target, cx) {
+    if (this.commitMenu !== menu || this.changes.head !== menu.head || this.changes.branch !== menu.branch) return;
+    this.setCommitMode("fixup", cx);
+    this.commitFixup = target;
+    this.commitModeSource = { head: menu.head, branch: menu.branch };
   }
 
   hasCommitDraft() {
@@ -3488,12 +3647,14 @@ export default class Gitstave extends View {
     cx.notify();
   }
 
-  commit(cx) {
-    const button = this.commitButton();
+  commit(cx, shift = false) {
+    if (this.commitInputBlocked()) return;
+    const plan = this.commitPushArmed ?? {};
+    const button = this.commitButton(Boolean(shift || this.commitPushArmed), plan);
     if (button.blocked) { this.commitError = button.blocked; cx.notify(); return; }
     const subject = String(this.commitSubject.value() ?? "").trim();
     const body = String(this.commitBody.value() ?? "").trim();
-    if (!subject && !body) { this.commitError = "Write a commit message first."; cx.notify(); return; }
+    if (!subject && !body && button.mode !== "fixup") { this.commitError = "Write a commit message first."; cx.notify(); return; }
     const amend = button.mode === "amend";
     if (amend && this.amendHead !== this.changes.head) {
       this.setCommitMode("commit", cx);
@@ -3502,15 +3663,26 @@ export default class Gitstave extends View {
       return;
     }
     const all = button.mode === "all" ? this.commitAll : null;
+    const special = ["branch", "fixup"].includes(button.mode);
+    const { head, branch } = this.changes;
+    if (special && (this.commitModeSource?.head !== head || this.commitModeSource?.branch !== branch)) {
+      this.setCommitMode("commit", cx);
+      this.commitError = "The branch or HEAD changed. Review the commit again.";
+      cx.notify();
+      return;
+    }
     this.commitMenu = null;
     this.performWrite(cx, "commit", all?.entries ?? [], body ? `${subject}\n\n${body}` : subject,
-      { amend, all: Boolean(all), skipHooks: this.skipCommitHooks, signOff: this.commitSignOff() },
+      { amend, all: Boolean(all), skipHooks: this.skipCommitHooks, signOff: this.commitSignOff(),
+        newBranch: button.mode === "branch" ? this.commitBranch : null, fixup: button.mode === "fixup" ? this.commitFixup?.oid : null,
+        commitPush: button.push ? { ...plan, info: this.commitPushInfo?.data } : null },
       all ? all.review : this.changes.review);
   }
 
   performWrite(cx, action, entries, message = "", opts = {}, review = this.changes.review) {
     if (this.worktreeLocked()) return;
-    const repo = this.repo;
+    const repo = action === "commit" && this.repo
+      ? { ...this.repo, head: this.changes.head, branch: this.changes.branch } : this.repo;
     if (!repo) return;
     if (!this.validated) { this.lastMessage = "Validating the worktree before writing…"; cx.notify(); return; }
     if (this.syncSpace(cx)) return;
@@ -3519,11 +3691,16 @@ export default class Gitstave extends View {
     const amend = Boolean(opts.amend);
     this.pendingWrites++;
     this.writing = true;
-    if (action === "commit") this.commitError = null;
+    if (action === "commit") {
+      this.commitError = null;
+      this.commitPushRetry = null;
+    }
     cx.notify();
     const prior = this.writeQueues.get(root) ?? Promise.resolve();
-    const task = prior.catch(() => {}).then(() => writeChanges(repo, review, action, entries, commitMessage,
-      () => this.canWriteWorktree(gen, root), opts));
+    const current = () => this.canWriteWorktree(gen, root);
+    const task = prior.catch(() => {}).then(() => opts.commitPush
+      ? commitForPush(repo, review, entries, commitMessage, opts, opts.commitPush, () => current() && !this.remoteAsk)
+      : writeChanges(repo, review, action, entries, commitMessage, current, opts));
     this.writeQueues.set(root, task.catch(() => {}));
     cx.spawn(async (cx) => {
       let result;
@@ -3531,19 +3708,30 @@ export default class Gitstave extends View {
       catch (e) { result = { ok: false, message: String(e?.message ?? e) }; }
       this.pendingWrites = Math.max(0, this.pendingWrites - 1);
       this.writing = this.pendingWrites > 0;
-      if (this.closed) return;
-      if (!this.current(gen, root)) return;
+      if (this.closed || !this.current(gen, root)) { await result?.continuePush?.(); return; }
       // Any diff read that started before this write may hold pre-write data.
       this.changeDiffEpoch++;
-      const ok = Boolean(result?.ok);
-      if (ok) this.lastMessage = result?.message ?? (action === "commit" ? (amend ? "Amended HEAD." : "Committed.") : action === "stage" ? "Staged." : "Unstaged.");
+      const ok = Boolean(result?.ok || result?.code === "push-failed");
+      const committedState = action === "commit" && result?.changes;
+      const headMoved = committedState && (this.repo.head !== committedState.head || this.repo.branch !== committedState.branch);
+      if (ok) this.lastMessage = result?.message || (action === "commit" ? (amend ? "Amended HEAD." : "Committed.") : action === "stage" ? "Staged." : "Unstaged.");
       else this.lastMessage = result?.message ?? "The write failed.";
       if (action === "commit") {
         if (ok) {
-          this.commitSubject.set_value(""); this.commitBody.set_value(""); this.commitError = null;
+          if (!opts.fixup) { this.commitSubject.set_value(""); this.commitBody.set_value(""); }
+          this.commitError = null;
           this.resetCommitOptions();
+          if (result.code === "push-failed") this.commitError = result.message;
         }
-        else this.commitError = result?.message ?? "Commit failed.";
+        else {
+          if (opts.newBranch && committedState?.branch === opts.newBranch) this.commitMode = "commit";
+          this.commitError = result?.message ?? "Commit failed.";
+        }
+        if (headMoved) {
+          const { head, branch, detached, unborn } = committedState;
+          this.repo = { ...this.repo, head, branch, detached, empty: unborn };
+          rememberRepo(root, this.repo);
+        }
       }
       if (result?.changes) this.applyChanges(normalizeChanges(result.changes), { cx });
       else this.refreshChanges(cx, { refresh: true, quiet: true, dirty: true });
@@ -3557,17 +3745,53 @@ export default class Gitstave extends View {
         }
       }
       if (ok && action === "commit") {
+        if (result.changes && this.view === "changes" && this.watch.healthy) this.lastPoll = Date.now();
         this.refreshHistory(cx, { refresh: true, quiet: true });
       } else if (ok && this.changes.primary) {
         const entry = this.findChangeEntry(this.changes.primary);
         if (entry) this.openChangeDiff(cx, entry, { force: true });
       } else if (!ok) {
         this.refreshChanges(cx, { refresh: true, quiet: true, dirty: true });
+        if (headMoved) this.refreshHistory(cx, { refresh: true, quiet: true });
       }
       putChanges(root, this.changesCacheState());
       this.saveChangesSelection();
+      if (result?.forceReview) {
+        const { target, repo } = result.forceReview;
+        this.performRemote(cx, "review-force", { target }, repo);
+      }
       cx.notify();
+      if (result?.continuePush) await this.finishCommitPush(repo, gen, result.continuePush, cx);
     });
+  }
+
+  retryCommitPush(cx) {
+    const attempt = this.commitPushRetry, gen = this.gen;
+    if (!attempt || this.remoteDisabled("push") || this.syncSpace(cx)) return;
+    this.commitPushRetry = null;
+    cx.spawn(async (cx) => {
+      await this.finishCommitPush(attempt.repo, gen,
+        () => retryCommitPush(attempt, () => this.canWriteWorktree(gen, attempt.repo.root)), cx);
+    });
+  }
+
+  async finishCommitPush(repo, gen, runPush, cx) {
+    const started = Date.now();
+    const busy = { repo, gen, action: "push", label: "Pushing", started, lastTick: started };
+    this.remoteBusy = busy;
+    cx.notify();
+    const result = await runPush();
+    if (this.remoteBusy === busy) this.remoteBusy = null;
+    if (!this.current(gen, repo.root)) return;
+    this.lastMessage = result.message;
+    this.commitError = result.ok ? null : result.message;
+    this.commitPushRetry = result.retry ?? null;
+    const head = result.retry?.repo.head ?? this.changes.head;
+    this.remoteRejected = result.rejected ? { ...result.rejected, gen, repo: { ...repo, head } } : null;
+    this.commitPushInfo = null;
+    if (this.commitShift || this.commitMenu || this.commitPushArmed) this.loadCommitPush(cx);
+    this.refreshChanges(cx, { refresh: true, quiet: true });
+    cx.notify();
   }
 
   requestOperation(action, cx, manual = false) {
@@ -4422,6 +4646,8 @@ export default class Gitstave extends View {
     if (this.menuToken) setShared("gitstave.menu." + this.menuToken, null);
     this.menuToken = token;
     this.menuCapture = { review: this.changes.review, root: this.repo.root, gen: this.gen, keys: entries.map((e) => e.key) };
+    this.commitPointer = false;
+    this.setCommitShift(false, cx);
     this.handle.focus();
     openOverlay({
       mod: "gitstave", kind: "popup", width: 250,
@@ -5218,6 +5444,7 @@ export default class Gitstave extends View {
     this.diffSelect = null; this.diffDrag = null; this.diffHover = null;
     this.historyDrag = false; this.rowMenu = null;
     this.commitMenu = null; this.recentCommitAsk = null;
+    this.commitShift = this.commitPointer = false;
     this.view = view; this.pane = "list"; this.worktreesOpen = false; this.remoteOpen = false;
     this.fileHistory = null;
     cx.notify();
@@ -5259,9 +5486,11 @@ export default class Gitstave extends View {
       return v_flex().id("gitstave").size_full().bg(t.surface).text_color(t.foreground)
         .child(emptyState("Gitstave", "Checking the view.", t, { glyph: "graph" }));
     }
+    if ((this.commitShift || this.commitPointer) && this.commitInputBlocked()) this.commitShift = this.commitPointer = false;
     return v_flex().id("gitstave").size_full().min_h(0).relative().overflow_hidden().bg(t.surface)
       .text_color(t.foreground).text_size(11.5).track_focus(this.handle)
       .on_key_down((e, cx) => this.keyDown(e, cx))
+      .on_modifiers_changed((e, cx) => this.commitModifiers(e, cx))
       .on_mouse_down("left", (_e, cx) => {
         if (!this.inputFocused) this.handle.focus();
         cx.notify();
@@ -5958,6 +6187,7 @@ export default class Gitstave extends View {
     this.branches?.release();
     this.gen++;
     this.watch.cancel();
+    await this.messageAgent.close();
     try { this.historyScroll.release(); } catch {}
     try { this.rowMenuScroll.release(); } catch {}
     try { this.filesScroll.release(); } catch {}
@@ -5970,6 +6200,7 @@ export default class Gitstave extends View {
     try { this.stashDiffScroll.release(); } catch {}
     try { this.fileHistoryScroll.release(); } catch {}
     try { this.commitSubject.release(); } catch {}
+    try { this.commitBranchField.release(); } catch {}
     try { this.commitBody.release(); } catch {}
     try { this.searchField.release(); } catch {}
     try { this.stashMessage.release(); } catch {}

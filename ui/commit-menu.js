@@ -31,6 +31,8 @@ export function commitButtonState({ changes, mode, all, validated, writing }) {
   if (mode === "all") {
     return { mode, label: `Commit all ${files(all.count)}`, blocked: blocked || (all.count ? null : "No changes to commit.") };
   }
+  if (mode === "branch") return { mode, label: "Commit to new branch", blocked: blocked || (!changes.stagedCount ? "Stage files to commit." : null) };
+  if (mode === "fixup") return { mode, label: "Fixup commit", blocked: blocked || (!changes.stagedCount ? "Stage files to commit." : null) };
   return { mode: "commit", label: `Commit ${files(changes.stagedCount)}`, blocked: blocked || (changes.stagedCount ? null : "Stage files to commit.") };
 }
 
@@ -66,9 +68,15 @@ export function commitControls(app, t, button) {
   return h_flex().id("gcc-commit-controls").min_w(0).flex_wrap().justify_end().items_center().gap(4)
     .when(button.mode === "amend", (e) => e.child(removeChip("gcc-chip-amend", "Amend", t, (cx) => app.setCommitMode("commit", cx))))
     .when(button.mode === "all", (e) => e.child(removeChip("gcc-chip-all", "Commit all", t, (cx) => app.setCommitMode("commit", cx))))
+    .when(button.mode === "branch", (e) => e.child(removeChip("gcc-chip-branch", app.commitBranch, t, (cx) => app.setCommitMode("commit", cx))))
+    .when(button.mode === "fixup", (e) => e.child(removeChip("gcc-chip-fixup", "Fixup", t, (cx) => app.setCommitMode("commit", cx))))
+    .when(Boolean(app.commitPushArmed), (e) => e.child(removeChip("gcc-chip-push", app.commitPushArmed.publish ? "Publish" : "Push", t, (cx) => app.armCommitPush(null, cx))))
     .when(app.skipCommitHooks, (e) => e.child(removeChip("gcc-chip-skip-hooks", "Skip hooks", t, (cx) => app.setSkipCommitHooks(false, cx))))
     .child(h_flex().flex_none().gap(1).items_center()
-      .child(actionButton("gcc-commit", button.label, (cx) => app.commit(cx), t, { primary: true, disabled: Boolean(button.blocked) }))
+      .child(actionButton("gcc-commit", button.label, (cx, event) => app.clickCommit(button, event, cx), t,
+        { primary: true, disabled: Boolean(button.blocked), reconcileClick: true })
+        .w(180).justify_center().on_hover((over, cx) => app.commitPointerChanged(over, cx))
+        .on_mouse_move((event, cx) => app.commitPointerMoved(event, cx)))
       .child(div().id("gcc-commit-arrow").w(ARROW_WIDTH).h(BUTTON_HEIGHT).flex_none().rounded(6)
         .flex().items_center().justify_center().bg(t.solid).text_color(t.solid_foreground)
         .cursor_pointer().hover((e) => e.opacity(0.85)).on_click((_e, cx) => app.toggleCommitMenu(cx)).child("⌃")));
@@ -91,23 +99,48 @@ export function renderCommitMenu(app, t) {
     .max_h(Math.max(1, (app.height || 480) - MENU_BOTTOM - 8)).overflow_y_scroll()
     .p(4).rounded(6).bg(t.popover).border_1().border_color(t.border).shadow_md()
     .on_mouse_down("left", (_e, cx) => cx.stop_propagation());
-  if (menu.recent) {
+  if (menu.newBranch) {
+    shell.child(item("gcc-recent-back", "‹ Commit options", t, (cx) => app.showCommitOptions(cx)))
+      .child(app.commitBranchInput(t))
+      .child(item("gcc-commit-branch-pick", "Use this branch", t, (cx) => app.chooseCommitBranch(cx)));
+  } else if (menu.publish) {
+    shell.child(item("gcc-recent-back", "‹ Commit options", t, (cx) => app.showCommitOptions(cx)))
+      .children(menu.publish.map((remote, i) => item(`gcc-publish-${i}`, remote, t, (cx) => app.armCommitPush({ publish: remote }, cx))));
+  } else if (menu.agent) {
+    shell.child(item("gcc-recent-back", "‹ Commit options", t, (cx) => app.showCommitOptions(cx)));
+    if (menu.agents?.length) shell.children(menu.agents.map((agent, i) => item(`gcc-message-agent-${i}`, agent.name, t,
+      (cx) => app.messageAgent.start(agent, cx))));
+    else shell.child(div().px(8).py(5).child(menu.error || (menu.agents ? "No installed agents." : "Reading installed agents…")));
+  } else if (menu.recent) {
     shell.child(item("gcc-recent-back", "‹ Commit options", t, (cx) => app.showCommitOptions(cx)));
     if (menu.messages?.length) {
-      shell.children(menu.messages.map((message, i) => item(`gcc-recent-${i}`, message.subject || message.body.split("\n")[0], t,
-        (cx) => app.chooseRecentMessage(menu, message, cx))));
+      shell.children(menu.messages.map((message, i) => item(`gcc-recent-${i}`, message.subject || message.body?.split("\n")[0] || message.oid?.slice(0, 8) || "(empty message)", t,
+        (cx) => menu.fixup ? app.chooseFixup(menu, message, cx) : app.chooseRecentMessage(menu, message, cx))));
     } else {
       shell.child(div().px(8).py(5).text_size(10).text_color(t.dim)
         .child(menu.error || (menu.messages ? "No recent messages." : "Reading recent messages…")));
     }
   } else {
     const all = app.commitAllPlan();
+    const remote = app.commitPushInfo?.data;
+    const publish = remote?.branch === c.branch && !remote.upstream && !c.upstream ? remote.remotes : [];
+    const push = app.commitButton(true, {});
+    const staged = blocked || (!c.stagedCount ? "Stage files to commit." : null);
     shell.child(item("gcc-commit-amend", "Amend last commit", t, (cx) => app.setCommitMode("amend", cx),
       { blocked: blocked || amendBlock(c), detail: amendWarning(c), checked: app.commitMode === "amend" }))
       .child(item("gcc-commit-all", `Commit all changes (${all.count})`, t, (cx) => app.setCommitMode("all", cx, all),
         { blocked: blocked || (!all.count ? "No changes to commit." : null),
           detail: all.untracked ? `Includes ${all.untracked} untracked ${all.untracked === 1 ? "file" : "files"}.` : null,
           checked: app.commitMode === "all" }))
+      .child(item("gcc-commit-push", "Commit & push", t, (cx) => app.armCommitPush({}, cx),
+        { blocked: push.blocked, detail: push.hint, checked: Boolean(app.commitPushArmed && !app.commitPushArmed.publish && !app.commitPushArmed.force) }))
+      .when(Boolean(publish.length), (e) => e.child(item("gcc-commit-publish", "Commit & publish…", t,
+        (cx) => app.openCommitPublish(publish, cx), { blocked: app.commitButton(true, { publish: publish[0] }).blocked })))
+      .when(app.commitMode === "amend" && Boolean(amendWarning(c)) && !app.commitButton(true, { force: true }).blocked,
+        (e) => e.child(item("gcc-commit-force", "Amend & review force push", t, (cx) => app.armCommitPush({ force: true }, cx))))
+      .child(item("gcc-commit-branch", "Commit to a new branch…", t, (cx) => app.openCommitBranch(cx), { blocked: staged }))
+      .child(item("gcc-commit-fixup", "Fixup into a commit…", t, (cx) => app.openRecentMessages(cx, true),
+        { blocked: staged || (!c.head ? "There are no commits yet." : null) }))
       .child(div().h(1).flex_none().bg(t.border))
       .child(item("gcc-commit-skip-hooks", "Skip hooks, this commit", t, (cx) => app.setSkipCommitHooks(!app.skipCommitHooks, cx),
         { blocked, checked: app.skipCommitHooks }))
@@ -115,7 +148,10 @@ export function renderCommitMenu(app, t) {
         { blocked: !app.validated ? "Validating the worktree before writing…" : null, checked: app.commitSignOff() }))
       .child(div().h(1).flex_none().bg(t.border))
       .child(item("gcc-commit-recent", "Recent messages ›", t, (cx) => app.openRecentMessages(cx),
-        { blocked: !c.head ? "There are no commits yet." : null }));
+        { blocked: !c.head ? "There are no commits yet." : null }))
+      .child(item("gcc-commit-message-agent", "Write message with agent…", t, (cx) => app.messageAgent.choose(cx),
+        { blocked: staged || (app.hasCommitDraft() ? "Clear the draft to use an agent." : null)
+          || (app.messageAgent.job ? "An agent is writing a message." : null) }));
   }
   return div().absolute().inset_0()
     .child(div().absolute().inset_0().on_mouse_down("left", (_e, cx) => {

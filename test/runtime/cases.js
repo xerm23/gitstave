@@ -206,6 +206,109 @@ for (const [mode, label] of Object.entries({ commit: "Commit 1 file", amend: "Am
   }, { expect: ["gcc-commit-menu", label] });
 }
 
+const commitPush = (app) => {
+  changes(app);
+  app.commitPushInfo = { branch: "main", data: { branch: "main", upstream: target, push: target, remotes: ["origin"] } };
+};
+const unpublished = (app) => {
+  commitPush(app);
+  app.changes.upstream = null;
+  app.commitPushInfo.data.upstream = null;
+  app.commitPushInfo.data.remotes.push("backup");
+};
+
+cases["Commit options for an unpublished branch"] = overlay("renderCommitMenu", "gcc-commit-publish", (app) => {
+  unpublished(app); app.commitMenu = {};
+}, { narrow: true });
+cases["Commit publish remote picker"] = overlay("renderCommitMenu", "gcc-publish-1", (app) => {
+  unpublished(app); app.commitMenu = { publish: app.commitPushInfo.data.remotes };
+});
+cases["Commit publish armed"] = view(["Commit & publish", "Publishes to origin/main", "gcc-chip-push"], (app) => {
+  unpublished(app); app.commitPushArmed = { publish: "origin" };
+});
+cases["Commit push armed"] = view(["Commit & push", "Pushes to origin/main", "1 earlier commit", "gcc-chip-push"], (app) => {
+  commitPush(app); app.commitPushArmed = {};
+});
+cases["Commit push while Shift is held"] = view(["Commit & push", "Pushes to origin/main"], (app) => {
+  commitPush(app); app.commitShift = true;
+});
+cases["Amend force-push option"] = overlay("renderCommitMenu", "gcc-commit-force", (app) => {
+  commitPush(app); app.commitMenu = {}; app.commitMode = "amend"; app.changes.ahead = 0;
+});
+cases["Amend and review force push armed"] = view(["Amend & review force push", "gcc-chip-push", "gcc-chip-amend"], (app) => {
+  commitPush(app); app.commitPushArmed = { force: true }; app.commitMode = "amend"; app.changes.ahead = 0;
+});
+cases["Amended commit force-push confirmation"] = overlay("remoteDialog", "gc-remote-confirm-force", (app) => {
+  changes(app); app.remoteAsk = { code: "confirm-force", target, expected: parent, commits: [commits[1]] };
+}, { expect: ["gcc-commit-form", "gc-remote-confirm-force", "runtime-rows-gc-force-commits", "Add example"], narrow: true });
+
+for (const [name, text, setup] of [
+  ["while checking", "Checking the push destination", (app) => { app.commitPushInfo.data = null; }],
+  ["detached", "Checkout a branch before pushing", (app) => { app.changes.branch = null; }],
+  ["unpublished", "Publish the branch first", unpublished],
+  ["with another upstream name", "Upstream is origin/topic", (app) => {
+    app.commitPushInfo.data.upstream = { remote: "origin", ref: "refs/heads/topic" };
+  }],
+  ["with a local upstream", "Upstream is local branch topic", (app) => {
+    app.commitPushInfo.data.upstream = { remote: ".", ref: "refs/heads/topic" };
+  }],
+  ["with a different push destination", "Push targets backup/main", (app) => {
+    app.commitPushInfo.data.push = { ...target, remote: "backup" };
+  }],
+  ["with no comparison", "Fetch origin to compare", (app) => { app.changes.upstreamKnown = false; }],
+  ["behind upstream", "Pull first", (app) => { app.changes.behind = 2; }],
+  ["already pushing", "A remote action is in progress", (app) => {
+    app.remoteBusy = { action: "push", label: "Pushing", started: Date.now(), gen: app.gen, repo: app.repo };
+  }],
+  ["amending a published commit", "Amending requires a force push", (app) => { app.commitMode = "amend"; app.changes.ahead = 0; }],
+  ["while validating", "Validating the worktree before writing", (app) => { app.validated = false; }],
+  ["with an empty index", "Stage files to commit", (app) => { app.changes.stagedCount = 0; }],
+  ["while writing", "A write is in progress", (app) => { app.writing = true; }],
+  ["with a config error", "Cannot read push destination", (app) => { app.commitPushInfo.error = "Cannot read push destination"; }],
+]) cases[`Commit push ${name}`] = view(["Commit & push", text], (app) => {
+  commitPush(app); app.commitPushArmed = {}; setup(app);
+});
+
+cases["Retry after Commit and push failure"] = view(["Committed. Push failed", "gcc-retry-push"], (app) => {
+  commitPush(app); app.commitError = "Committed. Push failed: remote rejected the update."; app.commitPushRetry = { target };
+});
+cases["Commit push result unknown"] = view(["gcc-commit-form", "gcc-commit-error", "The push result is unknown"], (app) => {
+  commitPush(app); app.commitError = "Committed. The push result is unknown.";
+});
+cases["Commit new branch name"] = overlay("renderCommitMenu", "gcc-commit-branch-name", (app) => {
+  changes(app); app.commitMenu = { newBranch: true, head, source: "main" }; app.commitBranchField.set_value("topic/changes");
+}, { narrow: true });
+cases["Commit to a new branch armed"] = view(["Commit to new branch", "gcc-chip-branch", "topic/changes"], (app) => {
+  changes(app); app.commitMode = "branch"; app.commitBranch = "topic/changes";
+});
+cases["Fixup commit picker loading"] = overlay("renderCommitMenu", "Reading recent messages", (app) => {
+  changes(app); app.commitMenu = { recent: true, fixup: true, head, branch: "main" };
+}, { expect: ["gcc-commit-form", "Reading recent messages"] });
+cases["Fixup commit picker populated"] = overlay("renderCommitMenu", "gcc-recent-1", (app) => {
+  changes(app); app.commitMenu = { recent: true, fixup: true, head, branch: "main",
+    messages: [{ oid: head, subject: commits[0].subject }, { oid: parent, subject: "" }] };
+}, { expect: ["gcc-recent-0", "gcc-recent-1", parent.slice(0, 8)] });
+cases["Fixup commit picker failed"] = overlay("renderCommitMenu", "Could not read commits", (app) => {
+  changes(app); app.commitMenu = { recent: true, fixup: true, error: "Could not read commits" };
+}, { expect: ["gcc-commit-form", "Could not read commits"] });
+cases["Fixup commit armed"] = view(["Fixup commit", "Fixup for Update example", "gcc-chip-fixup"], (app) => {
+  changes(app); app.commitMode = "fixup"; app.commitFixup = { oid: head, subject: commits[0].subject };
+});
+for (const [name, marker, menu] of [
+  ["loading", "Reading installed agents", { agent: true }],
+  ["empty", "No installed agents", { agent: true, agents: [] }],
+  ["failed", "Could not read installed agents", { agent: true, error: "Could not read installed agents" }],
+  ["populated", "gcc-message-agent-0", { agent: true, agents: [{ name: "Example Agent" }] }],
+]) cases[`Commit message agent picker ${name}`] = overlay("renderCommitMenu", marker, (app) => {
+  changes(app); app.commitMenu = menu;
+});
+cases["Commit message agent writing"] = view(["The agent is drafting a commit message"], (app) => {
+  changes(app); app.messageAgent.job = {};
+});
+cases["Commit message agent failed"] = view(["gcc-commit-form", "gcc-commit-error", "The agent did not return a commit message"], (app) => {
+  changes(app); app.commitError = "The agent did not return a commit message.";
+});
+
 const stashSetup = cases["Stash list, files and diff"].setup;
 cases["Narrow stash list"] = view(["runtime-rows-gc-stashes-"], stashSetup, { narrow: true });
 cases["Narrow stash diff"] = view(["gcs-back", "runtime-rows-gc-stash-diff-"], (app, cx, h) => {
@@ -226,6 +329,10 @@ const agentCase = (state, outcome, extra = {}) => (app, _cx, { setShared }) => {
   if (outcome === "launch-error") conflicted(app);
   setShared("gitstave.jobs", { [app.conflict.key()]: job });
 };
+cases["Stash buttons during an agent lock"] = view(["gcs-apply", "gcs-drop", "The agent is resolving conflicts in this worktree"], (app, cx, h) => {
+  agentCase("working", null)(app, cx, h);
+  stashSetup(app, cx, h);
+});
 
 for (const [name, state, outcome, extra, detail] of [
   ["starting", "starting", null, { started: 0 }, "Waiting for the agent"],

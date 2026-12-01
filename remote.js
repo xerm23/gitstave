@@ -2,7 +2,7 @@
 // A pull owns the queue through integration. Fetch and push check on the
 // queue, then release it before running Git. Pushes name one destination.
 import { git, gitError, HOOK_TIMEOUT_MS, READ, resolveRepo, samePath } from "./git.js";
-import { enqueueGit, gitQueueKey, readChanges, staleReason } from "./changes.js";
+import { enqueueGit, gitQueueKey, readChanges, staleReason, writeChanges } from "./changes.js";
 import { beginUndoPush, recordHeadUndo } from "./undo-record.js";
 
 const HEADS = "refs/heads/";
@@ -88,10 +88,10 @@ const upstream = (config, branch) => {
   return remote && refs?.length === 1 && refs[0].startsWith(HEADS) ? { remote, ref: refs[0] } : null;
 };
 
-function mappedRef(spec, branch, source, checkedOut) {
+function mappedRef(spec, branch, source, checkedOut, destPrefix = HEADS) {
   const [from, to] = spec.replace(/^\+/, "").split(":");
   if (from === source || from === branch || (checkedOut && from === "HEAD")) {
-    return to ? (to.startsWith("refs/") ? to : HEADS + to) : source;
+    return to ? (to.startsWith("refs/") ? to : destPrefix + to) : source;
   }
   const star = from.indexOf("*");
   if (star < 0 || !to?.includes("*")) return null;
@@ -99,7 +99,7 @@ function mappedRef(spec, branch, source, checkedOut) {
   const match = prefix.startsWith("refs/") ? source : branch;
   if (!match.startsWith(prefix) || !match.endsWith(suffix) || match.length < prefix.length + suffix.length) return null;
   const ref = to.replace("*", match.slice(prefix.length, match.length - suffix.length));
-  return ref.startsWith("refs/") ? ref : HEADS + ref;
+  return ref.startsWith("refs/") ? ref : destPrefix + ref;
 }
 
 /**
@@ -141,6 +141,148 @@ async function destination(repo, target) {
 
 const sameTarget = (a, b) => a && b && a.remote === b.remote && a.ref === b.ref;
 const sameDestination = (a, b) => sameTarget(a, b) && JSON.stringify(a.urls) === JSON.stringify(b.urls);
+
+// Read on opening Commit options or pressing Shift, and again inside the
+// write queue. Ordinary Changes reads don't need to run git config.
+export async function readCommitPush(repo) {
+  const config = await remoteConfig(repo);
+  const remotes = [...new Set([...config.keys()].filter((key) => /^remote\..+\.(url|pushurl)$/.test(key))
+    .map((key) => key.slice(7, key.lastIndexOf("."))))].sort();
+  const push = await resolvePushTarget(repo, repo.branch, config);
+  return {
+    branch: repo.branch, upstream: upstream(config, repo.branch), push, remotes,
+    destinations: Object.fromEntries(remotes.map((name) => [name, [
+      config.get(`remote.${name}.url`), config.get(`remote.${name}.pushurl`), config.get(`remote.${name}.fetch`),
+    ]])),
+  };
+}
+
+export function commitPushBlock(changes, info, { publish, amend, force } = {}) {
+  if (!changes.branch) return "Checkout a branch before pushing.";
+  if (!info || info.branch !== changes.branch) return "Checking the push destination…";
+  const { upstream: track, push, remotes } = info;
+  if (publish) {
+    if (track || changes.upstream) return "This branch already has an upstream.";
+    if (!remotes.includes(publish)) return `Remote ${publish} is no longer configured.`;
+    return null;
+  }
+  if (!track) return "Publish the branch first.";
+  if (track.remote === "." || track.ref !== HEADS + changes.branch || !sameTarget(track, push)) {
+    const tracking = track.remote === "." ? `local branch ${track.ref.slice(HEADS.length)}` : label(track);
+    return `Upstream is ${tracking}. Push targets ${push ? label(push) : "no single remote branch"}.`;
+  }
+  if (!changes.upstreamKnown) return `Fetch ${track.remote} to compare with ${label(track)}.`;
+  if (changes.behind) return "Pull first.";
+  if (amend && changes.head && changes.ahead === 0 && !force) {
+    return `HEAD is already on ${label(track)}. Amending requires a force push.`;
+  }
+  return null;
+}
+
+const sameConfig = (a, b, remote) => a.branch === b.branch
+  && JSON.stringify([a.upstream, a.push, a.destinations[remote]]) === JSON.stringify([b.upstream, b.push, b.destinations[remote]]);
+
+/** Commit the reviewed index and reserve its exact OID for the push phase. */
+export async function commitForPush(repo, review, entries, message, options, plan, isCurrent = () => true) {
+  const current = () => isCurrent() !== false;
+  const { info, publish, force } = plan;
+  const target = publish ? { remote: publish, ref: HEADS + repo.branch } : info?.upstream;
+  let prepared, attempt, endPush;
+  try {
+    const committed = await writeChanges(repo, review, "commit", entries, message, current, {
+      ...options,
+      push: {
+        async check(before) {
+          if (before.branch !== repo.branch || before.head !== repo.head) return stale();
+          const live = await readCommitPush(repo);
+          if (!info || !target || !sameConfig(info, live, target.remote)) return stale();
+          const reason = commitPushBlock(before, live, { publish, amend: options.amend, force });
+          if (reason) return reply("invalid", reason, before);
+          prepared = await destination(repo, target);
+          const [worktree, latest] = await Promise.all([resolveRepo(repo.root), readChanges(repo)]);
+          if (!worktree || !samePath(worktree.root, repo.root) || !samePath(worktree.gitDir, repo.gitDir)
+            || worktree.head !== before.head || worktree.branch !== before.branch
+            || latest.branch !== before.branch || staleReason(repo, before.review, latest, [])) return stale();
+          const moved = commitPushBlock(latest, live, { publish, amend: options.amend, force });
+          if (moved) return reply("invalid", moved, latest);
+        },
+        reserve(output, changes) {
+          // Git's summary contains the full OID with core.abbrev=no. Reject a
+          // different HEAD even when a post-commit hook moved it successfully.
+          const prefix = `[${repo.branch}`;
+          const written = output?.stdout.split(/\r?\n/).some((line) => line.startsWith(prefix) &&
+            [`${prefix} ${changes?.head}]`, `${prefix} (root-commit) ${changes?.head}]`]
+              .some((start) => line.startsWith(start)));
+          if (!written || changes.branch !== repo.branch || !oid(changes.head)) return;
+          attempt = { repo: { ...repo, head: changes.head }, info, target: prepared, publish };
+          if (!force) endPush = beginUndoPush(repo);
+        },
+      },
+    });
+    if (!committed.ok) return committed;
+    if (!attempt) {
+      return reply("push-failed", "Committed. Push failed: The new commit could not be verified on the selected branch.", committed.changes);
+    }
+    if (force) return { ...committed, forceReview: attempt };
+    let continuation;
+    return { ...committed, continuePush: () => continuation ??= retryCommitPush(attempt, current, committed.changes, endPush) };
+  } catch (error) {
+    endPush?.();
+    return reply("git-error", String(error?.message ?? error));
+  }
+}
+
+export async function writeCommitAndPush(repo, review, entries, message, options, plan, isCurrent) {
+  const result = await commitForPush(repo, review, entries, message, options, plan, isCurrent);
+  return result.continuePush ? result.continuePush() : result;
+}
+
+/** Retry only the push. The saved OID and destination must still be current. */
+export async function retryCommitPush(attempt, isCurrent = () => true, changes = null, reserved = null) {
+  const { repo, info, target, publish } = attempt;
+  const current = () => isCurrent() !== false;
+  let retry = attempt, code;
+  try {
+    const checked = await enqueueGit(gitQueueKey(repo), async () => {
+      if (!current()) return cancelled();
+      const live = await resolveRepo(repo.root);
+      if (!live || !samePath(live.root, repo.root) || !samePath(live.gitDir, repo.gitDir) || live.head !== repo.head || live.branch !== repo.branch) return stale();
+      const config = await readCommitPush(repo);
+      if (!sameConfig(info, config, target.remote) || !sameDestination(target, await destination(repo, target))) return stale();
+      reserved ??= beginUndoPush(repo);
+      return null;
+    });
+    const result = checked ?? await executePush(repo, "push", {}, { target, publish: false }, current);
+    code = result.code;
+    if (code === "unknown") {
+      return reply("push-failed", `Committed. ${result.message}`, result.changes ?? changes);
+    }
+    if (result.ok) {
+      retry = null;
+      if (!publish) return reply("ok", `Committed. ${result.message}`, result.changes ?? changes);
+      const tracked = await enqueueGit(gitQueueKey(repo), async () => {
+        if (!current()) return cancelled();
+        const live = await resolveRepo(repo.root);
+        if (live?.head !== repo.head || live?.branch !== repo.branch || !samePath(live.gitDir, repo.gitDir)
+          || !sameConfig(info, await readCommitPush(repo), target.remote) || !current()) return stale();
+        const spec = info.destinations[publish][2] ?? [];
+        const local = spec.map((rule) => mappedRef(rule, repo.branch, target.ref, false, "refs/remotes/")).find(Boolean);
+        if (!local) return reply("invalid", "The remote has no fetch refspec for this branch.");
+        const set = await git(repo.root, ["branch", `--set-upstream-to=${local}`, "--", repo.branch]);
+        return set.code === 0 ? reply("ok", "") : reply("git-error", gitError(set));
+      });
+      return reply("ok", tracked.ok ? `Committed. Published to ${label(target)}.`
+        : `Committed and pushed to ${label(target)}. Upstream setup failed: ${tracked.message}`, await freshChanges(repo));
+    }
+    if (["stale", "cancelled"].includes(code)) retry = null;
+    return reply("push-failed", `Committed. Push failed: ${result.message}`, result.changes ?? changes,
+      { retry, rejected: code === "rejected" ? { target } : null });
+  } catch (error) {
+    return reply("push-failed", `Committed. Push failed: ${String(error?.message ?? error)}`, changes, { retry });
+  } finally {
+    if (code !== "unknown") reserved?.();
+  }
+}
 
 async function pushPlan(repo, action, plan, config) {
   const source = HEADS + repo.branch;

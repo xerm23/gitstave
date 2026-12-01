@@ -49,6 +49,7 @@ export function run(command, args, options = {}) {
 
 const { readChanges, writeChanges, worktreeState, headCommitMessage, recentCommitMessages, ignoreRule } =
   await import(pathToFileURL(join(harness, "changes.js")).href);
+const { undoRecord } = await import(pathToFileURL(join(harness, "undo-record.js")).href);
 
 const fixtures = mkdtempSync(join(tmpdir(), "gc-actions-fixtures-"));
 process.on("exit", () => {
@@ -508,4 +509,47 @@ test("Recent messages reads subjects and bodies from the captured first-parent h
     { subject: "main message", body: "main body" },
     { subject: "base", body: "" },
   ]);
+});
+
+test("Commit to a new branch carries the staged index and records Undo there", async () => {
+  const dir = newRepo("new-branch");
+  const root = repoOf(dir);
+  write(dir, "staged.txt", "staged\n");
+  run(dir, "add", "staged.txt");
+  const before = await readChanges(root);
+  const result = await writeChanges(root, before.review, "commit", [], "new work", undefined, { newBranch: "topic/new" });
+  assert.equal(result.code, "ok", result.message);
+  assert.equal(run(dir, "branch", "--show-current").trim(), "topic/new");
+  assert.equal(run(dir, "rev-parse", "main").trim(), root.head);
+  assert.equal(run(dir, "show", "HEAD:staged.txt").trim(), "staged");
+  assert.equal(undoRecord(root)?.before.branch, "topic/new");
+  assert.equal(undoRecord(root)?.before.head, root.head);
+});
+
+test("Commit to a new branch leaves the index staged if the commit hook fails", async () => {
+  const dir = newRepo("new-branch-hook");
+  const root = repoOf(dir);
+  write(dir, ".git/hooks/pre-commit", "#!/bin/sh\nexit 1\n");
+  chmodSync(join(dir, ".git/hooks/pre-commit"), 0o755);
+  write(dir, "staged.txt", "staged\n");
+  run(dir, "add", "staged.txt");
+  const before = await readChanges(root);
+  const result = await writeChanges(root, before.review, "commit", [], "new work", undefined, { newBranch: "topic" });
+  assert.equal(result.code, "commit-failed", result.message);
+  assert.match(result.message, /Switched to topic.*remain staged/);
+  assert.equal(run(dir, "branch", "--show-current").trim(), "topic");
+  assert.equal(run(dir, "diff", "--cached", "--name-only").trim(), "staged.txt");
+});
+
+test("Fixup uses the reviewed commit's generated subject and staged contents", async () => {
+  const dir = newRepo("fixup");
+  const root = repoOf(dir);
+  write(dir, "base.txt", "fixed\n");
+  run(dir, "add", "base.txt");
+  const before = await readChanges(root);
+  const result = await writeChanges(root, before.review, "commit", [], "", undefined, { fixup: root.head });
+  assert.equal(result.code, "ok", result.message);
+  assert.equal(run(dir, "log", "-1", "--format=%s").trim(), "fixup! base");
+  assert.equal(run(dir, "show", "HEAD:base.txt").trim(), "fixed");
+  assert.equal(undoRecord(root)?.before.head, root.head);
 });

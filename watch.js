@@ -63,7 +63,7 @@ export class WatchManager {
   }
 
   /**
-   * `handlers`: { changes(cx), refs(cx), meta(cx), stash(cx) }.
+   * `handlers`: { changes(cx), refs(cx), meta(cx), stash(cx), config(cx) }.
    * `dirs`: [{ path, scope: "worktree" | "git" | "shared" }].
    */
   start(cx, dirs, handlers) {
@@ -100,20 +100,20 @@ export class WatchManager {
 
   dispatch(cx, dir, paths, token) {
     const base = norm(dir.path), foldedBase = lower(base);
-    let working = false, index = false, refs = false, meta = false, stash = false;
+    let working = false, index = false, refs = false, meta = false, stash = false, config = false;
     for (const raw of paths) {
       const path = norm(raw);
       const l = lower(path);
       // Herdr reports the watched root when its pending event buffer overflows.
       if (l === foldedBase) {
-        working = index = refs = meta = stash = true;
+        working = index = refs = meta = stash = config = true;
         break;
       }
       if (!l.startsWith(foldedBase + "/")) continue;
       let rel = path.slice(base.length + 1).toLowerCase();
       if (dir.scope === "worktree") {
         if (rel === ".git") {
-          working = index = refs = meta = stash = true;
+          working = index = refs = meta = stash = config = true;
           continue;
         }
         if (!rel.startsWith(".git/")) {
@@ -139,7 +139,7 @@ export class WatchManager {
       if (GIT_NOISE.test(rel)) continue;
       // Upstream and push configuration can change with no ref movement.
       // The refs refresh reads the header's tracking data and the worktree list.
-      if (CONFIG.test(rel)) { refs = meta = true; continue; }
+      if (CONFIG.test(rel)) { refs = meta = config = true; continue; }
       if (rel === "index" || rel === "info/exclude" || OPERATION.test(rel)) { index = true; continue; }
       if (REF_FOLDER.test(rel)) continue;
       if (REF.test(rel)) { refs = true; meta = meta || META.test(rel); continue; }
@@ -150,6 +150,7 @@ export class WatchManager {
     if (refs) this.handlers.refs?.(cx);
     if (meta) this.handlers.meta?.(cx, refs);
     if (stash) this.handlers.stash?.(cx);
+    if (config) this.handlers.config?.(cx);
   }
 
   cancel() {
