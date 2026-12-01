@@ -34,6 +34,7 @@ export function changeDiff(_repo, entry, opts = {}) {
   });
 }
 export function writeChanges() { return Promise.resolve({ ok: true }); }
+export function writeOperation() { throw new Error("Use a disposable Git repository to test operation writes."); }
 
 // The row menu's commit actions, recorded for the UI-layer tests with the
 // plan the controller captured at menu time.

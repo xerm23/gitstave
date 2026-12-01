@@ -6,8 +6,8 @@ mod's `herdr` import to a small host that runs `git` with `execFile`.
 From the repository root:
 
 ```sh
-node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs test/search.test.mjs test/commit-extras.test.js
-node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-refresh.test.js test/ui-cache.test.js test/ui-held.test.js test/ui-search.test.js
+node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs test/search.test.mjs test/commit-extras.test.js test/operations.test.js
+node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-refresh.test.js test/ui-cache.test.js test/ui-held.test.js test/ui-search.test.js test/ui-operations.test.js
 node --test test/diff-rows.test.mjs test/cache.test.mjs
 ```
 
@@ -35,6 +35,18 @@ node --test test/diff-rows.test.mjs test/cache.test.mjs
   commits as "a cherry-pick or revert".
 - `actions.test.mjs` and `stashes.test.mjs` exercise Changes actions and stash
   operations in disposable Git repositories.
+- `operations.test.js` drives Continue, Skip and Abort with a failing inherited
+  editor across merge, both rebase backends, cherry-pick, revert and am. It also
+  covers later rebase conflicts, aborting during a replayed merge, empty picks
+  and mail patches, edit stops, staged and unstaged conflict markers, binary
+  resolutions, commits and merges during bisect, squash conflicts and stale
+  operation refusals, queued writes, and fresh-state outcomes after the host
+  cuts off a real hook.
+- `ui-operations.test.js` drives the real controller and Git layer on the
+  stub UI host with disposable repositories. It covers the bar and progress,
+  disabled Continue, confirmation dialogs, empty results and Skip, stale
+  refusal, edit wording, independent bisect and merge controls, and stash
+  attribution for conflicts without an operation.
 - `ui-held.test.js` draws every frame of a worktree, space or scope switch with delayed reads: the old graph stays until the new one has loaded, with its selection, drawer and scroll position. Also the eviction and sweep of saved graphs.
 - `ui-refresh.test.js` covers the refresh policy: event backoff, the 20 s Changes poll, tab entry, hidden windows, unhealthy and failed watches, and the rested wait before commit details.
 - `ui-file-actions.test.js` covers Changes selection, filtering, file menus,

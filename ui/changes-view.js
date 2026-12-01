@@ -12,6 +12,7 @@ import { actionButton, emptyState, groupHeader, GROUP_HEADER_HEIGHT, GROUP_CORNE
 import { decorateDiffRows, diffWidth, wordBand, sidePairs } from "./diff-rows.js";
 import { DIFF_ROW, diffText, diffToggles, findStrip, sideRow } from "./diff-chrome.js";
 import { syntaxColors } from "./syntax.js";
+import { operationBar } from "./operations-view.js";
 
 const FILE_ROW = 24;
 // One diff row's height, shared with the controller, whose pointer handlers
@@ -168,8 +169,6 @@ function toolbar(app, t) {
     .child(actionButton("gcc-unstage", "Unstage", (cx) => app.unstageSelected(cx), t, { disabled: !unstageable || app.writing || !app.validated, hint: unstageable ? String(unstageable) : null }))
     .when(c.selected.size > 0, (e) => e.child(actionButton("gcc-clear", "Clear", (cx) => app.clearChangeSelection(cx), t, { compact: true })))
     .child(div().flex_1())
-    .when(Boolean(c.operation), (e) => e.child(div().text_size(10).text_color(t.blocked).child(c.operation.label ?? c.operation.name ?? "operation in progress")))
-    .when(!c.operation && c.conflictCount > 0, (e) => e.child(div().text_size(10).text_color(t.ansi1).child(`${c.conflictCount} conflict${c.conflictCount === 1 ? "" : "s"}`)))
     .when(app.writing, (e) => e.child(div().text_size(10).text_color(t.dim).child("writing…")))
     .when(!app.writing && c.entries.length > 0, (e) => e.child(metricText(`${c.stagedCount ?? 0} staged`, t)));
 }
@@ -353,10 +352,6 @@ function commitForm(app, t, mono, cx) {
   return v_flex().flex_none().border_t(1).border_color(t.border).bg(t.surface).p(8).gap(5)
     // The native fields handle their own focus. Keep the view's background press off the form.
     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-    .when(Boolean(c.operation || c.conflictCount > 0), (e) => e.child(h_flex().h(22).px(7).gap(6).items_center().rounded(5).bg(t.raised)
-      .child(svg(icon(c.conflictCount > 0 ? "merge" : "commit")).size(11).text_color(c.conflictCount > 0 ? t.ansi1 : t.blocked))
-      .child(div().text_size(10.5).text_color(c.conflictCount > 0 ? t.ansi1 : t.blocked)
-        .child(c.conflictCount > 0 ? `${c.conflictCount} conflicted file${c.conflictCount === 1 ? "" : "s"} — resolve before committing.` : `A ${c.operation?.label ?? c.operation?.name ?? "Git operation"} is in progress.`))))
     .child(Input.new(app.commitSubject).id("gcc-subject").h(28).w_full().text_size(11.5).text_color(t.foreground)
       .bg(t.input).border_1().border_color(t.border).rounded(5).px(7))
     .child(Textarea.new(app.commitBody).id("gcc-body").h(46).w_full().text_size(11).text_color(t.foreground)
@@ -438,6 +433,7 @@ function dragFilesDivider(app, e, cx) {
 export function renderChanges(app, t, mono, cx) {
   const showToolbar = !app.narrow || app.pane === "list";
   const view = v_flex().flex_1().min_h(0)
+    .when(Boolean(app.changes.operation || app.changes.bisect || app.changes.conflictCount), (e) => e.child(operationBar(app, t)))
     .when(showToolbar, (e) => e.child(toolbar(app, t)));
   // minW: beside the split the diff keeps MIN_DIFF_WIDTH; the narrow swap
   // needs no floor of its own. h_full: a column in a row takes its content's

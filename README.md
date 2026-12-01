@@ -44,6 +44,12 @@ Ctrl-click commits to select several. Exactly two selections open a
 comparison in click order. Open the row menu on a selected commit to
 cherry-pick the selection oldest first or revert it newest first.
 
+## Git operations
+
+The bar at the top of Local Changes shows an active merge, rebase, cherry-pick, revert, or mail patch application. It shows progress for a rebase or mail patch series and explains when continuing an edit stop will amend the current commit. Stage resolutions before clicking **Continue**. Gitstave asks before continuing with leftover conflict markers or binary resolutions it could not check. Use **Skip** where Git supports it, including when a cherry-pick or mail patch has nothing left to commit. Gitstave asks before skipping a step with local changes and before aborting an operation.
+
+The bisect bar has its own **Reset** control, which is available once active operations and conflicts have been resolved. You can commit during a bisect. Conflicts without an active operation show a count. When Gitstave applied the stash that caused them, the bar names the stash and shows that it was kept.
+
 ## Diff highlighting
 
 In History and Changes previews, use the toolbar to ignore whitespace,

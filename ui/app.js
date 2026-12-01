@@ -11,7 +11,7 @@ import {
   resolveRepo, listWorktrees, historySnapshot, historyPage, commitDetails, commitDiff,
   compareDetails, compareDiff, commitAncestor, commitAvailable, rebaseRange, fileHistory,
 } from "../history.js";
-import { readChanges, changeDiff, writeChanges, writeDiffLines, writeCommitAction, writeRestoreFile, worktreeState, headCommitMessage, restoreFileState } from "../changes.js";
+import { readChanges, changeDiff, writeChanges, writeDiffLines, writeCommitAction, writeOperation, writeRestoreFile, worktreeState, headCommitMessage, restoreFileState } from "../changes.js";
 import { listStashes, createStash, applyStash, dropStash, stashRestriction, stashFiles, stashFileDiff } from "../stashes.js";
 import { runRemote, samePath as sameWorktreePath } from "../git.js";
 import { searchCommits } from "../search.js";
@@ -30,6 +30,7 @@ import { renderHistory } from "./history-view.js";
 import { heldView } from "./held.js";
 import { ROW, DETAIL_DIVIDER_H, DETAIL_MIN_H, GRAPH_MIN_ROWS, HISTORY_CHROME_H } from "./history-view.js";
 import { renderChanges, DIFF_ROW, DIFF_BUTTON_RIGHT, DIFF_BUTTON_GAP, DIFF_BUTTON_H, DIFF_BUTTON_TOP_PAD } from "./changes-view.js";
+import { canSkipOperation, operationDialog } from "./operations-view.js";
 import { renderStashes } from "./stashes-view.js";
 import { renderFileHistory } from "./file-history-view.js";
 import { parseDiffRows, diffWidth, decorateDiffRows, decoPending, sidePairIndex } from "./diff-rows.js";
@@ -144,7 +145,7 @@ function freshChanges() {
     snapshot: null, entries: [], groups: { unstaged: [], staged: [], conflicts: [] }, conflicts: [],
     selected: new Set(), primary: null, diff: null, diffKey: null, diffSignature: null, diffLoading: false,
     error: null, loaded: false, fileCount: 0, stagedCount: 0, unstagedCount: 0, untrackedCount: 0, conflictCount: 0,
-    operation: null, canCommit: false, commitBlock: null, review: null, detached: false, unborn: false,
+    operation: null, bisect: false, canCommit: false, commitBlock: null, review: null, detached: false, unborn: false,
     branch: null, head: null, upstream: null, ahead: 0, behind: 0,
   };
 }
@@ -209,7 +210,7 @@ function normalizeChanges(raw) {
   return {
     ...source, groups, conflicts: groups.conflicts,
     entries, fileCount: new Set(entries.map((entry) => entry.path)).size,
-    operation, conflictCount, stagedCount,
+    operation, bisect: Boolean(source.bisect), conflictCount, stagedCount,
     unstagedCount: source.unstagedCount ?? groups.unstaged.filter((e) => !e.untracked).length,
     untrackedCount: source.untrackedCount ?? groups.unstaged.filter((e) => e.untracked).length,
     canCommit: source.canCommit ?? (!operation && conflictCount === 0),
@@ -221,7 +222,7 @@ function normalizeChanges(raw) {
 function changesFingerprint(raw) {
   const parts = [
     raw?.head ?? "", raw?.branch ?? "", raw?.upstream ?? "", raw?.ahead ?? 0, raw?.behind ?? 0,
-    raw?.operation?.name ?? raw?.operation ?? "", raw?.review?.staged ?? "",
+    JSON.stringify(raw?.operation ?? null), Boolean(raw?.bisect), raw?.review?.staged ?? "",
   ];
   const groups = raw?.groups ?? {};
   for (const key of ["conflicts", "conflict", "unstaged", "staged"]) {
@@ -355,6 +356,9 @@ export default class Gitstave extends View {
     this.diffDrag = null;
     this.diffSelect = null;
     this.discardAsk = null;
+    this.operationAsk = null;
+    this.operationEmpty = false;
+    this.stashConflict = null;
     this.diffScrollSeen = null;
     this.changesFingerprint = ""; this.changesRoot = null;
     this.changeDiffEpoch = 0; this.changeDiffBusy = null; this.changeDiffAgain = false;
@@ -567,6 +571,9 @@ export default class Gitstave extends View {
     this.stashBusy = false; this.stashActionBusy = null; this.stashSeq++;
     this.historyBusy = false; this.historyAgain = false; this.historyAgainNow = false; this.historySeq++;
     this.changesBusy = false; this.changesAgain = false; this.changesAgainDirty = false; this.changesAgainNow = false; this.changesSeq++;
+    this.operationAsk = null;
+    this.operationEmpty = false;
+    this.stashConflict = null;
     this.moreBusy = false; this.loadingMore = false; this.moreAsked = null; this.moreWanted = false; this.moreFailedAt = 0;
     this.worktreesBusy = false; this.worktreesAgain = false; this.worktreesSeq++;
     this.loading = { history: false, changes: false };
@@ -2917,7 +2924,14 @@ export default class Gitstave extends View {
       primary = first.key;
     }
     const diffKey = old.diffKey && existing.has(old.diffKey) ? old.diffKey : null;
-    this.changesFingerprint = changesFingerprint(normalized);
+    const fingerprint = changesFingerprint(normalized);
+    if (fingerprint !== this.changesFingerprint) this.operationEmpty = false;
+    this.changesFingerprint = fingerprint;
+    const stash = this.stashConflict;
+    if (stash && (normalized.operation || normalized.head !== stash.head || !normalized.conflictCount ||
+        normalized.conflicts.some((entry) => stash.stages.get(entry.path) !== JSON.stringify(entry.stages)))) {
+      this.stashConflict = null;
+    }
     this.changesRoot = this.repo?.root ?? this.changesRoot;
     this.changes = {
       ...old, ...normalized, selected, primary,
@@ -3362,6 +3376,79 @@ export default class Gitstave extends View {
       }
       putChanges(root, this.changesCacheState());
       this.saveChangesSelection();
+      cx.notify();
+    });
+  }
+
+  requestOperation(action, cx) {
+    const c = this.changes;
+    if (!this.repo || !this.validated || this.writing || this.operationAsk || !c.review) return;
+    if (this.syncSpace(cx)) return;
+    if (action === "bisect-reset" && (!c.bisect || c.operation || c.conflictCount)) return;
+    if (action !== "bisect-reset" && !c.operation) return;
+    if (action === "continue" && c.conflictCount) return;
+    if (action === "skip" && !canSkipOperation(c.operation)) return;
+    const ask = { root: this.repo.root, gen: this.gen, review: c.review, action };
+    if (action === "abort" || (action === "skip" && c.entries.length > 0)) {
+      this.operationAsk = ask;
+      this.handle.focus();
+      cx.notify();
+    } else {
+      this.runOperation(ask, cx);
+    }
+  }
+
+  cancelOperation(cx) {
+    this.operationAsk = null;
+    this.handle.focus();
+    cx.notify();
+  }
+
+  confirmOperation(cx) {
+    const ask = this.operationAsk;
+    this.cancelOperation(cx);
+    if (ask && !this.syncSpace(cx)) this.runOperation(ask, cx);
+  }
+
+  runOperation({ action, review, warnings, gen, root }, cx) {
+    if (!this.current(gen, root) || !this.validated || this.writing) return;
+    const repo = this.repo;
+    this.pendingWrites++;
+    this.writing = true;
+    this.lastMessage = null;
+    cx.notify();
+    const prior = this.writeQueues.get(root) ?? Promise.resolve();
+    const token = warnings ? { ...review, operationWarnings: warnings } : review;
+    const task = prior.catch(() => {}).then(() => writeOperation(repo, token, action, () => this.current(gen, root)));
+    this.writeQueues.set(root, task.catch(() => {}));
+    cx.spawn(async (cx) => {
+      let result;
+      try { result = await task; }
+      catch (e) { result = { ok: false, message: String(e?.message ?? e) }; }
+      this.pendingWrites = Math.max(0, this.pendingWrites - 1);
+      this.writing = this.pendingWrites > 0;
+      if (!this.current(gen, root)) return;
+      this.lastMessage = result.message || null;
+      this.changeDiffEpoch++;
+      if (result.changes) {
+        const { head, branch, detached, unborn } = result.changes;
+        if (this.repo.head !== head || this.repo.branch !== branch) {
+          this.repo = { ...this.repo, head, branch, detached, empty: unborn };
+          rememberRepo(root, this.repo);
+        }
+        this.applyChanges(normalizeChanges(result.changes), { initial: false });
+        putChanges(root, this.changesCacheState());
+      }
+      this.operationEmpty = result.code === "empty";
+      if (result.code === "markers") {
+        this.operationAsk = { root, gen, action, review: result.changes.review, warnings: result.warnings };
+        this.handle.focus();
+      } else {
+        this.refreshChanges(cx, { refresh: true, quiet: true, dirty: true });
+        if (result.ok || result.code === "conflict" || result.code === "unknown") {
+          this.refreshHistory(cx, { refresh: true, quiet: true });
+        }
+      }
       cx.notify();
     });
   }
@@ -4500,6 +4587,13 @@ export default class Gitstave extends View {
       if (this.current(gen, root)) this.stashActionBusy = null;
       if (this.closed || !this.current(gen, root)) return;
       this.lastMessage = result?.message ?? (result?.ok ? "Applied the stash." : "The apply failed.");
+      if (result?.code === "conflict" && !result.changes?.operation && result.changes?.conflictCount) {
+        this.stashConflict = {
+          name: entry.message ? `${entry.selector} (${entry.message})` : entry.selector,
+          head: result.changes.head,
+          stages: new Map(result.changes.groups.conflicts.map((file) => [file.path, JSON.stringify(file.stages)])),
+        };
+      }
       // Any apply — a failed one included — may have touched the active
       // index or working tree, so Changes is refreshed whatever happened.
       this.refreshChanges(cx, { refresh: true, quiet: true, dirty: true });
@@ -4940,7 +5034,8 @@ export default class Gitstave extends View {
       .when(Boolean(this.stashAsk), (e) => e.child(this.stashAskDialog(t)))
       .when(Boolean(this.dropAsk), (e) => e.child(this.dropAskDialog(t)))
       .when(Boolean(this.restoreAsk), (e) => e.child(this.restoreAskDialog(t)))
-      .when(Boolean(this.worktreeAsk), (e) => e.child(this.worktreeAskDialog(t)));
+      .when(Boolean(this.worktreeAsk), (e) => e.child(this.worktreeAskDialog(t)))
+      .when(Boolean(this.operationAsk), (e) => e.child(operationDialog(this, t)));
   }
 
   // The confirmation a row-level Discard opens: the affected paths and
@@ -5253,6 +5348,11 @@ export default class Gitstave extends View {
     this.lastChangeClick = null;
     const key = e.key;
     const ks = e.keystroke;
+    if (this.operationAsk) {
+      if (key === "escape") this.cancelOperation(cx);
+      cx.stop_propagation();
+      return;
+    }
     if (this.rowAsk) {
       if (key === "escape") { this.dismissCommitDialog(); this.handle.focus(); cx.stop_propagation(); cx.notify(); }
       return;

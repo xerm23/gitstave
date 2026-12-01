@@ -25,9 +25,10 @@
 //     unstagedCount: number,        // tracked changes in the working tree
 //     untrackedCount: number,
 //     conflictCount: number,
-//     operation: { name, label } | null,  // merge/rebase/cherry-pick/revert/am
-//                                      // in progress ("sequencer" when only
-//                                      // sequencer/todo answers)
+//     operation: { name, label, startHead, target, step, total, edit } | null,
+//       // merge/rebase/cherry-pick/revert/am, or an unreadable "sequencer";
+//       // identity uses the starting HEAD and target, with step for progress.
+//     bisect: boolean,              // independent of operation and canCommit
 //     canCommit: boolean,
 //     commitBlock: string | null,   // why canCommit is false
 //     review: Review,               // pass back to writeChanges
@@ -51,7 +52,7 @@
 //   }
 //
 // Review (readChanges -> writeChanges):
-//   { version: 1, root, gitDir, head, staged, keys: string[] }
+//   { version: 1, root, gitDir, head, staged, keys: string[], operation, bisect }
 //   `head` and `staged` (a plain string built from HEAD and the index side of
 //   the staged and unmerged status records; it can be long, so it is kept out
 //   of the persisted cache and a review restored from it is always stale) must still
@@ -83,7 +84,7 @@
 //     ok: boolean,
 //     action: "stage" | "unstage" | "commit" | string,
 //     code: "ok" | "nothing" | "empty" | "stale" | "operation" | "conflict"
-//         | "cancelled" | "invalid" | "git-error" | "commit-failed" | "unknown",
+//         | "cancelled" | "invalid" | "git-error" | "commit-failed" | "unknown" | "markers",
 //     message: string,              // human-readable; Git's first error line
 //     changes: Changes | null,      // fresh status after either outcome
 //     stderr?: string,
@@ -95,6 +96,11 @@
 //   repository state decides between "ok" and "unknown" — never a plain
 //   failure — and the message says Git may still be running; no caller retries
 //   it by itself.
+//   writeOperation takes a fresh Review, checks the operation and its step,
+//   and uses the same queue and hook timeout. bisect-reset is separate from
+//   continue/skip/abort. "markers" carries warnings: { markers, binary } with
+//   file paths. A confirmed Continue passes those warnings back in the review
+//   as operationWarnings; the files are checked again before Git runs.
 //
 // Writes
 //
@@ -563,8 +569,8 @@ export function filterPatch(text, picked, contextSide) {
 // A read that fails (a branch name that is not UTF-8, a file over 1 MiB, a
 // lock) means something is there, so it counts as present: hiding an
 // operation would let a commit conclude it.
-function stateFile(dir, root, rest) {
-  return readTextFile(statePath(dir, root, rest)).then((text) => text !== null, () => true);
+function stateText(dir, root, rest) {
+  return readTextFile(statePath(dir, root, rest)).then((text) => text?.trim() ?? null, () => "");
 }
 
 // A state file's full path: an absolute Git directory is used as is, anything
@@ -580,25 +586,26 @@ function statePath(dir, root, rest) {
 // read — or whose first command is neither pick nor revert — still counts as
 // present, like any other state file, under a name that blocks committing
 // without guessing which of the two it is. One readTextFile, no process.
-async function sequencerOperation(root, dir) {
-  let text;
-  try {
-    text = await readTextFile(statePath(dir, root, "sequencer/todo"));
-  } catch {
-    text = ""; // unreadable, but something is there
-  }
-  if (text === null) return null;
-  for (const line of String(text).split(/\r?\n/)) {
-    const word = line.trim().split(/\s+/)[0];
-    if (!word || word.startsWith("#")) continue;
-    if (word === "pick" || word === "p") return operation("cherry-pick");
-    if (word === "revert") return operation("revert");
-    break;
-  }
-  return { name: "sequencer", label: "a cherry-pick or revert" };
+async function sequencerOperation(root, dir, pick, revert) {
+  const todo = await stateText(dir, root, "sequencer/todo");
+  if (todo === null && pick === null && revert === null) return null;
+  const lines = (todo ?? "").split(/\r?\n/).map((line) => line.trim()).filter((line) => line && !line.startsWith("#"));
+  const [verb, oid] = lines[0]?.split(/\s+/) ?? [];
+  const name = pick !== null || verb === "pick" || verb === "p" ? "cherry-pick"
+    : revert !== null || verb === "revert" ? "revert" : "sequencer";
+  const startHead = todo === null ? null : await stateText(dir, root, "sequencer/head");
+  return operation(name, { startHead, target: pick ?? revert ?? oid ?? null, step: lines.length || null });
 }
 
-const operation = (name) => ({ name, label: OPERATION_LABELS[name] ?? `a ${name}` });
+const operation = (name, fields) => ({
+  name, label: OPERATION_LABELS[name] ?? "a cherry-pick or revert",
+  startHead: null, target: null, step: null, total: null, edit: false, ...fields,
+});
+
+function operationNumber(text) {
+  const value = Number(text);
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
 
 /**
  * The Git operation currently in progress, or null. Rebase is tested before
@@ -606,26 +613,39 @@ const operation = (name) => ({ name, label: OPERATION_LABELS[name] ?? `a ${name}
  * both state files, and aborting only the merge would leave the rebase
  * running (V2). When no state file answers, the sequencer's todo still names
  * a cherry-pick or revert whose conflicted step was committed by hand (V3).
- * @returns {Promise<{name: string, label: string} | null>}
  */
 export async function detectOperation(repo) {
   const root = rootOf(repo);
   const dir = gitDirOf(repo);
+  const read = (path) => stateText(dir, root, path);
   const [rebase, merge, pick, revert, apply, applying] = await Promise.all([
-    stateFile(dir, root, "rebase-merge/head-name"),
-    stateFile(dir, root, "MERGE_HEAD"),
-    stateFile(dir, root, "CHERRY_PICK_HEAD"),
-    stateFile(dir, root, "REVERT_HEAD"),
-    stateFile(dir, root, "rebase-apply/next"),
-    stateFile(dir, root, "rebase-apply/applying"),
+    read("rebase-merge/head-name"), read("MERGE_HEAD"),
+    read("CHERRY_PICK_HEAD"), read("REVERT_HEAD"),
+    read("rebase-apply/next"), read("rebase-apply/applying"),
   ]);
-  if (rebase) return operation("rebase");
-  if (merge) return operation("merge");
-  if (pick) return operation("cherry-pick");
-  if (revert) return operation("revert");
+  if (rebase !== null) {
+    const [startHead, target, step, total, amend] = await Promise.all([
+      read("rebase-merge/orig-head"), read("rebase-merge/onto"),
+      read("rebase-merge/msgnum"), read("rebase-merge/end"), read("rebase-merge/amend"),
+    ]);
+    return operation("rebase", { startHead, target, step: operationNumber(step), total: operationNumber(total), edit: Boolean(amend) });
+  }
   // `git am` and `git rebase --apply` share the directory; `applying` marks am.
-  if (apply) return operation(applying ? "am" : "rebase");
-  return sequencerOperation(root, dir);
+  if (apply !== null && applying === null) {
+    const [startHead, target, total] = await Promise.all([
+      read("rebase-apply/orig-head"), read("rebase-apply/onto"), read("rebase-apply/last"),
+    ]);
+    return operation("rebase", { startHead, target, step: operationNumber(apply), total: operationNumber(total) });
+  }
+  if (merge !== null) return operation("merge", { target: merge });
+  if (pick !== null || revert !== null) return sequencerOperation(root, dir, pick, revert);
+  if (apply !== null) {
+    const [startHead, total, target] = await Promise.all([
+      read("ORIG_HEAD"), read("rebase-apply/last"), read("rebase-apply/original-commit"),
+    ]);
+    return operation("am", { startHead, target, step: operationNumber(apply), total: operationNumber(total) });
+  }
+  return sequencerOperation(root, dir, null, null);
 }
 
 // ---- readChanges -----------------------------------------------------------
@@ -638,17 +658,20 @@ export async function detectOperation(repo) {
  */
 export async function readChanges(repo) {
   const root = rootOf(repo);
-  gitDirOf(repo);
+  const dir = gitDirOf(repo);
 
-  const [statusResult, operation] = await Promise.all([
+  const [statusResult, activeOperation, bisectLog] = await Promise.all([
     git(root, STATUS_ARGS),
     detectOperation(repo),
+    stateText(dir, root, "BISECT_LOG"),
   ]);
   if (statusResult.code !== 0) {
     throw new Error(`git status failed: ${gitMessage(statusResult)}`);
   }
   const parsed = parseStatus(statusResult.stdout);
   const staged = stagedFingerprint(parsed.head, parsed.index);
+  const operation = activeOperation && { ...activeOperation, startHead: activeOperation.startHead || parsed.head };
+  const bisect = bisectLog !== null;
 
   const groups = { unstaged: [], staged: [], conflicts: [] };
   for (const entry of parsed.entries) {
@@ -681,7 +704,7 @@ export async function readChanges(repo) {
     unstagedCount: groups.unstaged.length - untrackedCount,
     untrackedCount,
     conflictCount,
-    operation,
+    operation, bisect,
     canCommit: commitBlock === null,
     commitBlock,
     review: {
@@ -691,6 +714,7 @@ export async function readChanges(repo) {
       head: parsed.head,
       staged,
       keys: parsed.entries.map((entry) => entry.key),
+      operation, bisect,
     },
   };
 }
@@ -1003,6 +1027,142 @@ async function refresh(repo) {
   } catch {
     return null;
   }
+}
+
+// Only these commands can go through the shell alias. Git forwards the
+// action flag as an argument, and its editor setting overrides the inherited
+// GIT_EDITOR for this command and any steps it runs.
+const OPERATION_COMMANDS = new Map([
+  ["merge", "!GIT_EDITOR=true git merge"],
+  ["rebase", "!GIT_EDITOR=true git rebase"],
+  ["cherry-pick", "!GIT_EDITOR=true git cherry-pick"],
+  ["revert", "!GIT_EDITOR=true git revert"],
+  ["am", "!GIT_EDITOR=true git am"],
+]);
+
+function operationKey(op) {
+  return op ? JSON.stringify([op.name, op.startHead, op.target, op.step, op.total, op.edit]) : null;
+}
+
+function staleOperation(repo, reviewed, before, reset) {
+  if (!reviewed || (reset ? !reviewed.bisect || !before.bisect
+    : !reviewed.operation || operationKey(reviewed.operation) !== operationKey(before.operation))) {
+    return reset ? "The bisect changed. Review it again." : "The Git operation changed. Review it again.";
+  }
+  return staleReason(repo, reviewed, before, reviewed.keys ?? [])
+    ?? (reviewed.keys?.length !== before.entries.length ? "The changed files moved. Review them again." : null);
+}
+
+async function operationWarnings(root, head) {
+  const check = (scope) => git(root, [...READ, "-c", "core.quotePath=false",
+    "-c", "alias.gitstave-check-markers=!LC_ALL=C git diff --no-ext-diff --no-textconv --no-color --check",
+    "gitstave-check-markers", ...scope, "--"]);
+  const [worktree, index, resolved] = await Promise.all([
+    check([]), check(["--cached"]), git(root, [...READ, "ls-files", "--resolve-undo", "-z"]),
+  ]);
+  for (const result of [worktree, index]) {
+    if (result.code !== 0 && result.code !== 2) throw new Error(gitMessage(result));
+  }
+  if (resolved.code !== 0) throw new Error(gitMessage(resolved));
+  const markers = new Set();
+  for (const line of `${worktree.stdout}\n${index.stdout}`.split(/\r?\n/)) {
+    const match = /^(.*):\d+: leftover conflict marker\.?$/.exec(line);
+    if (match) markers.add(match[1]);
+  }
+
+  // Git's resolve-undo records survive staging. Compare those paths with
+  // the empty tree too, so choosing the HEAD version of a binary resolution
+  // still reports it even when it vanished from both ordinary diffs.
+  const paths = [...new Set(resolved.stdout.split("\0").filter(Boolean).map((line) => line.slice(line.indexOf("\t") + 1)))];
+  const binary = new Set();
+  if (paths.length) {
+    const empty = head?.length === 64
+      ? "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"
+      : "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    const stats = ["--no-renames", "--no-ext-diff", "--no-textconv", "--numstat", "-z"];
+    const results = await Promise.all([
+      diffBase(root, [...stats, "--", ...paths]),
+      diffBase(root, [...stats, "--cached", "--", ...paths]),
+      diffBase(root, [...stats, "--cached", empty, "--", ...paths]),
+    ]);
+    for (const result of results) {
+      if (result.code !== 0) throw new Error(gitMessage(result));
+      for (const row of parseNumstat(result.stdout)) if (row.added === null) binary.add(row.path);
+    }
+  }
+  return { markers: [...markers].sort(), binary: [...binary].sort() };
+}
+
+/**
+ * Finishes or advances the reviewed operation on the worktree write queue.
+ * A Continue with warnings has to be confirmed with the same warning lists.
+ */
+export async function writeOperation(repo, reviewed, action, isCurrent) {
+  const root = rootOf(repo);
+  const current = currentCheck(isCurrent);
+  const reset = action === "bisect-reset";
+  if (!reset && action !== "continue" && action !== "skip" && action !== "abort") {
+    return writeResult(action, "invalid", "Unknown Git operation action.", null);
+  }
+  return enqueue(queueKey(repo), async () => {
+    let before = await refresh(repo);
+    if (!before) return writeResult(action, "git-error", "Could not read the worktree.", null);
+    let stale = staleOperation(repo, reviewed, before, reset);
+    if (stale) return writeResult(action, "stale", stale, before);
+    if (reset && (before.operation || before.conflictCount)) {
+      return writeResult(action, "operation", "Finish resolving the current operation or conflicts before resetting the bisect.", before);
+    }
+    const command = OPERATION_COMMANDS.get(before.operation?.name);
+    if (!reset && (!command || (action === "skip" && before.operation.name === "merge"))) {
+      return writeResult(action, "invalid", "Git does not support this action for the current operation.", before);
+    }
+    if (!current()) return writeResult(action, "cancelled", "The worktree is no longer the selected one.", before);
+    if (action === "continue") {
+      if (before.conflictCount) return writeResult(action, "conflict", "Resolve the conflicts before continuing.", before);
+      let warnings;
+      try {
+        warnings = await operationWarnings(root, before.head);
+      } catch (error) {
+        return writeResult(action, "git-error", `Could not check for conflict markers. ${error.message}`, before);
+      }
+      before = await refresh(repo);
+      if (!before) return writeResult(action, "git-error", "Could not recheck the worktree.", null);
+      stale = staleOperation(repo, reviewed, before, reset);
+      if (stale) return writeResult(action, "stale", stale, before);
+      const confirmed = reviewed.operationWarnings;
+      if ((warnings.markers.length || warnings.binary.length) &&
+          (JSON.stringify(warnings.markers) !== JSON.stringify(confirmed?.markers) ||
+           JSON.stringify(warnings.binary) !== JSON.stringify(confirmed?.binary))) {
+        return { ...writeResult(action, "markers", "Review the files before continuing.", before), warnings };
+      }
+    }
+
+    if (!current()) return writeResult(action, "cancelled", "The worktree is no longer the selected one.", before);
+    let result;
+    try {
+      const args = reset ? ["bisect", "reset"] : ["-c", `alias.gitstave-operation=${command}`, "gitstave-operation", `--${action}`];
+      result = await git(root, args, { timeout: HOOK_TIMEOUT_MS });
+    } catch {
+      const changes = await refresh(repo);
+      if (changes && !changes.conflictCount && (reset ? !changes.bisect : !changes.operation)) {
+        return writeResult(action, "ok", "", changes);
+      }
+      return writeResult(action, "unknown",
+        `The ${action} result is unknown. Git may still be running — check the repository before trying again.`, changes);
+    }
+    const changes = await refresh(repo);
+    if (changes?.conflictCount && (!before.conflictCount || operationKey(before.operation) !== operationKey(changes.operation))) {
+      return writeResult(action, "conflict", gitMessage(result), changes, result.stderr);
+    }
+    if (result.code === 0) return writeResult(action, "ok", "", changes);
+    const kind = before.operation?.name;
+    if (action === "continue" && !before.stagedCount && changes && !changes.conflictCount &&
+        operationKey(before.operation) === operationKey(changes.operation) &&
+        ((kind === "am" && result.code === 128) || (kind === "cherry-pick" && result.code === 1))) {
+      return writeResult(action, "empty", "Nothing left to commit. Use Skip to move past this step.", changes, result.stderr);
+    }
+    return writeResult(action, "git-error", gitMessage(result), changes, result.stderr);
+  });
 }
 
 // Exported for stashes.js, whose writes carry paths from the same status
