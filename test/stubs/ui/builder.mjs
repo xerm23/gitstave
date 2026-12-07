@@ -73,6 +73,10 @@ export class El {
   track_focus(_h) { return this.self(); }
   track_scroll(_h) { return this.self(); }
   viewport_from_layout() { return this.self(); }
+  anchor(value) { return this.set("anchor", value); }
+  // A slot of a Popup or Popover. The host paints it in a layer of its own;
+  // here it is recorded and kept as a child, so a test finds what it holds.
+  content(element) { this.attrs.content = element; return this.child(element); }
 }
 
 const make = (tag) => new El(tag);
@@ -205,6 +209,12 @@ export const RadioGroup = {
   new: (id) => make("radio_group").id(id),
 };
 
+// The host's bare anchored surface: the trigger is drawn in place, and the
+// content slot floats beside it while it is filled.
+export const Popup = {
+  new: (id, trigger) => make("popup").id(id).set("trigger", trigger).child(trigger),
+};
+
 export class VirtualListScrollHandle {
   constructor() { this.calls = []; this.pos = { x: 0, y: 0 }; this.contentH = 0; this.viewH = 0; }
   static new() { return new VirtualListScrollHandle(); }
@@ -227,5 +237,5 @@ export const Text = (s) => make("text").set("text", s);
 
 export default {
   div, h_flex, v_flex, svg, img, PathBuilder, Scrollbar, v_virtual_list, TextView, View,
-  InputState, TextareaState, VirtualListScrollHandle, Input, Textarea, Checkbox, Radio, RadioGroup, canvas, image,
+  InputState, TextareaState, VirtualListScrollHandle, Input, Textarea, Checkbox, Radio, RadioGroup, Popup, canvas, image,
 };

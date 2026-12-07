@@ -143,6 +143,41 @@ test("a typed query searches on Enter and renders a flat, paged result list", as
   }
 });
 
+test("the mode and scope panels float under their buttons, not in the drawer", async () => {
+  const { client, host } = newClient();
+  try {
+    assert.equal(await host.settle(), true);
+    // A selected commit opens the drawer under the graph.
+    findById(bodyOf(client, host), client.ids.history).attrs.on_item_click(hash(0), host.cx);
+    assert.equal(await host.settle(), true);
+    assert.equal(client.history.selected, hash(0));
+
+    const check = (popupId, buttonId, panelId) => {
+      const view = bodyOf(client, host);
+      const popup = findById(view, popupId);
+      assert.equal(popup?.tag, "popup", `${popupId} is the host's anchored popup`);
+      assert.equal(popup.attrs.trigger?.attrs.id, buttonId, "anchored to its button");
+      assert.equal(popup.attrs.content?.attrs.id, panelId, "the panel fills the popup's content slot");
+      const area = findById(view, "gch-area");
+      assert.equal(area._children.some((child) => child?.attrs?.id === panelId), false, "the panel is not in the page's flow");
+      assert.ok(findById(view, "gch-detail-header"), "the drawer stays open beside it");
+    };
+    client.toggleSearchModePanel(host.cx);
+    check("gch-search-mode-popup", "gch-search-mode", "gch-mode-panel");
+    assert.equal(findById(findById(bodyOf(client, host), "gch-search-branches-popup"), "gch-branch-panel"), null);
+
+    client.toggleSearchBranchPanel(host.cx);
+    assert.equal(client.search.modeOpen, false);
+    check("gch-search-branches-popup", "gch-search-branches", "gch-branch-panel");
+    assert.equal(findById(bodyOf(client, host), "gch-mode-panel"), null, "one panel at a time");
+
+    client.closeSearchPanels(host.cx);
+    assert.equal(findById(bodyOf(client, host), "gch-branch-panel"), null);
+  } finally {
+    host.shutdown();
+  }
+});
+
 test("content searches wait for Enter; the other modes run as the query rests", async () => {
   const { client, host, backend } = newClient({ searchTotal: 3 });
   try {

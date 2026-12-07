@@ -3,7 +3,7 @@
 // layouts show the table and drawer one at a time. A search field in the
 // toolbar swaps the graph for a flat, paged result list.
 import { div, svg } from "gpui-kit";
-import { h_flex, v_flex, Scrollbar, v_virtual_list, Input } from "gpui-base";
+import { h_flex, v_flex, Scrollbar, v_virtual_list, Input, Popup } from "gpui-base";
 import { samePath } from "../git.js";
 import { icon } from "./icons.js";
 import { graphCell, laneColor, rowGraphWidth } from "./lanes.js";
@@ -136,13 +136,31 @@ function scopeToggle(app, t) {
 }
 
 // The search field with its mode and scope buttons. The mode button names the
-// active mode; the scope button names the branches picked (or HEAD). Both
-// open panels pinned under the toolbar.
+// active mode; the scope button names the branches picked (or HEAD). Each
+// opens its panel as a floating popup under the button: the host's `Popup`
+// paints it in a layer above the window, so it never lands in the page's flow
+// (under the drawer) or clips against the graph. The controller owns the open
+// state; the panel closes on a press outside it, on Escape and on a pick.
 function searchControls(app, t) {
   const s = app.search;
   const picked = s.branches ?? [];
   const scopeLabel = !picked.length ? "HEAD"
     : picked.length === 1 ? picked[0] : `${picked.length} branches`;
+  const modeButton = h_flex().id("gch-search-mode").h(22).px(6).flex_none().items_center().gap(4).rounded(5)
+    .bg(s.modeOpen ? t.selected : t.raised).text_size(10).text_color(t.muted).cursor_pointer()
+    .hover((h) => h.bg(t.hover))
+    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+    .on_click((_e, cx) => app.toggleSearchModePanel(cx))
+    .child(MODE_LABEL[s.mode] ?? "msg")
+    .child(div().text_size(8).child("▾"));
+  const branchButton = h_flex().id("gch-search-branches").h(22).px(6).flex_none().items_center().gap(4).rounded(5)
+    .max_w(140)
+    .bg(s.branchesOpen ? t.selected : t.raised).text_size(10).text_color(t.muted).cursor_pointer()
+    .hover((h) => h.bg(t.hover))
+    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+    .on_click((_e, cx) => app.toggleSearchBranchPanel(cx))
+    .child(div().min_w(0).truncate().child(`in ${scopeLabel}`))
+    .child(div().text_size(8).child("▾"));
   return h_flex().flex_none().gap(5).items_center()
     .child(h_flex().id("gch-search-box").h(24).min_w(110).max_w(210).px(6).gap(5).items_center()
       .rounded(5).bg(t.input).border_1().border_color(t.border)
@@ -154,21 +172,10 @@ function searchControls(app, t) {
         .hover((h) => h.text_color(t.foreground))
         .on_click((_e, cx) => app.clearSearch(cx))
         .child("×"))))
-    .child(h_flex().id("gch-search-mode").h(22).px(6).flex_none().items_center().gap(4).rounded(5)
-      .bg(s.modeOpen ? t.selected : t.raised).text_size(10).text_color(t.muted).cursor_pointer()
-      .hover((h) => h.bg(t.hover))
-      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click((_e, cx) => app.toggleSearchModePanel(cx))
-      .child(MODE_LABEL[s.mode] ?? "msg")
-      .child(div().text_size(8).child("▾")))
-    .child(h_flex().id("gch-search-branches").h(22).px(6).flex_none().items_center().gap(4).rounded(5)
-      .max_w(140)
-      .bg(s.branchesOpen ? t.selected : t.raised).text_size(10).text_color(t.muted).cursor_pointer()
-      .hover((h) => h.bg(t.hover))
-      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click((_e, cx) => app.toggleSearchBranchPanel(cx))
-      .child(div().min_w(0).truncate().child(`in ${scopeLabel}`))
-      .child(div().text_size(8).child("▾")));
+    .child(Popup.new("gch-search-mode-popup", modeButton).flex_none().anchor("top_left")
+      .when(Boolean(s.modeOpen), (el) => el.content(modePanel(app, t))))
+    .child(Popup.new("gch-search-branches-popup", branchButton).flex_none().min_w(0).anchor("top_left")
+      .when(Boolean(s.branchesOpen), (el) => el.content(branchPanel(app, t))));
 }
 
 // One row of a search panel. A row of a virtual list has no handler of its own.
@@ -182,29 +189,36 @@ function panelRow(id, text, active, onPick, t) {
     .child(div().min_w(0).flex_1().truncate().text_color(t.foreground).child(text));
 }
 
-// The mode and scope panels, pinned under the toolbar and closed by any pick.
-function searchPanels(app, t) {
-  const s = app.search;
-  if (!s.modeOpen && !s.branchesOpen) return null;
-  const frame = (rows) => v_flex().absolute().top(30).left(44).w(250).max_h(290).overflow_y_scrollbar()
-    .p(4).gap(1).rounded(7).border_1().border_color(t.border).bg(t.raised)
+// The frame of a search panel: a floating surface a few pixels under its
+// button, closed by a press outside it. No panel scrolls as a whole: the
+// branch list is a virtual list of its own height.
+function panelFrame(id, app, t, rows) {
+  return v_flex().id(id).mt(4).w(250).p(4).gap(1).rounded(7).border_1().border_color(t.border).bg(t.raised)
     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
     .on_mouse_down("right", (_e, cx) => cx.stop_propagation())
     .on_mouse_down_out((_e, cx) => app.closeSearchPanels(cx))
     .children(rows);
-  if (s.modeOpen) {
-    return frame(SEARCH_MODES.map(([key, label]) => panelRow(`gch-mode-${key.replace(":", "-")}`, label,
-      s.mode === key.split(":")[0] && (key.includes(":") ? s.pick === key.split(":")[1] : true),
-      (cx) => {
-        const [mode, pick] = key.split(":");
-        app.setSearchMode(mode, cx);
-        if (pick) app.setSearchPick(pick, cx);
-      }, t))
-      .concat([div().px(8).py(4).text_size(9.5).text_color(t.dim)
-        .child(s.mode === "content" ? "Content walks every blob: it runs on Enter." : "Runs as you type; Enter runs it at once.")]));
-  }
-  // A repository can have thousands of branches: a filter over a virtual list,
-  // which takes the clicks for its rows.
+}
+
+// The mode panel, under the mode button.
+function modePanel(app, t) {
+  const s = app.search;
+  return panelFrame("gch-mode-panel", app, t, SEARCH_MODES.map(([key, label]) => panelRow(`gch-mode-${key.replace(":", "-")}`, label,
+    s.mode === key.split(":")[0] && (key.includes(":") ? s.pick === key.split(":")[1] : true),
+    (cx) => {
+      const [mode, pick] = key.split(":");
+      app.setSearchMode(mode, cx);
+      if (pick) app.setSearchPick(pick, cx);
+    }, t))
+    .concat([div().px(8).py(4).text_size(9.5).text_color(t.dim)
+      .child(s.mode === "content" ? "Content walks every blob: it runs on Enter." : "Runs as you type; Enter runs it at once.")]));
+}
+
+// The scope panel, under the scope button. A repository can have thousands
+// of branches: a filter over a virtual list, which takes the clicks for its
+// rows.
+function branchPanel(app, t) {
+  const s = app.search;
   const options = app.searchBranchOptions(), picked = new Set(s.branches ?? []);
   const rows = [
     h_flex().id("gch-branch-filter").h(26).flex_none().px(6).gap(5).items_center()
@@ -227,7 +241,7 @@ function searchPanels(app, t) {
       app.invalidateSearch(cx, true);
     }, t));
   }
-  return frame(rows.concat([div().px(8).py(4).text_size(9.5).text_color(t.dim).child("Pick one or more branches; unpicked searches run over HEAD.")]));
+  return panelFrame("gch-branch-panel", app, t, rows.concat([div().px(8).py(4).text_size(9.5).text_color(t.dim).child("Pick one or more branches; unpicked searches run over HEAD.")]));
 }
 
 function toolbar(app, t) {
@@ -747,8 +761,7 @@ export function renderHistory(app, t, mono, cx) {
     area.child(toolbar(app, t)).child(searchBody(app, t, mono, cx));
     if (h.selected) area.child(detailDivider(app, t)).child(drawer());
     return area
-      .when(Boolean(app.rowMenu), (el) => el.child(rowMenuView(app, t)))
-      .when(Boolean(app.search.modeOpen || app.search.branchesOpen), (el) => el.child(searchPanels(app, t)));
+      .when(Boolean(app.rowMenu), (el) => el.child(rowMenuView(app, t)));
   }
   if (!h.commits.length) {
     if (h.error) return emptyState("Can't read history", h.error, t, { glyph: "graph", error: true });
@@ -759,6 +772,5 @@ export function renderHistory(app, t, mono, cx) {
   area.child(toolbar(app, t)).child(commitList(app, t, mono, cx));
   if (h.selected) area.child(detailDivider(app, t)).child(drawer());
   return area
-    .when(Boolean(app.rowMenu), (el) => el.child(rowMenuView(app, t)))
-    .when(Boolean(app.search.modeOpen || app.search.branchesOpen), (el) => el.child(searchPanels(app, t)));
+    .when(Boolean(app.rowMenu), (el) => el.child(rowMenuView(app, t)));
 }
