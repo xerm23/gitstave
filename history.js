@@ -30,8 +30,9 @@
 //     Never null: an unborn repository returns an empty snapshot.
 //     options.known: a v2 signature. Refs, HEAD and the worktree list are read
 //     in parallel. The ref read also reports the current branch's upstream
-//     { short, remote, ref } if configured. A match returns { unchanged: true, head, branch, signature,
-//     worktrees } with no tips and no log.
+//     { short, remote, ref, pushes } if configured, where pushes is true when
+//     Git's push destination (@{push}) is that upstream. A match returns
+//     { unchanged: true, head, branch, signature, worktrees } with no tips and no log.
 //     options.count: commits for the first log call only, clamped to
 //     [pageSize, 2000]; hasMore/nextOffset/nextLanes describe that many, and
 //     later pages use pageSize again. A snapshot read with a longer first page
@@ -213,14 +214,14 @@ export function sortRefs(refs) {
 
 async function readRefs(root) {
   const format = "%(refname)%00%(objectname)%00%(objecttype)%00%(*objectname)%00%(*objecttype)%00%(symref)"
-    + "%00%(upstream:short)%00%(upstream:remotename)%00%(upstream:remoteref)";
+    + "%00%(upstream:short)%00%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream)%00%(push)";
   const result = await git(root, [...READ, "for-each-ref", `--format=${format}`, "refs/heads", "refs/tags", "refs/remotes"]);
   if (result.code !== 0) throw new Error(gitError(result, "git for-each-ref failed"));
   const refs = [];
   const tracking = new Map();
   for (const line of result.stdout.split(/\r?\n/)) {
     if (!line) continue;
-    const [name, sha, type, peeled, peeledType, symref, short, remote, ref] = line.split("\0");
+    const [name, sha, type, peeled, peeledType, symref, short, remote, ref, tracked, pushed] = line.split("\0");
     if (!name || symref) continue; // refs/remotes/<remote>/HEAD is a symbolic alias
     let kind, label;
     if (name.startsWith("refs/heads/")) { kind = "branch"; label = name.slice(11); }
@@ -232,7 +233,7 @@ async function readRefs(root) {
     const commitType = peeled ? peeledType : type;
     if (commitType !== "commit" || !objectId(commit)) continue;
     refs.push({ name: label, kind, sha: commit, head: false });
-    if (kind === "branch" && short) tracking.set(label, { short, remote, ref });
+    if (kind === "branch" && short) tracking.set(label, { short, remote, ref, pushes: Boolean(pushed) && pushed === tracked });
   }
   return { refs, tracking };
 }

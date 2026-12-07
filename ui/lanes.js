@@ -6,12 +6,30 @@ import { div, PathBuilder } from "gpui-kit";
 export const LANE = 12;
 export const GRAPH_PAD = 7;
 // Drawing only: at most this many lanes are laid into paths. The lane layout
-// itself stays complete — a row keeps its real lane, and a commit beyond the
+// itself stays complete - a row keeps its real lane, and a commit beyond the
 // cap still shows its dot at the graph's right edge with a mark that more
 // lanes exist, instead of the hundreds of path segments that once pushed a
 // render past the host's script budget.
 export const LANE_CAP = 40;
 export const laneWidth = (width) => GRAPH_PAD * 2 + Math.max(1, width) * LANE;
+// The widest a row's graph cell grows; lanes past it are marked at the edge.
+export const GRAPH_MAX = 240;
+const counts = new WeakMap();
+// How many lanes a row itself draws: one more than the highest lane among
+// its dot and its segments (lines passing through included), capped at
+// LANE_CAP. Memoized per row object, so render never walks a row twice.
+export function rowLanes(row) {
+  if (!row || typeof row !== "object") return 1;
+  let count = counts.get(row);
+  if (count !== undefined) return count;
+  let top = row.lane ?? 0;
+  for (const segment of row.segments ?? []) top = Math.max(top, segment[0], segment[2]);
+  count = Math.min(LANE_CAP, top + 1);
+  counts.set(row, count);
+  return count;
+}
+// A row's own cell width: its lanes, at least one lane and at most GRAPH_MAX.
+export const rowGraphWidth = (row) => Math.min(GRAPH_MAX, laneWidth(rowLanes(row)));
 const palette = ["ansi4", "ansi2", "ansi5", "ansi3", "ansi6", "ansi1", "ansi12", "ansi10", "ansi13", "ansi11", "ansi14", "ansi9"];
 export const laneColor = (t, lane = 0) => t[palette[Math.abs(lane) % palette.length]];
 
@@ -21,7 +39,8 @@ export function graphCell(row, width, height, t, opts = {}) {
   const cellW = opts.pixelWidth ?? laneWidth(width);
   const edge = cellW - GRAPH_PAD - LANE / 2;
   const paths = new Map();
-  let beyond = (row?.lane ?? 0) >= LANE_CAP;
+  // Lanes that do not fit the cell are marked too, not clipped silently.
+  let beyond = (row?.lane ?? 0) >= LANE_CAP || laneWidth(rowLanes(row)) > cellW;
   for (const segment of row?.segments ?? []) {
     const [from, fromY, to, toY, colorLane, dashed] = segment;
     if (from >= LANE_CAP && to >= LANE_CAP) { beyond = true; continue; }
@@ -33,8 +52,8 @@ export function graphCell(row, width, height, t, opts = {}) {
       const path = PathBuilder.stroke(1.7);
       if (dashed) path.dash_array([3, 3]);
       // The straight pieces of one lane merge into a single line: the
-      // commit's own lane arrives as two collinear halves — into the dot,
-      // then out of it.
+      // commit's own lane arrives as two collinear halves (into the dot,
+      // then out of it).
       entry = { path, color, curves: [], straights: new Map() };
       paths.set(key, entry);
     }
@@ -67,6 +86,6 @@ export function graphCell(row, width, height, t, opts = {}) {
     // A row whose commit or segments sit beyond the cap keeps a mark at the
     // edge, so the lanes it does not draw still say they are there.
     .when(beyond, (e) => e.child(div().id("gch-lanes-more").absolute().left(cellW - 8).top(1)
-      .text_size(8).text_color(t.dim).child("›")))
+      .text_size(8).text_color(t.dim).child("\u203a")))
     .child(opts.head ? dot.bg(t.background).border(2).border_color(color) : dot.bg(color));
 }

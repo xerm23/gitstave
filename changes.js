@@ -116,7 +116,7 @@
 //   worktrees (keyed by the common directory) while still coordinating with
 //   each worktree's own queue.
 // - writeCommitAction runs the History row menu's branch/tag/merge/reset/
-//   cherry-pick/checkout/revert on the same queue, rechecking HEAD and the
+//   cherry-pick/revert on the same queue, rechecking HEAD and the
 //   source ref against the state the menu captured and refusing as stale
 //   when they moved. With plan.shas (an ordered array of full ids) a
 //   cherry-pick or a revert takes every commit in one git command, in the
@@ -1993,8 +1993,8 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
 
 // ---- commit actions ----------------------------------------------------------
 //
-// The History row menu's writes: branch, tag, merge, reset, cherry-pick,
-// checkout and revert. They ride the same per-worktree queue as stage and
+// The History row menu's writes: branch, tag, merge, reset, cherry-pick
+// and revert. They ride the same per-worktree queue as stage and
 // commit, and recheck the worktree, HEAD and the source ref against the state
 // the menu captured before touching Git, so a moved ref or a row opened on a
 // stale HEAD is refused instead of written.
@@ -2023,7 +2023,7 @@ const RESET_MODES = new Set(["soft", "mixed", "hard"]);
  * command: the caller passes cherry-picks oldest first and reverts newest
  * first, and a list holding a merge is refused as invalid.
  * @param {{root: string, gitDir: string}} repo
- * @param {"branch"|"tag"|"merge"|"reset"|"cherry-pick"|"checkout"|"revert"|"rebase"} action
+ * @param {"branch"|"tag"|"merge"|"reset"|"cherry-pick"|"revert"|"rebase"} action
  * @param {object} plan
  * @param {boolean|(() => boolean)} [isCurrent] false once the worktree is no longer shown
  * @param {(() => void)} [openRebase] launch the interactive Git terminal after validation inside the queue
@@ -2047,7 +2047,7 @@ export async function writeCommitAction(repo, action, plan = {}, isCurrent, open
     if (!current()) {
       return writeResult(act, "cancelled", "The worktree is no longer the selected one.", null);
     }
-    if (!["branch", "tag", "merge", "reset", "cherry-pick", "checkout", "revert", "rebase"].includes(act)) {
+    if (!["branch", "tag", "merge", "reset", "cherry-pick", "revert", "rebase"].includes(act)) {
       return writeResult(act, "invalid", "Unknown commit action.", null);
     }
     if (multi) {
@@ -2183,8 +2183,7 @@ export async function writeCommitAction(repo, action, plan = {}, isCurrent, open
     else if (act === "reset") args = ["reset", `--${RESET_MODES.has(String(plan.mode)) ? plan.mode : "mixed"}`, sha];
     else if (act === "cherry-pick") {
       args = plan.mainline != null ? ["cherry-pick", "-m", String(plan.mainline), sha] : ["cherry-pick", sha];
-    } else if (act === "checkout") args = ["checkout", "--detach", sha];
-    else {
+    } else {
       // revert: --no-edit keeps the editor out of a background write.
       args = plan.mainline != null
         ? ["revert", "--no-edit", "-m", String(plan.mainline), sha]
@@ -2198,7 +2197,7 @@ export async function writeCommitAction(repo, action, plan = {}, isCurrent, open
     if (!current()) {
       return writeResult(act, "cancelled", "The worktree is no longer the selected one.", before);
     }
-    // Hooks run here too (post-merge, post-checkout), so the host's maximum
+    // Hooks run here too (post-merge, post-checkout after a reset), so the host's maximum
     // timeout applies.
     let result;
     try {
@@ -2216,11 +2215,11 @@ export async function writeCommitAction(repo, action, plan = {}, isCurrent, open
       // left behind is the action concluded — even if its state files linger,
       // because the host cut Git mid-hook and it may still be running just
       // to clean them up. State without a moved HEAD (a stop on conflicts,
-      // half of a checkout or reset) proves nothing, and a branch or tag
+      // half of a reset) proves nothing, and a branch or tag
       // cannot be told from HEAD at all: both stay "unknown".
       const done = Boolean(!multi && changes && changes.conflictCount === 0 && (
         (act === "merge" || act === "cherry-pick" || act === "revert") ? moved
-        : (act === "checkout" || act === "reset") ? head === sha && moved : false));
+        : act === "reset" ? head === sha && moved : false));
       if (act === "merge" || act === "reset") await recordHeadUndo(repo, act, before, changes, done);
       if (done) return writeResult(act, "ok", "", changes);
       return writeResult(act, "unknown",

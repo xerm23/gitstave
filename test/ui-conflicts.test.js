@@ -198,7 +198,7 @@ test("manual mode blocks controller and queued writes and keeps History, Stashes
   second.rowMenu = { sources: [] };
   assert.deepEqual(second.rowMenuItems().flat().find((item) => item.id === "branch").hint, "Finish resolving conflicts in Changes.");
   second.rowMenu = null;
-  click(second, ui, "gc-tab-stashes");
+  click(second, ui, "gc-section-stashes");
   await ui.settled();
   assert.equal(second.stashes.loaded, true);
   assert.match(runGit(fixture.dir, ["status", "--short"]), /\?\? new\.txt/);

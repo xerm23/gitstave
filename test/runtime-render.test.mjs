@@ -69,7 +69,11 @@ test("render Gitstave in Herdr", async (t) => {
         assert.equal(result.status, 0, output);
         assert.doesNotMatch(output, /\binterrupted\b/i);
         assert.ok(output.includes("runtime-render"), output);
-        for (const marker of expect) assert.ok(output.includes(marker), `Missing "${marker}" in the rendered tree:\n${output}`);
+        // A marker is a substring, or a pattern when its place in the tree matters.
+        for (const marker of expect) {
+          const found = marker instanceof RegExp ? marker.test(output) : output.includes(marker);
+          assert.ok(found, `Missing ${marker instanceof RegExp ? marker : `"${marker}"`} in the rendered tree:\n${output}`);
+        }
       });
     }
   }

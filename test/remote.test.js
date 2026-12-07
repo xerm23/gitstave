@@ -4,7 +4,7 @@ import { chmodSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { resolveRepo } from "../git.js";
 import { enqueueGit, gitQueueKey, readChanges, writeChanges } from "../changes.js";
-import { commitForPush, readCommitPush, resolvePushTarget, retryCommitPush, writeCommitAndPush, writeRemote } from "../remote.js";
+import { commitForPush, fetchRemote, readCommitPush, resolvePushTarget, retryCommitPush, writeCommitAndPush, writeRemote } from "../remote.js";
 import { undoPushPending, undoRecord } from "../undo-record.js";
 import { writeUndo } from "../undo.js";
 import { cleanup, commit, initRepo, sh, temp, write } from "./helpers.js";
@@ -485,4 +485,17 @@ test("a divergent pull offers a choice, then reports merge and rebase conflicts"
     assert.equal(result.changes.operation.name, strategy);
     assert.equal(result.changes.conflictCount, 1);
   }
+});
+
+test("fetch reports the commits origin moved ahead as behind", async () => {
+  const { root, source } = fixture();
+  for (let i = 0; i < 5; i++) commit(source, `incoming ${i}`, { files: { [`in${i}.txt`]: `${i}\n` } });
+  sh(source, ["push", "-q", "origin", "main"]);
+  const repo = await resolveRepo(root);
+  assert.equal((await readChanges(repo)).behind, 0);
+  const result = await fetchRemote(repo, () => true);
+  assert.equal(result.code, "ok", result.message);
+  assert.equal(result.changes.upstreamKnown, true);
+  assert.equal(result.changes.behind, 5);
+  assert.equal(result.changes.ahead, 0);
 });

@@ -372,45 +372,65 @@ export async function stashFileDiff(repo, oid, file) {
 export async function applyStash(repo, { oid, restoreIndex = false }, isCurrent) {
   const root = repo?.root;
   if (!root) throw new Error("applyStash needs a resolved repository");
-  const act = "stash-apply";
   const current = typeof isCurrent === "function"
     ? () => { try { return isCurrent() !== false; } catch { return false; } }
     : () => isCurrent !== false;
+  return enqueueStash(repo, () => applyStashHeld(repo, { oid, restoreIndex }, current));
+}
 
-  return enqueueStash(repo, async () => {
-    if (!current()) return result(act, "cancelled", "The worktree is no longer the selected one.");
-    if (!objectId(oid)) return result(act, "invalid", "Invalid stash identity.");
-    const present = await git(root, ["rev-parse", "--verify", "-q", oid]);
-    if (present.code !== 0) {
-      return result(act, "stale", "The stash is no longer on the stack. The list was refreshed.");
-    }
+/**
+ * The body of applyStash for a caller that already holds both stash queues
+ * (the common directory's, then the worktree's), such as a switch that
+ * reapplies its own stash inside its queue entry: applyStash there would
+ * wait on the queue the caller holds. `current` is a function. With
+ * `fallback`, an apply whose index part Git refuses ("conflicts in index",
+ * which leaves everything untouched) is retried without --index, and an ok
+ * result then carries `withoutIndex: true`.
+ */
+export async function applyStashHeld(repo, { oid, restoreIndex = false, fallback = false }, current) {
+  const root = repo.root;
+  const act = "stash-apply";
+  if (!current()) return result(act, "cancelled", "The worktree is no longer the selected one.");
+  if (!objectId(oid)) return result(act, "invalid", "Invalid stash identity.");
+  const present = await git(root, ["rev-parse", "--verify", "-q", oid]);
+  if (present.code !== 0) {
+    return result(act, "stale", "The stash is no longer on the stack. The list was refreshed.");
+  }
+  if (!current()) return result(act, "cancelled", "The worktree is no longer the selected one.");
+  const covered = await applyProblem(repo, oid);
+  if (covered) return result(act, "stale", covered);
+  const run = (index) => {
+    if (!current()) return null;
     const args = [...READ, "stash", "apply"];
-    if (restoreIndex) args.push("--index");
+    if (index) args.push("--index");
     args.push(oid);
-    if (!current()) return result(act, "cancelled", "The worktree is no longer the selected one.");
-    const covered = await applyProblem(repo, oid);
-    if (covered) return result(act, "stale", covered);
-    if (!current()) return result(act, "cancelled", "The worktree is no longer the selected one.");
-    let applied;
-    try {
-      applied = await git(root, args, { timeout: HOOK_TIMEOUT_MS });
-    } catch {
-      return result(act, "unknown", "The stash apply result is unknown. Git may still be running.",
-        await readChanges(repo).catch(() => null));
+    return git(root, args, { timeout: HOOK_TIMEOUT_MS });
+  };
+  let applied, withoutIndex = false;
+  try {
+    applied = await run(restoreIndex);
+    if (applied && applied.code !== 0 && restoreIndex && fallback
+      && /conflicts in index|Try without --index/i.test(`${applied.stdout}\n${applied.stderr}`)) {
+      withoutIndex = true;
+      applied = await run(false);
     }
-    const changes = await readChanges(repo).catch(() => null);
-    if (applied.code === 0) {
-      return result(act, "ok", "Applied the stash; it stays on the stack.", changes);
-    }
-    const raw = `${applied.stdout}\n${applied.stderr}`;
-    const conflict = /CONFLICT|already exists|could not be restored/i.test(raw);
-    // A conflict's own words sit at the head of the output, above the
-    // status block Git appends; the tail alone would hide them.
-    const said = conflict
-      ? raw.split(/\r?\n/).filter((line) => /CONFLICT|Auto-merging|error:|already exists/i.test(line)).slice(0, 6).join("\n")
-      : gitError(applied, "git stash apply failed");
-    return result(act, conflict ? "conflict" : "git-error", said, changes, { stderr: applied.stderr });
-  });
+  } catch {
+    return result(act, "unknown", "The stash apply result is unknown. Git may still be running.",
+      await readChanges(repo).catch(() => null));
+  }
+  if (!applied) return result(act, "cancelled", "The worktree is no longer the selected one.");
+  const changes = await readChanges(repo).catch(() => null);
+  if (applied.code === 0) {
+    return result(act, "ok", "Applied the stash; it stays on the stack.", changes, withoutIndex ? { withoutIndex } : {});
+  }
+  const raw = `${applied.stdout}\n${applied.stderr}`;
+  const conflict = /CONFLICT|already exists|could not be restored/i.test(raw);
+  // A conflict's own words sit at the head of the output, above the
+  // status block Git appends; the tail alone would hide them.
+  const said = conflict
+    ? raw.split(/\r?\n/).filter((line) => /CONFLICT|Auto-merging|error:|already exists/i.test(line)).slice(0, 6).join("\n")
+    : gitError(applied, "git stash apply failed");
+  return result(act, conflict ? "conflict" : "git-error", said, changes, { stderr: applied.stderr });
 }
 
 /**
@@ -422,39 +442,45 @@ export async function applyStash(repo, { oid, restoreIndex = false }, isCurrent)
 export async function dropStash(repo, { index, oid, stack }, isCurrent) {
   const root = repo?.root;
   if (!root) throw new Error("dropStash needs a resolved repository");
-  const act = "stash-drop";
   const current = typeof isCurrent === "function"
     ? () => { try { return isCurrent() !== false; } catch { return false; } }
     : () => isCurrent !== false;
+  return enqueueStash(repo, () => dropStashHeld(repo, { index, oid, stack }, current));
+}
 
-  return enqueueStash(repo, async () => {
-    if (!current()) return result(act, "cancelled", "The worktree is no longer the selected one.");
-    if (!objectId(oid)) return result(act, "invalid", "Invalid stash identity.");
-    const before = await readChanges(repo).catch(() => null);
-    const fresh = await listStashes(repo);
-    const at = fresh.list.find((entry) => entry.index === index);
-    if (!at || at.oid !== oid || (stack && (fresh.list.length !== stack.length
-      || fresh.list.some((entry, i) => stack[i] !== entry.oid)))) {
-      return result(act, "stale", "The stash stack changed; nothing was dropped. The list was refreshed.", null,
-        { list: fresh.list });
-    }
-    if (!current()) return result(act, "cancelled", "The worktree is no longer the selected one.");
-    let dropped;
-    try {
-      dropped = await git(root, [...READ, "stash", "drop", `stash@{${index}}`], { timeout: HOOK_TIMEOUT_MS });
-    } catch {
-      const current = await listStashes(repo).catch(() => null);
-      return result(act, "unknown", "The stash drop result is unknown. Git may still be running.", null,
-        { list: current?.list });
-    }
-    const next = await listStashes(repo);
-    if (dropped.code !== 0) {
-      return result(act, "git-error", gitError(dropped, "git stash drop failed"), null, { list: next.list });
-    }
-    const remaining = fresh.list.filter((entry) => entry.index !== index);
-    if (before && remaining.length === next.list.length && remaining.every((entry, i) => entry.oid === next.list[i].oid)) {
-      recordDroppedStash(repo, before, at, next.list);
-    }
-    return result(act, "ok", "Dropped the stash.", null, { list: next.list });
-  });
+/**
+ * The body of dropStash for a caller that already holds both stash queues.
+ * `record: false` leaves Undo alone: a switch's own stash records none.
+ */
+export async function dropStashHeld(repo, { index, oid, stack, record = true }, current) {
+  const root = repo.root;
+  const act = "stash-drop";
+  if (!current()) return result(act, "cancelled", "The worktree is no longer the selected one.");
+  if (!objectId(oid)) return result(act, "invalid", "Invalid stash identity.");
+  const before = record ? await readChanges(repo).catch(() => null) : null;
+  const fresh = await listStashes(repo);
+  const at = fresh.list.find((entry) => entry.index === index);
+  if (!at || at.oid !== oid || (stack && (fresh.list.length !== stack.length
+    || fresh.list.some((entry, i) => stack[i] !== entry.oid)))) {
+    return result(act, "stale", "The stash stack changed; nothing was dropped. The list was refreshed.", null,
+      { list: fresh.list });
+  }
+  if (!current()) return result(act, "cancelled", "The worktree is no longer the selected one.");
+  let dropped;
+  try {
+    dropped = await git(root, [...READ, "stash", "drop", `stash@{${index}}`], { timeout: HOOK_TIMEOUT_MS });
+  } catch {
+    const now = await listStashes(repo).catch(() => null);
+    return result(act, "unknown", "The stash drop result is unknown. Git may still be running.", null,
+      { list: now?.list });
+  }
+  const next = await listStashes(repo);
+  if (dropped.code !== 0) {
+    return result(act, "git-error", gitError(dropped, "git stash drop failed"), null, { list: next.list });
+  }
+  const remaining = fresh.list.filter((entry) => entry.index !== index);
+  if (before && remaining.length === next.list.length && remaining.every((entry, i) => entry.oid === next.list[i].oid)) {
+    recordDroppedStash(repo, before, at, next.list);
+  }
+  return result(act, "ok", "Dropped the stash.", null, { list: next.list });
 }

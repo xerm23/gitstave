@@ -6,8 +6,8 @@ import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, Scrollbar, v_virtual_list, Input } from "gpui-base";
 import { samePath } from "../git.js";
 import { icon } from "./icons.js";
-import { graphCell, laneColor, laneWidth } from "./lanes.js";
-import { actionButton, iconButton, emptyState, chip, metricText, separator } from "./chrome.js";
+import { graphCell, laneColor, rowGraphWidth } from "./lanes.js";
+import { actionButton, iconButton, emptyState, chip, metricText, segmentTabs, separator } from "./chrome.js";
 import { decorateDiffRows, wordBand, sidePairs } from "./diff-rows.js";
 import { DIFF_ROW, diffText, diffToggles, findStrip, sideRow } from "./diff-chrome.js";
 import { syntaxColors } from "./syntax.js";
@@ -20,6 +20,8 @@ const pad2 = (n) => String(n).padStart(2, "0");
 // clamps: the divider's height, the drawer's minimum, and how many commit
 // rows the graph may never fall below.
 export const DETAIL_DIVIDER_H = 6, DETAIL_MIN_H = 150, GRAPH_MIN_ROWS = 3;
+// The gap between the toolbar's rule and the first commit row.
+const GRAPH_PAD_TOP = 4;
 
 function stamp(seconds) {
   if (!seconds) return "";
@@ -27,7 +29,9 @@ function stamp(seconds) {
   return `${pad2(d.getDate())} ${MONTHS[d.getMonth()]} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 }
 
-function ago(seconds) {
+// A short relative time ("5m", "3d", "Mar 4"), shared with the Branches and
+// Remotes sections.
+export function ago(seconds) {
   if (!seconds) return "";
   const s = Date.now() / 1000 - seconds;
   if (s < 60) return "now";
@@ -71,9 +75,12 @@ function refsCell(refs = NO_REFS, root, t, lane, max = 4, maxWidth = null) {
   return h_flex().flex_none().gap(3).items_center().overflow_hidden()
     .children(list.map((ref) => {
       const worktree = ref.kind === "worktree";
+      // The check marks the active branch: the head branch, or the displayed
+      // root's worktree label that replaces it. A detached HEAD has none.
+      const current = worktree ? ref.branch != null && samePath(ref.path, root) : ref.kind === "branch" && ref.head === true;
       return chip(ref.name, refColor(ref.kind, t, lane), t,
         { active: worktree ? samePath(ref.path, root) : ref.head, colored: worktree || ref.kind === "branch" || ref.kind === "remote",
-          glyph: worktree ? "folder" : ref.kind === "tag" ? "tag" : ref.kind === "remote" ? "cloud" : "branch", maxWidth })
+          glyph: worktree ? "folder" : ref.kind === "tag" ? "tag" : ref.kind === "remote" ? "cloud" : "branch", suffix: current ? "check" : null, maxWidth })
         .when(worktree && worktreeUnavailable(ref), (e) => e.opacity(0.55));
     }))
     .when(refs.length > max, (e) => e.child(div().text_size(9.5).text_color(t.dim).child(`+${refs.length - max}`)));
@@ -95,7 +102,7 @@ function commitRow(app, commit, row, width, t, mono) {
     .when(isTo || (!isFrom && !isMarked && selected), (e) => e.bg(t.selected))
     .when(isFrom || isMarked, (e) => e.bg(t.accent + "1f"))
     .hover((s) => s.bg(t.hover))
-    .child(graphCell(row, width, ROW, t, { head: commit.head, pixelWidth: graphWidth(app) }))
+    .child(graphCell(row, width, ROW, t, { head: commit.head, pixelWidth: rowGraphWidth(row) }))
     // Labels and subject clip together so they never push the fixed columns away.
     .child(h_flex().flex_1().min_w(0).h_full().gap(4).items_center().overflow_hidden()
       // Below NO_COMMIT the hash column is gone; keep the hash as a prefix.
@@ -105,19 +112,6 @@ function commitRow(app, commit, row, width, t, mono) {
     .when(app.wide, (e) => e.child(div().w(112).flex_none().truncate().text_color(t.muted).text_size(11.5).child(commit.author ?? "")))
     .when(!app.noCommit, (e) => e.child(div().w(64).flex_none().font_family(mono).text_size(10.5).text_color(commit.head ? t.accent : t.dim).child(short)))
     .when(!app.noDate, (e) => e.child(div().w(100).flex_none().text_right().truncate().text_size(10.5).text_color(t.dim).child(stamp(commit.time))));
-}
-
-function graphWidth(app) {
-  return Math.max(56, Math.min(240, laneWidth(Math.max(1, app.history.width ?? 1))));
-}
-
-function columns(app, t) {
-  return h_flex().h(24).flex_none().pr(8).gap(6).items_center().border_b(1).border_color(t.border).text_size(10).text_color(t.dim)
-    .child(div().w(graphWidth(app)).flex_none().pl(9).child("Graph"))
-    .child(div().flex_1().min_w(0).child("Description"))
-    .when(app.wide, (e) => e.child(div().w(112).flex_none().child("Author")))
-    .when(!app.noCommit, (e) => e.child(div().w(64).flex_none().child("Commit")))
-    .when(!app.noDate, (e) => e.child(div().w(100).flex_none().text_right().child("Date")));
 }
 
 // The History search's controls: the field (`/` focuses it), the mode picker
@@ -135,16 +129,10 @@ const SEARCH_MODES = [
 const MODE_LABEL = { message: "msg", author: "author", sha: "sha", path: "path", content: "content" };
 
 function scopeToggle(app, t) {
-  const segment = (id, text, active, scope) => div().id(id).h(22).px(8).flex().items_center().rounded(5).text_size(10.5).cursor_pointer()
-    .bg(active ? t.raised : t.background).text_color(active ? t.foreground : t.muted)
-    .when(active, (e) => e.border_1().border_color(t.border))
-    .hover((s) => s.text_color(t.foreground))
-    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-    .on_click((_e, cx) => app.setScope(scope, cx))
-    .child(text);
-  return h_flex().p(2).gap(2).rounded(7).bg(t.background).border_1().border_color(t.border)
-    .child(segment("gch-all", "All refs", app.scope === "all", "all"))
-    .child(segment("gch-current", "Current branch", app.scope === "current", "current"));
+  return segmentTabs([
+    { id: "gch-all", label: "All refs", active: app.scope === "all", onClick: (cx) => app.setScope("all", cx) },
+    { id: "gch-current", label: "Current branch", active: app.scope === "current", onClick: (cx) => app.setScope("current", cx) },
+  ], t, { stopPress: true });
 }
 
 // The search field with its mode and scope buttons. The mode button names the
@@ -337,9 +325,10 @@ function moreRow(app, t) {
 
 function commitList(app, t, mono, cx) {
   const h = app.history, count = h.commits.length + (h.hasMore ? 1 : 0);
-  return v_flex().relative().flex_1().min_h(0)
+  return v_flex().relative().flex_1().min_h(0).pt(GRAPH_PAD_TOP)
     .on_mouse_down("left", (e) => {
       app.lastMods = e.modifiers;
+      app.commitPress = e;
       app.handle.focus();
     })
     .child(v_virtual_list(app.ids.history, count, ROW, (i) => h.commits[i]?.hash ?? "__more",
@@ -354,7 +343,7 @@ function commitList(app, t, mono, cx) {
           .map((i) => i < h.commits.length ? commitRow(app, h.commits[i], h.rows[i], h.width ?? 1, t, mono) : moreRow(app, t));
       })
       .track_scroll(app.historyScroll)
-      .on_item_click((key, cx) => app.commitRowClicked(key, cx))
+      .on_item_click((key, cx) => app.commitRowClicked(key, cx, h.commits))
       // The host's right-button press per row: the key, the window position
       // and the row's own bounds. The pagination row reports "__more" through
       // the same handler and is skipped by the controller.
@@ -428,8 +417,23 @@ function fileRow(app, file, i, t, mono) {
     .when(file.del > 0, (e) => e.child(div().flex_none().text_size(10).text_color(t.ansi1).child(`−${file.del}`)));
 }
 
-// The drawer header's two rows, which the message's cap subtracts.
-const DETAIL_TITLE_H = 46, DETAIL_META_H = 24;
+// The drawer header's rows, which the message's cap subtracts.
+const DETAIL_TITLE_H = 46, DETAIL_META_H = 24, DETAIL_ACTIONS_H = 26;
+
+// The header's last row, the drawer's one-click actions: copy the id or the
+// message, open the commit on its remote host, save it as a patch, create a
+// worktree at it. A row of its own, so a narrow drawer never draws them over
+// the subject and the hash. The row menu carries the same commands with their
+// words.
+function detailActions(app, t, locked) {
+  return h_flex().id("gch-detail-actions").h(DETAIL_ACTIONS_H).flex_none().pl(8).pr(8).pb(4).gap(2).items_center().overflow_hidden()
+    .child(iconButton("gch-detail-copy-sha", "commit", "id", (cx) => app.copyCommitField(cx, "sha"), t, { compact: true }))
+    .child(iconButton("gch-detail-copy-subject", "tag", "subject", (cx) => app.copyCommitField(cx, "subject"), t, { compact: true }))
+    .child(iconButton("gch-detail-copy-message", "file", "msg", (cx) => app.copyCommitField(cx, "message"), t, { compact: true }))
+    .child(iconButton("gch-detail-host", "cloud", "host", (cx) => app.openDetailHost(cx), t, { compact: true }))
+    .child(iconButton("gch-detail-patch", "save", "patch", (cx) => app.detailPatch(cx), t, { compact: true }))
+    .child(iconButton("gch-detail-worktree", "folder", "wt", (cx) => app.detailWorktree(cx), t, { compact: true, disabled: locked }));
+}
 
 // The header's last line: the author and date, with the totals on the right.
 function detailMeta(app, t) {
@@ -475,13 +479,12 @@ export function reflowMessage(text) {
 // to half the drawer's space below the header and scrolls beyond that, so the
 // files always keep the other half. A plain scroll area, because an
 // `overflow_y_scrollbar` area fills its max height whatever it holds.
-function detailMessage(app, t, full) {
+function detailMessage(app, t) {
   const d = app.history.details;
   const message = String(d.message ?? "").split("\n").slice(1).join("\n").trim();
-  // The full pane is the whole measured area; before its first measure the
-  // split drawer's height is the safe guess. The last pixels are the borders.
-  const drawer = full ? app.historyViewport?.height ?? app.historyDetailPx() : app.historyDetailPx();
-  const bodyH = Math.max(32, Math.floor((drawer - DETAIL_TITLE_H - DETAIL_META_H - 2) / 2));
+  // The last pixels are the borders.
+  const drawer = app.historyDetailPx();
+  const bodyH = Math.max(32, Math.floor((drawer - DETAIL_TITLE_H - DETAIL_META_H - DETAIL_ACTIONS_H - 2) / 2));
   // Keyed by commit, so a new selection starts at the top of its message.
   return message
     ? v_flex().id(`gch-detail-message-${d.sha}`).w_full().flex_none().max_h(bodyH).overflow_y_scroll().px(12).py(6)
@@ -491,7 +494,7 @@ function detailMessage(app, t, full) {
 
 // The drawer under its header: the message body when there is one, and the
 // file list in all remaining height.
-function detailsBody(app, t, mono, full) {
+function detailsBody(app, t, mono) {
   const h = app.history, commit = detailCommit(app), d = h.details;
   if (!commit) return emptyState("Select a commit", "Choose a row to see its summary, files, and diff.", t, { glyph: "commit" });
   if (d && d.sha !== h.selected && !h.detailsLoading) return emptyState("Commit not found", "The selected commit is no longer in this page.", t, { glyph: "commit", error: true });
@@ -510,7 +513,7 @@ function detailsBody(app, t, mono, full) {
       .on_item_secondary_click((key, _event, cx) => app.restoreFileClicked(key, cx))
       .size_full()))
     .when((d.files?.length ?? 0) > 0, (e) => e.child(Scrollbar.vertical(app.ids.commitFiles).viewport_from_layout().absolute().inset_0()));
-  const message = detailMessage(app, t, full);
+  const message = detailMessage(app, t);
   return v_flex().flex_1().min_h(0).when(Boolean(message), (e) => e.child(message)).child(files);
 }
 
@@ -583,18 +586,15 @@ function diffPane(app, t, mono) {
 }
 
 // The comparison drawer for a complete pair: both ends of the range, the
-// changed-file list, and the way back to a single selection. In one-pane
-// layouts it fills the pane; in the split it takes the drawer's place.
-function renderCompare(app, t, mono, cx, full) {
+// changed-file list, and the way back to a single selection, in the drawer's
+// place under the graph.
+function renderCompare(app, t, mono, cx) {
   const h = app.history, cmp = h.compare, pair = h.pair ?? {};
   const commitOf = (sha) => h.commits.find((c) => c.hash === sha);
   const shortOf = (sha) => commitOf(sha)?.short ?? (sha ? sha.slice(0, 8) : "");
   const files = cmp?.files ?? [];
-  return v_flex().min_h(0)
-    .when(full, (e) => e.flex_1().min_h(0))
-    .when(!full, (e) => e.h(app.historyDetailPx()).flex_none().border_t(1).border_color(t.border))
+  return v_flex().min_h(0).h(app.historyDetailPx()).flex_none().overflow_hidden().border_t(1).border_color(t.border)
     .child(h_flex().h(30).flex_none().px(8).gap(6).items_center().border_b(1).border_color(t.border)
-      .when(full, (e) => e.child(iconButton("gch-compare-back", "back", "History", (_cx) => app.backToList(), t, { compact: true })))
       .child(div().flex_none().text_size(11).font_semibold().text_color(t.muted).child("Compare"))
       .child(chip(`From ${shortOf(pair.from)}`, t.ansi3, t, { colored: true, glyph: "commit" }))
       .child(div().text_size(10).text_color(t.dim).child("→"))
@@ -662,7 +662,7 @@ function detailWorktrees(worktrees, root, t) {
       .child(`+${worktrees.length - DETAIL_WORKTREES} more worktrees`)));
 }
 
-export function renderDetail(app, t, mono, cx, full) {
+export function renderDetail(app, t, mono, cx) {
   const h = app.history, commit = detailCommit(app);
   const locked = app.conflict?.locked();
   const root = app.historyRoot ?? app.repo?.root;
@@ -670,43 +670,32 @@ export function renderDetail(app, t, mono, cx, full) {
   const worktrees = refs.filter((ref) => ref.kind === "worktree");
   // Details of another commit draw as "not found", with nothing in the header.
   const shown = Boolean(commit) && (!h.details || h.details.sha === h.selected || h.detailsLoading);
-  return v_flex().min_h(0)
-    .when(full, (e) => e.flex_1().min_h(0))
-    // The split drawer takes the dragged height; the old fixed calculation is
-    // only the first preference (see app.detailHeight).
-    .when(!full, (e) => e.h(app.historyDetailPx()).flex_none().border_t(1).border_color(t.border))
+  // The drawer takes the dragged height; the old fixed calculation is only
+  // the first preference (see app.detailHeight). A pane too short for its
+  // header clips it rather than painting over the footer.
+  return v_flex().min_h(0).h(app.historyDetailPx()).flex_none().overflow_hidden().border_t(1).border_color(t.border)
     .child(v_flex().id("gch-detail-header").flex_none().border_b(1).border_color(t.border)
-      .child(h_flex().h(DETAIL_TITLE_H).flex_none().pl(full ? 8 : 12).pr(8).gap(6).items_center()
-        .when(full, (e) => e.child(iconButton("gch-detail-back", "back", "History", (_cx) => app.backToList(), t, { compact: true })))
+      .child(h_flex().h(DETAIL_TITLE_H).flex_none().pl(12).pr(8).gap(6).items_center()
         .child(v_flex().id("gch-detail-title").flex_1().min_w(0).gap(2).overflow_hidden()
           .child(div().min_w(0).truncate().text_size(14).font_semibold().text_color(t.foreground).child(commit?.subject ?? "Commit"))
           .when(Boolean(commit), (e) => e.child(h_flex().min_w(0).gap(8).items_center()
             .child(div().flex_none().font_family(mono).text_size(10.5).text_color(t.accent).child(commit.hash))
             .when(refs.length > 0, (e2) => e2.child(h_flex().flex_1().min_w(0).overflow_hidden()
               .child(refsCell(refs, root, t, h.rows[app.historyIndex()]?.lane, 4)))))))
-        // The drawer's one-click actions: copy the id or the message, open the
-        // commit on its remote host, save it as a patch, create a worktree at
-        // it. The row menu carries the same commands with their words.
-        .child(h_flex().id("gch-detail-actions").flex_none().gap(2).items_center()
-          .child(iconButton("gch-detail-copy-sha", "commit", "id", (cx) => app.copyCommitField(cx, "sha"), t, { compact: true }))
-          .child(iconButton("gch-detail-copy-subject", "tag", "subject", (cx) => app.copyCommitField(cx, "subject"), t, { compact: true }))
-          .child(iconButton("gch-detail-copy-message", "file", "msg", (cx) => app.copyCommitField(cx, "message"), t, { compact: true }))
-          .child(iconButton("gch-detail-host", "cloud", "host", (cx) => app.openDetailHost(cx), t, { compact: true }))
-          .child(iconButton("gch-detail-patch", "save", "patch", (cx) => app.detailPatch(cx), t, { compact: true }))
-          .child(iconButton("gch-detail-worktree", "folder", "wt", (cx) => app.detailWorktree(cx), t, { compact: true, disabled: locked })))
         .child(div().flex_none().text_size(9.5).text_color(t.dim).child(h.detailsLoading ? "reading…" : ""))
         .child(h_flex().id("gch-detail-close").size(36).flex_none().items_center().justify_center().rounded(6).text_size(28).text_color(t.muted).cursor_pointer()
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .on_click((_e, cx) => { app.closeDetails(); cx.notify(); }).child("×")))
       .when(shown, (e) => e.child(detailMeta(app, t)))
-      .when(shown && worktrees.length > 0, (e) => e.child(detailWorktrees(worktrees, root, t))))
+      .when(shown && worktrees.length > 0, (e) => e.child(detailWorktrees(worktrees, root, t)))
+      .when(Boolean(commit), (e) => e.child(detailActions(app, t, locked))))
     .when(Boolean(h.details?.files?.length), (e) => e.child(h_flex().px(8).h(24).flex_none().gap(8).items_center()
       .child(iconButton("gch-detail-restore", "rotate-cw", h.restoreFrom ? "Cancel restore" : "Restore a file",
         (cx) => app.toggleRestoreFiles(cx), t, { compact: true, disabled: locked }))
       .when(locked || Boolean(h.restoreFrom), (e) => e.child(div().text_size(10).text_color(t.muted)
         .child(locked ? app.lockReason() : "Choose a file to restore.")))))
-    .child(detailsBody(app, t, mono, full));
+    .child(detailsBody(app, t, mono));
 }
 
 // The draggable edge between the commit graph and the details drawer: six
@@ -731,9 +720,10 @@ function detailDivider(app, t) {
     .child(div().w(38).h(2).rounded(2).bg(app.historyDrag ? t.accent : t.dim));
 }
 
-// The graph's fixed chrome above the split: the scope toolbar and the column
-// header row. The drag math subtracts exactly this from the measured body.
-export const HISTORY_CHROME_H = 32 + 24;
+// The graph's fixed chrome above the split: the scope toolbar and the gap
+// above the first commit row. The drag math subtracts exactly this from the
+// measured body.
+export const HISTORY_CHROME_H = 32 + GRAPH_PAD_TOP;
 
 export function renderHistory(app, t, mono, cx) {
   const h = app.history;
@@ -748,17 +738,14 @@ export function renderHistory(app, t, mono, cx) {
     })
     .on_mouse_down("right", (event, cx) => app.positionRowMenu(event, cx));
   if (h.diff) return area.child(diffPane(app, t, mono));
-  const onePane = app.historyOnePane();
-  if (onePane && app.pane === "detail" && (h.pair?.to || h.selected)) {
-    return area.child(h.pair?.to ? renderCompare(app, t, mono, cx, true) : renderDetail(app, t, mono, cx, true));
-  }
+  // The drawer sits under the graph at every width and height (see
+  // app.historyDetailPx): History has no one-pane layout.
+  const drawer = () => h.pair?.to ? renderCompare(app, t, mono, cx) : renderDetail(app, t, mono, cx);
   // Search results replace the graph: flat rows, no columns, the drawer still
   // follows the picked result. The pickers stay reachable from the toolbar.
   if (app.search.active) {
     area.child(toolbar(app, t)).child(searchBody(app, t, mono, cx));
-    if (!onePane && h.selected) {
-      area.child(detailDivider(app, t)).child(h.pair?.to ? renderCompare(app, t, mono, cx, false) : renderDetail(app, t, mono, cx, false));
-    }
+    if (h.selected) area.child(detailDivider(app, t)).child(drawer());
     return area
       .when(Boolean(app.rowMenu), (el) => el.child(rowMenuView(app, t)))
       .when(Boolean(app.search.modeOpen || app.search.branchesOpen), (el) => el.child(searchPanels(app, t)));
@@ -769,11 +756,8 @@ export function renderHistory(app, t, mono, cx) {
     if (h.snapshot?.empty) return emptyState("No commits yet", "This repository has an unborn branch. The first commit will appear here.", t, { glyph: "commit" });
     return emptyState("Nothing to show", "This scope has no commits.", t, { glyph: "commit" });
   }
-  area.child(toolbar(app, t)).child(columns(app, t)).child(commitList(app, t, mono, cx));
-  if (!onePane && h.selected) {
-    area.child(detailDivider(app, t))
-      .child(h.pair?.to ? renderCompare(app, t, mono, cx, false) : renderDetail(app, t, mono, cx, false));
-  }
+  area.child(toolbar(app, t)).child(commitList(app, t, mono, cx));
+  if (h.selected) area.child(detailDivider(app, t)).child(drawer());
   return area
     .when(Boolean(app.rowMenu), (el) => el.child(rowMenuView(app, t)))
     .when(Boolean(app.search.modeOpen || app.search.branchesOpen), (el) => el.child(searchPanels(app, t)));

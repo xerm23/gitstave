@@ -77,7 +77,7 @@ test("Reflog opens on demand and selects a branch log, then creates a branch and
   app.refreshAll(host.cx);
   await settle();
   assert.equal(calls.some((args) => args.includes("reflog")), false);
-  click("gc-tab-reflog");
+  click("gc-section-reflog");
   await settle();
   assert.match(text(find("gc-reflog-row-0")), /new tip/);
   click("gc-reflog-ref");
@@ -110,7 +110,7 @@ test("Undo keeps the confirmation open and explains refusal when HEAD moved afte
   commit(root, "new tip", { files: { file: "new\n" } });
   app.refreshAll(host.cx);
   await settle();
-  click("gc-tab-reflog");
+  click("gc-section-reflog");
   await settle();
   click("gc-reflog-row-1");
   click("gc-reflog-reset");
@@ -151,7 +151,7 @@ test("Reflog follows the worktree and clears its branch selection on a switch", 
   const sibling = temp();
   sh(root, ["worktree", "add", sibling, "topic"]);
   commit(sibling, "topic work", { files: { file: "topic\n" } });
-  click("gc-tab-reflog");
+  click("gc-section-reflog");
   await settle();
   click("gc-reflog-ref");
   click("gc-reflog-ref-2");
@@ -182,7 +182,7 @@ const reflogRead = (args) => args.includes("reflog");
 
 test("the Reflog keeps its rows and selection while it is read again", async (t) => {
   const { root, base, app, host, click, find, settle } = await fixture(t);
-  click("gc-tab-reflog");
+  click("gc-section-reflog");
   await settle();
   click("gc-reflog-row-0");
   const { entries, selection } = app.reflog.state;
@@ -232,7 +232,7 @@ test("the window coming back keeps the Reflog's older page", async (t) => {
   const { root, base, app, host, click, find, settle } = await fixture(t);
   write(root, ".git/logs/HEAD", Array.from({ length: 103 }, (_, i) =>
     `${base} ${base} Test <t@example.com> ${1700000000 + i} +0000\tmove ${i}\n`).join(""));
-  click("gc-tab-reflog");
+  click("gc-section-reflog");
   await settle();
   click("gc-reflog-older");
   await settle();

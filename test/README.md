@@ -7,7 +7,7 @@ From the repository root:
 
 ```sh
 node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs test/search.test.mjs test/commit-extras.test.js test/operations.test.js test/conflicts.test.mjs test/unreviewed.test.mjs test/remote.test.js test/branches.test.mjs test/undo.test.mjs
-node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-refresh.test.js test/ui-cache.test.js test/ui-held.test.js test/ui-search.test.js test/ui-operations.test.js test/ui-commit.test.js test/ui-conflicts.test.js test/ui-remote.test.js test/ui-branches.test.js test/ui-agent-job.test.js test/ui-undo.test.js
+node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-refresh.test.js test/ui-cache.test.js test/ui-held.test.js test/ui-search.test.js test/ui-operations.test.js test/ui-commit.test.js test/ui-conflicts.test.js test/ui-remote.test.js test/ui-branches.test.js test/ui-agent-job.test.js test/ui-undo.test.js test/ui-sections.test.js test/ui-checkout.test.js
 node --test test/diff-rows.test.mjs test/cache.test.mjs test/conflict-blocks.test.mjs
 node --test test/runtime-render.test.mjs
 ```
@@ -70,21 +70,59 @@ node --test test/runtime-render.test.mjs
   before Publish, submodule checks, locale-stable push output, and resolution
   of an uncertain push when a later fetch verifies its destination.
 - `ui-remote.test.js` drives the header and dialogs through the real Git layer.
-  It covers Publish and explicit destination names, narrow-menu Fetch and
-  counts, rejected pushes and force-push review, Pull cancellation and
-  remembered choice, conflicts, and visible progress and timeout warnings.
+  It covers Publish and explicit destination names, the commit counts on Pull
+  and Push (none for Publish, another branch or an unknown upstream) and their
+  refresh after a fetch, narrow-menu Fetch and counts, rejected pushes and
+  force-push review, Pull cancellation and remembered choice, conflicts, and
+  visible progress and timeout warnings.
 - `branches.test.mjs` uses disposable checkouts and bare remotes for branch,
   tag and remote actions, including stale refs and destinations, checkout
-  hooks, worktree holds, and signed tags verified with OpenSSH.
+  hooks, worktree holds, and signed tags verified with OpenSSH. It covers
+  switches that keep (a blocked one stashes nothing), stash and reapply, or
+  discard local changes, for local and tracking checkouts and for a detached
+  checkout of a commit (`mode: "detach"`, which refuses an abbreviated id or
+  one that names no commit, names the commit by Git's short id, and passes
+  the hook timeout), and the list's ahead and behind counts, `gone`
+  upstreams, tip subjects (a two-line first paragraph, separators, an empty
+  message) and dates.
 - `ui-branches.test.js` drives the branch badge, search, History entry points,
-  checkout and deletion confirmations, and the conflict lock through real Git.
+  the popup's Checkout (button, Enter and double-click open the checkout
+  dialog over the popup, Escape closes the dialog before the popup, and a
+  checkout closes both), deletion confirmations, and the conflict lock through real Git.
   It verifies the Changes write lock during checkout and the popup's status text.
-  It also holds reads of the popup, the Stashes tab and the push destination to
+  It also holds reads of the popup, the Stashes section and the push destination to
   check that their old content stays, and that every dialog ends with a switch.
+  The checkout dialog's real outcomes: a blocked switch under Don't change
+  keeps the dialog with its error, and a conflicting Stash and reapply opens
+  Changes and names the kept stash.
+- `ui-checkout.test.js` covers the checkout dialog through a stand-in for
+  `readBranches`: a graph double-click offers a row's labels, local first,
+  then remote, then the commit, starting on the first; a row without labels,
+  or whose labels are tracked by the current branch or moved, opens on the
+  commit; the HEAD row leaves the commit out and only selects with nothing
+  left; single and Ctrl clicks are unchanged, a click from an older frame is
+  dropped, and narrow layouts select on the first click at once. The
+  dialog card is a plain scroll area with its own bar, never an
+  `overflow_y_scrollbar` area that fills its max height. The row menu's
+  Checkout commit opens the dialog on the commit and confirm sends
+  `mode: "detach"`; on HEAD's commit it still detaches from a branch, and
+  is disabled, with a message if HEAD got there meanwhile, when HEAD is
+  already detached there. The row menu's Checkout
+  branch on a remote and a local label (left out for the current branch and
+  the remote branch it tracks), the Discard counts in distinct files (a file
+  staged and unstaged counts once, as staged; singular and plural), Remotes' double-click (never for a branch tracked
+  here), the default, remembered and never-remembered Discard choices, the
+  Discard warning and button, the counts and review taken when the dialog
+  opens (a later Changes refresh changes neither, and without a matching
+  review the group is disabled), Up and Down stopping at the ends, the
+  disabled group without local changes, the
+  `local` field of the plan, a tracking local, a taken name, a held branch,
+  Escape and a repository switch.
 - `ui-held.test.js` draws every frame of a worktree, space or scope switch with delayed reads: the old graph stays until the new one has loaded, with its selection, drawer and scroll position. Also the eviction and sweep of saved graphs.
+- `ui-sections.test.js` covers the History subheader: the main header keeps History and Changes only, the subheader draws Branches, Remotes, Stashes (with its count), Commits and Reflog wide and narrow, the sections switch, the History tab and `Ctrl+1` return to the last section (Reflog included), `Ctrl+3` opens Stashes, `Ctrl+4` opens Reflog in the subheader, Reflog reads only when entered, and the held graph and a repository switch keep the subheader, the switch reading the stash stack again when Stashes shows. For Branches and Remotes (through a stand-in for `readBranches`): nothing is read before a section is entered, the segment counts, origin first and the "tracked by" label, the old rows staying through a refresh and under a failed one, a refs event reloading a shown section and only marking a hidden one stale, a read from an older generation dropped without holding up the next one, the filter and its field's keys, the action bar's writes going through `Branches.run` with the row and its list, double-click, the arrows and Enter opening the checkout dialog (never for the current branch) and Escape closing it, and clicks from an older list or a hidden section dropped.
 - `ui-refresh.test.js` covers the refresh policy: event backoff, the 20 s Changes poll, tab entry, hidden windows, unhealthy and failed watches, and the rested wait before commit details.
 - `ui-file-actions.test.js` covers Changes selection, filtering, file menus,
-  amend, and the Stashes tab.
+  amend, and the Stashes section.
 - `ui-commit.test.js` runs the split commit menu through the real controller,
   views and disposable Git repositories. It covers the disabled main
   button, Amend prefill and upstream warning, Commit all's visible scope
@@ -100,8 +138,8 @@ node --test test/runtime-render.test.mjs
   by named ref with a moved-source refusal and a stale-HEAD refusal,
   operation blocking with ref writes still allowed, the three reset modes
   over a staged and unstaged tree, cherry-pick and revert of plain commits
-  and of merges by mainline, detached checkout with Git's blocking-changes
-  error passed through, a conflicted revert reporting its resolvable
+  and of merges by mainline, "checkout" refused as an unknown action (the
+  checkout dialog owns it), a conflicted revert reporting its resolvable
   operation state, isCurrent cancellation, queued interactive rebase launch, same-commit branch switches, replaced worktree identities, and a linked worktree whose
   writes leave the main checkout untouched. Also commits and commit actions
   under hooks: a slow pre-commit hook is given the host's maximum timeout,
@@ -168,8 +206,9 @@ node --test test/runtime-render.test.mjs
   stub host and controllable backends. Phase 1: the split divider's one-press
   drag clamping at both limits and ending on the first button-less move, the
   re-clamp on pane resize with the preference kept for the room returning,
-  the one-pane fallback when narrow or too short (no divider, full-height
-  drawer with Back), and the full-pane file preview — loading state
+  the drawer staying under the graph when narrow or too short (it gives up
+  its minimum first, then shares the room evenly, and clips its header), and
+  the full-pane file preview — loading state
   included — restored by Files and Escape with the split height and the
   graph and file-list scroll handles untouched, and the commit drawer's
   header holding the name, full hash and author line, with the
@@ -178,8 +217,8 @@ node --test test/runtime-render.test.mjs
   near the bottom), the pagination row skipped, selection preserved, Escape
   and click-away dismissal, Merge's visibility rules, every action's dialog —
   name prompts with Git's own duplicate error surfacing, the merge source
-  picker, Reset's explicit Hard confirmation, the merge mainline picker,
-  checkout's detached-HEAD explanation — the stale HEAD/worktree refusals
+  picker, Reset's explicit Hard confirmation, the merge mainline picker -
+  the stale HEAD/worktree refusals
   before any write, the conflicted outcome keeping the dialog open pointing
   at the operation state, the rebase preview and its terminal handoff
   (`git rebase -i --rebase-merges` in a tab rooted at the worktree, refused
@@ -189,13 +228,18 @@ node --test test/runtime-render.test.mjs
   back to the parent-based diff, files opening in the phase-1 preview keyed
   by the ordered pair, stale compare and file reads that cannot land, the
   pair surviving pagination and ref-move refreshes but clearing on a scope
-  switch, and the one-pane rules (first pick keeps the graph, Back retains
-  the selection, Escape steps back to the single To). It covers worktree
+  switch, and narrow layouts drawing the selection, the pair and the
+  comparison under the graph (Escape steps back to the single To). It covers worktree
   label priority, folder glyphs, dimming, active styling, paths and states in
   the drawer, and opening a worktree in Gitstave or a new Herdr space. It also
   covers dialogs owning the keyboard, menus and dialog lists over thousands of
   refs, worktrees or commits, the Drop stash wording, and `close` releasing
-  everything before it waits.
+  everything before it waits. Each row sizes its graph cell by its own lanes:
+  lines passing through and a merge's incoming lane count, a linear row below
+  a merged stretch takes one lane, and a row past 240 px is capped and marked
+  at the edge. A check marks the active branch's label (the head branch, or in
+  a repository with linked worktrees the displayed root's worktree label),
+  never a detached HEAD.
 - `ui-recovery.test.js`: a read the host never finished (history, changes,
   worktrees, stashes) is freed by `recoverStuckReads` once it is older than the
   limit, with a stubbed clock; the next refresh runs, a late result or
@@ -311,4 +355,9 @@ Fixtures live in the system temp folder and are removed when each file ends.
   cases cover Shift and armed push states, blocked reasons, retry and unknown
   results, the branch, publish, fixup and agent menus, and the force review
   and Stashes lock. Menus, pickers and dialogs are drawn with 5,000 refs or
-  commits and 1,000 worktrees. Native cases are skipped when `herdr-app` is unavailable.
+  commits and 1,000 worktrees, and the Branches and Remotes sections with
+  5,000 branches each, a selected row's action bar, reading and a failed
+  read. The checkout dialog is drawn with its remote picker and each
+  local-changes choice, without local changes, on a commit, and with a
+  picker of branches plus a commit. History rows of mixed graph widths, capped and narrow, are drawn in
+  both layouts. Native cases are skipped when `herdr-app` is unavailable.

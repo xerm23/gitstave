@@ -5,13 +5,16 @@ import { icon } from "./icons.js";
 
 export function actionButton(id, label, onClick, t, opts = {}) {
   const { glyph = null, active = false, disabled = false, hint = null, primary = false, compact = false } = opts;
-  const bg = primary ? t.solid : active ? t.selected : t.raised;
-  const fg = primary ? t.solid_foreground : active ? t.foreground : t.muted;
+  // `danger` paints a destructive confirmation in the palette's red.
+  const danger = Boolean(opts.danger);
+  const bg = danger ? t.danger : primary ? t.solid : active ? t.selected : t.raised;
+  const fg = danger ? t.danger_foreground : primary ? t.solid_foreground : active ? t.foreground : t.muted;
   return h_flex().id(id).h(compact ? 22 : 26).px(compact ? 7 : 9).gap(5).flex_none().items_center()
     .rounded(6).bg(bg)
-    .when(primary || active, (e) => e.border_1().border_color(primary ? t.solid : t.border))
+    .when(primary || active || danger, (e) => e.border_1().border_color(danger ? t.danger : primary ? t.solid : t.border))
     .text_size(compact ? 11 : 11.5).text_color(fg)
-    .when(!disabled, (e) => e.cursor_pointer().hover((s) => s.bg(primary ? t.solid : t.hover).text_color(primary ? t.solid_foreground : t.foreground)))
+    .when(!disabled, (e) => e.cursor_pointer().hover((s) => s.bg(danger ? t.danger : primary ? t.solid : t.hover)
+      .text_color(danger ? t.danger_foreground : primary ? t.solid_foreground : t.foreground)))
     .when(disabled, (e) => e.opacity(0.45))
     .when(Boolean(onClick), (e) => e.on_click((event, cx) => {
       if (opts.reconcileClick) onClick(cx, event);
@@ -19,7 +22,14 @@ export function actionButton(id, label, onClick, t, opts = {}) {
     }))
     .when(Boolean(glyph), (e) => e.child(svg(icon(glyph)).size(compact ? 11 : 12).flex_none().text_color(fg)))
     .child(label)
-    .when(Boolean(hint), (e) => e.child(div().text_color(disabled ? t.dim : t.dim).text_size(10.5).child(hint)));
+    .when(Boolean(hint), (e) => e.child(div().text_color(disabled ? t.dim : t.dim).text_size(10.5).child(hint)))
+    .when(opts.count > 0, (e) => e.child(countPill(opts.count, true, t)));
+}
+
+// The count pill of a tab, also drawn on action buttons such as Pull and Push.
+function countPill(count, active, t) {
+  return div().h(16).min_w(16).px(4).rounded(8)
+    .bg(active ? t.border : t.raised).flex().items_center().justify_center().text_size(9.5).text_color(t.muted).child(String(count));
 }
 
 export function iconButton(id, glyph, tip, onClick, t, opts = {}) {
@@ -40,8 +50,7 @@ export function tab(id, label, active, onClick, t, count = null, indicator = nul
     .cursor_pointer().on_click((_e, cx) => onClick(cx))
     .child(label)
     .when(Boolean(indicator), (e) => e.child(indicator))
-    .when(count !== null && count !== undefined, (e) => e.child(div().h(16).min_w(16).px(4).rounded(8)
-      .bg(active ? t.border : t.raised).flex().items_center().justify_center().text_size(9.5).text_color(t.muted).child(String(count))));
+    .when(count !== null && count !== undefined, (e) => e.child(countPill(count, active, t)));
 }
 
 export function branchBadge(label, t, opts = {}) {
@@ -57,7 +66,7 @@ export function branchBadge(label, t, opts = {}) {
 }
 
 export function chip(text, color, t, opts = {}) {
-  const { active = false, colored = false, glyph = null, onClick = null, maxWidth = null } = opts;
+  const { active = false, colored = false, glyph = null, suffix = null, onClick = null, maxWidth = null } = opts;
   return h_flex().h(18).px(6).gap(3).flex_none().items_center().rounded(5).text_size(10.5)
     .bg(colored ? color + (active ? "66" : "4d") : active ? color + "2e" : t.raised)
     .border_1().border_color(colored || active ? color : t.border)
@@ -67,7 +76,9 @@ export function chip(text, color, t, opts = {}) {
     .when(Boolean(onClick), (e) => e.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)))
     .when(Boolean(onClick), (e) => e.on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_e, cx) => onClick(cx)))
     .when(Boolean(glyph), (e) => e.child(svg(icon(glyph)).size(9).flex_none()))
-    .child(div().min_w(0).truncate().child(text));
+    .child(div().min_w(0).truncate().child(text))
+    // A suffix glyph never shrinks, so a long name truncates before it does.
+    .when(Boolean(suffix), (e) => e.child(svg(icon(suffix)).size(9).flex_none()));
 }
 
 export function emptyState(title, body, t, opts = {}) {
@@ -107,5 +118,31 @@ export function metricText(text, t) {
 
 export function separator(t) {
   return div().w(1).h(16).flex_none().bg(t.border);
+}
+
+// A row of borderless text tabs split by thin dividers, as in
+// "Branches | Remotes | Commits". The active one gets the accent's text and a
+// tinted background. Each item is { id, label, active, onClick, count }; a
+// count of null or undefined draws no pill.
+export function segmentTabs(items, t, opts = {}) {
+  const compact = Boolean(opts.compact);
+  const segment = (item) => {
+    const active = Boolean(item.active);
+    const shown = item.count !== null && item.count !== undefined;
+    return h_flex().id(item.id).h(22).px(compact ? 6 : 8).gap(4).flex_none().items_center().rounded(5)
+      .text_size(compact ? 10 : 10.5).cursor_pointer()
+      .when(active, (e) => e.bg(t.accent + "1f").text_color(t.accent).font_semibold())
+      .when(!active, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      .when(Boolean(opts.stopPress), (e) => e.on_mouse_down("left", (_e, cx) => cx.stop_propagation()))
+      .on_click((_e, cx) => item.onClick(cx))
+      .child(item.label)
+      .when(shown, (e) => e.child(div().h(14).min_w(14).px(3).rounded(7)
+        .bg(active ? t.accent + "26" : t.raised).flex().items_center().justify_center().text_size(9)
+        .text_color(active ? t.accent : t.muted).child(String(item.count))));
+  };
+  return h_flex().gap(compact ? 2 : 4).flex_none().items_center()
+    .children(items.flatMap((item, i) => i > 0
+      ? [div().w(1).h(12).flex_none().bg(t.border), segment(item)]
+      : [segment(item)]));
 }
 

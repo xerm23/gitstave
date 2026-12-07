@@ -8,7 +8,7 @@
 // was shown before. Scrolling, resizing and the scope toggle stay live.
 const INERT = [
   "commitRowClicked", "openHistoryRowMenu", "positionRowMenu", "requestMore", "askMore",
-  "commitFileClicked", "compareFileClicked", "closeCommitDiff", "closeDetails", "clearPairToSingle", "backToList",
+  "commitFileClicked", "compareFileClicked", "closeCommitDiff", "closeDetails", "clearPairToSingle",
   "restoreFileClicked", "toggleRestoreFiles", "copyCommitField", "openDetailHost", "detailPatch", "detailWorktree",
   "diffToggle", "diffPressed", "diffWindowMoved", "finishDiffDrag", "diffFindJump", "copyDiffSelection",
 ];
@@ -21,7 +21,6 @@ export function heldView(app) {
   const held = app.heldHistory, view = Object.create(app);
   view.history = held.history;
   view.historyRoot = held.root;
-  view.pane = held.pane;
   view.rowMenu = null;
   view.loading = { ...app.loading, history: true };
   // Its own index: the controller's belongs to the list it is loading.

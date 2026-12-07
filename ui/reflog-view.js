@@ -1,4 +1,4 @@
-// The Reflog tab and the confirmation for the last recoverable action.
+// The Reflog section of History and the confirmation for the last recoverable action.
 import { div } from "gpui-kit";
 import { h_flex, v_flex, v_virtual_list } from "gpui-base";
 import { actionButton, emptyState } from "./chrome.js";

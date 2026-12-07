@@ -120,6 +120,8 @@ test("Changes blocks commit and stage while a same-tip checkout hook is running"
   await ui.popup();
   ui.click("gbr-row-local-other");
   ui.click("gbr-checkout");
+  assert.equal(ui.app.branches.ask?.kind, "checkout");
+  ui.click("gbr-ask-ok");
   try {
     const deadline = Date.now() + 15000;
     while (!existsSync(join(ui.root, ".git/checkout-running")) && Date.now() < deadline) await delay(20);
@@ -180,32 +182,92 @@ test("the header loads branch groups only on demand and searches without startin
   assert.equal(ui.element("gbranches"), null);
 });
 
-test("checkout offers Cancel and Stash and switch for blocking edits", async (t) => {
+test("the popup's Checkout opens the checkout dialog over the popup, and a checkout closes both", async (t) => {
   const ui = await fixture(t, (root) => {
     git(root, "switch", "-c", "feature");
     commit(root, "Feature", { files: { "shared.txt": "feature\n" } });
     git(root, "switch", "main");
-    write(root, "shared.txt", "local\n");
     write(root, "untracked.txt", "local untracked\n");
   });
   await ui.popup();
   ui.click("gbr-row-local-feature");
   let focused = 0;
+  const focus = ui.app.handle.focus;
   ui.app.handle.focus = () => { focused++; };
   ui.click("gbr-checkout");
-  await ui.settle();
-  assert.match(words(ui.element("gbr-ask-ok")), /Stash and switch/);
-  assert.equal(focused, 1, "Enter in the field behind cannot answer the dialog");
-  ui.click("gbr-ask-cancel");
+  ui.app.handle.focus = focus;
+  assert.equal(ui.app.branches.ask?.kind, "checkout", "nothing is switched yet");
+  assert.equal(focused, 1, "the dialog takes the keyboard from the popup's field");
+  assert.match(words(ui.element("gbr-ask-title")), /Checkout feature/);
+  assert.match(words(ui.element("gbr-ask-ok")), /^Checkout$/);
+  assert.ok(ui.element("gbranches"), "the popup stays behind the dialog");
+  // The dialog paints after the popup.
+  const tree = ui.app.render(ui.host.cx);
+  const order = [];
+  (function walk(node) {
+    if (node?.attrs?.id === "gbranches" || node?.attrs?.id === "gbr-ask") order.push(node.attrs.id);
+    for (const child of node?._children ?? []) walk(child);
+  })(tree);
+  assert.deepEqual(order, ["gbranches", "gbr-ask"]);
+  // Escape closes the dialog first, handing the keyboard back to the popup's
+  // field, then the popup.
+  let fieldFocused = 0;
+  const fieldFocus = ui.app.branches.field.focus;
+  ui.app.branches.field.focus = () => { fieldFocused++; };
+  ui.app.keyDown({ key: "escape" }, ui.host.cx);
+  ui.app.branches.field.focus = fieldFocus;
+  assert.equal(ui.app.branches.ask, null);
+  assert.equal(fieldFocused, 1, "the popup's field has the keyboard again");
+  assert.ok(ui.element("gbranches"));
   assert.equal(branch(ui.root), "main");
-  assert.equal(git(ui.root, "stash", "list"), "");
-  ui.click("gbr-checkout");
-  await ui.settle();
+  // Enter in the popup and a double-click on a row open it too.
+  ui.app.keyDown({ key: "enter" }, ui.host.cx);
+  assert.equal(ui.app.branches.ask?.kind, "checkout", "Enter checks the selected row out");
+  ui.app.keyDown({ key: "escape" }, ui.host.cx);
+  const tree2 = ui.app.render(ui.host.cx);
+  const row = find(tree2, "gbr-row-local-feature");
+  ui.app.branches.press = { click_count: 1 };
+  clickListItem(find(tree2, "gbr-list"), row, ui.host.cx);
+  assert.equal(ui.app.branches.ask, null, "a single click only selects");
+  ui.app.branches.press = { click_count: 2 };
+  clickListItem(find(tree2, "gbr-list"), row, ui.host.cx);
+  assert.equal(ui.app.branches.ask?.kind, "checkout", "a double-click opens the dialog");
   ui.click("gbr-ask-ok");
   await ui.settle();
   assert.equal(branch(ui.root), "feature");
-  assert.match(git(ui.root, "stash", "list"), /Gitstave switch to feature/);
-  assert.equal(git(ui.root, "show", "stash@{0}^3:untracked.txt"), "local untracked");
+  assert.equal(ui.app.branches.ask, null);
+  assert.equal(ui.element("gbranches"), null, "the popup closes on success");
+  assert.equal(git(ui.root, "stash", "list"), "");
+  assert.equal(git(ui.root, "status", "--porcelain"), "?? untracked.txt");
+});
+
+test("the checkout dialog keeps a blocked switch open and a conflicting reapply opens Changes", async (t) => {
+  const ui = await fixture(t, (root) => {
+    git(root, "switch", "-c", "feature");
+    commit(root, "Feature", { files: { "shared.txt": "feature\n" } });
+    git(root, "switch", "main");
+    write(root, "shared.txt", "local\n");
+  });
+  const { app, host } = ui;
+  app.setView("branches", host.cx);
+  await ui.settle();
+  app.refSections.selected.branches = "local:feature";
+  app.refSections.checkout("branches", host.cx);
+  assert.equal(app.branches.ask?.kind, "checkout");
+  assert.match(words(ui.element("gbr-ask-title")), /Checkout feature/);
+  ui.click("gbr-ask-ok");
+  await ui.settle();
+  assert.equal(branch(ui.root), "main");
+  assert.equal(app.branches.ask?.kind, "checkout", "blocked keeps the dialog");
+  assert.match(app.branches.ask.error, /Local changes would be overwritten\. Choose Stash and reapply or Discard\./);
+  app.branches.setLocal("stash", host.cx);
+  ui.click("gbr-ask-ok");
+  await ui.settle();
+  assert.equal(branch(ui.root), "feature");
+  assert.equal(app.branches.ask, null);
+  assert.equal(app.view, "changes");
+  assert.match(app.stashConflict?.name ?? "", /Gitstave: checkout feature/);
+  assert.match(git(ui.root, "stash", "list"), /Gitstave: checkout feature/);
 });
 
 test("a held branch offers Open that worktree and opens its checkout", async (t) => {
@@ -236,6 +298,10 @@ test("History checks out a branch and its New branch dialog can switch to the ne
   assert.ok(item);
   ui.click(`gch-menu-${item.id}`);
   await ui.settle();
+  assert.equal(ui.app.branches.ask?.kind, "checkout", "the row menu opens the checkout dialog");
+  assert.equal(branch(ui.root), "main");
+  ui.click("gbr-ask-ok");
+  await ui.settle();
   assert.equal(branch(ui.root), "side");
   ui.historyMenu(ui.base);
   ui.click("gch-menu-branch");
@@ -259,8 +325,13 @@ test("remote checkout tracks its branch and a differently named branch has no up
   assert.equal(git(ui.root, "for-each-ref", "--format=%(upstream)", "refs/heads/work"), "");
   ui.click("gbr-row-remote-origin/topic");
   ui.click("gbr-checkout");
+  assert.equal(ui.app.branches.ask?.kind, "checkout");
+  assert.match(words(ui.element("gbr-ask-title")), /Track origin\/topic/);
+  assert.equal(ui.app.branches.input.value(), "topic");
+  ui.click("gbr-ask-ok");
   await ui.settle();
   assert.equal(branch(ui.root), "topic");
+  assert.equal(ui.element("gbranches"), null, "the popup closes on success");
   assert.equal(git(ui.root, "rev-parse", "--symbolic-full-name", "@{upstream}"), "refs/remotes/origin/topic");
 });
 

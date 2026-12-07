@@ -116,7 +116,7 @@ test("writeCommitAction() blocks worktree actions mid-operation; ref writes stil
   trySh(dir, ["merge", "--no-ff", "conflicter"]);
   assert.equal((await detectOperation(repo))?.name, "merge");
 
-  const blocked = await writeCommitAction(repo, "checkout", { sha: tip1, head: headOf(dir) });
+  const blocked = await writeCommitAction(repo, "cherry-pick", { sha: tip1, head: headOf(dir) });
   assert.equal(blocked.ok, false);
   assert.equal(blocked.code, "operation");
   assert.match(blocked.message, /Finish a merge/);
@@ -232,24 +232,6 @@ test("writeCommitAction() reverts a merge by mainline and a plain commit", async
   assert.match(stray.message, /-m/);
 });
 
-test("writeCommitAction() checks out a commit detached and reports blocking changes", async () => {
-  const { dir, repo, tip1, tip2 } = await fresh();
-  const result = await writeCommitAction(repo, "checkout", { sha: tip1, head: headOf(dir) });
-  assert.equal(result.ok, true);
-  assert.equal(trySh(dir, ["symbolic-ref", "-q", "--short", "HEAD"]), null, "detached HEAD");
-  assert.equal(headOf(dir), tip1);
-
-  // Dirty files that the checkout would overwrite are Git's own refusal, and
-  // the message is passed through untouched.
-  sh(dir, ["checkout", "-q", "-B", "dirty", tip2]);
-  write(dir, "shared.txt", "uncommitted change\n");
-  const dirty = await writeCommitAction(repo, "checkout", { sha: tip1, head: tip2 });
-  assert.equal(dirty.ok, false);
-  assert.equal(dirty.code, "git-error");
-  assert.match(dirty.message, /local changes/i);
-  assert.equal(headOf(dir), tip2, "the checkout did not move");
-});
-
 test("writeCommitAction() reports a conflicted revert as resolvable state", async () => {
   const { dir, repo, tip1, tip2 } = await fresh();
   sh(dir, ["checkout", "-q", "-b", "conflicty", tip1]);
@@ -311,8 +293,8 @@ test("writeCommitAction() works inside a linked worktree without touching the ma
     assert.equal(result.ok, true);
     assert.equal(sh(linked, ["rev-parse", "--verify", "refs/heads/from-linked"]).trim(), tip2);
     assert.equal(sh(dir, ["rev-parse", "HEAD"]).trim(), headOf(dir), "main checkout untouched");
-    const checkout = await writeCommitAction(linkedRepo, "checkout", { sha: tip2, head: headOf(linked) });
-    assert.equal(checkout.ok, true);
+    const reset = await writeCommitAction(linkedRepo, "reset", { sha: tip2, mode: "hard", head: headOf(linked), branch: "linked" });
+    assert.equal(reset.ok, true, reset.message);
     assert.equal(headOf(linked), tip2);
     assert.equal(sh(dir, ["rev-parse", "HEAD"]).trim(), headOf(dir), "main checkout still untouched");
   } finally {
@@ -490,22 +472,6 @@ test("a merge the host rejected that completed is not reported as failed", async
   }
 });
 
-test("a checkout the host rejected that completed is not reported as failed", async () => {
-  const { dir, repo, tip1 } = await fresh();
-  slowHook(dir, "post-checkout", 4);
-  globalThis.__gcExecTimeoutCap = 2_500;
-  try {
-    const result = await writeCommitAction(repo, "checkout", { sha: tip1, head: headOf(dir) });
-    assert.equal(result.ok, true, result.message);
-    assert.equal(result.code, "ok", "the fresh repository shows the new HEAD");
-    assert.equal(headOf(dir), tip1);
-    assert.equal(sh(dir, ["status", "--porcelain"]).trim(), "", "the checkout was quiet");
-    await waitHook();
-  } finally {
-    delete globalThis.__gcExecTimeoutCap;
-  }
-});
-
 // ---- several commits at once --------------------------------------------------
 
 // Three feature commits, newest first as the graph lists them: feature3,
@@ -601,4 +567,12 @@ test("writeCommitAction() refuses a bad batch: repeats, short ids, other actions
   const gone = await writeCommitAction(repo, "cherry-pick", plan([s1, "4".repeat(40)]));
   assert.equal(gone.code, "stale");
   assert.match(gone.message, /no longer available/);
+});
+
+test("the row menu's checkout action is gone: the checkout dialog owns it", async () => {
+  const { dir, repo, tip1 } = await fresh();
+  const head = headOf(dir);
+  const result = await writeCommitAction(repo, "checkout", { sha: tip1, head });
+  assert.equal(result.code, "invalid");
+  assert.equal(headOf(dir), head);
 });

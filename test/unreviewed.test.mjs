@@ -80,7 +80,7 @@ const replaced = {
   },
 };
 for (const [name, replace] of Object.entries(replaced)) {
-  for (const via of ["Stash and switch", "Stash"]) {
+  for (const via of ["Stash and reapply", "Stash"]) {
     test(`${via} refuses ${name}`, async () => {
       const { dir } = base();
       const targetSha = other(dir, { z: "other\n" });
@@ -90,7 +90,7 @@ for (const [name, replace] of Object.entries(replaced)) {
       const saved = via === "Stash"
         ? await createStash(repo, changes.review, keysOf(changes).filter((key) => !key.endsWith("/")))
         : await writeSwitch(repo, { mode: "switch", name: "other", targetSha, head: repo.head, branch: repo.branch,
-          review: changes.review, stash: true });
+          review: changes.review, local: "stash" });
       assert.equal(saved.code, "stale", saved.message);
       assert.equal(text(dir, place), "precious\n");
       assert.equal(text(dir, "z"), "mine\n");
@@ -100,7 +100,9 @@ for (const [name, replace] of Object.entries(replaced)) {
   }
 }
 
-test("Stash and switch still saves untracked files in place of a tracked folder and file", async () => {
+// The switch goes ahead; Git cannot put the files back over the tracked
+// paths, so the stash that saved them is kept.
+test("Stash and reapply still saves untracked files in place of a tracked folder and file", async () => {
   const { dir } = base();
   const targetSha = other(dir, { z: "other\n" });
   remove(dir, "a");
@@ -109,10 +111,14 @@ test("Stash and switch still saves untracked files in place of a tracked folder 
   write(dir, "keep/new.txt", "new\n");
   const { repo, changes } = await open(dir);
   const saved = await writeSwitch(repo, { mode: "switch", name: "other", targetSha, head: repo.head, branch: repo.branch,
-    review: changes.review, stash: true });
-  assert.equal(saved.code, "ok", saved.message);
-  assert.equal(sh(dir, ["show", "stash@{0}^3:a"]), "a file\n");
-  assert.equal(sh(dir, ["show", "stash@{0}^3:keep/new.txt"]), "new\n");
+    review: changes.review, local: "stash" });
+  assert.equal(saved.code, "git-error", saved.message);
+  assert.match(saved.message, /Local changes are in the stash/);
+  assert.equal(sh(dir, ["branch", "--show-current"]).trim(), "other");
+  assert.ok(saved.stash?.oid, saved.message);
+  assert.deepEqual((await listStashes(repo)).list.map((entry) => entry.oid), [saved.stash.oid], "the stash is kept");
+  assert.equal(sh(dir, ["show", `${saved.stash.oid}^3:a`]), "a file\n");
+  assert.equal(sh(dir, ["show", `${saved.stash.oid}^3:keep/new.txt`]), "new\n");
 });
 
 // Git alone decides here: the file may be one an earlier commit tracked.
@@ -161,9 +167,9 @@ const resets = {
     sh(dir, ["rm", "-q", "z"]);
     write(dir, "a/b.txt", "mine\n");
   }, stashAll],
-  "Stash and switch": [(dir) => write(dir, "z", "mine\n"), (repo, changes, dir) => writeSwitch(repo,
+  "Stash and reapply": [(dir) => write(dir, "z", "mine\n"), (repo, changes, dir) => writeSwitch(repo,
     { mode: "switch", name: "other", targetSha: sh(dir, ["rev-parse", "other"]).trim(), head: repo.head, branch: repo.branch,
-      review: changes.review, stash: true })],
+      review: changes.review, local: "stash" })],
   "a hard reset": [(dir) => write(dir, "z", "mine\n"), hardReset],
 };
 for (const [name, [edit, run]] of Object.entries(resets)) {

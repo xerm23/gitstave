@@ -22,11 +22,16 @@ const text = `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -
 const withDiff = ({ parseDiffRows }) => ({ ...file, kind: "text", text, rows: parseDiffRows(text), width: 280 });
 const operation = { name: "rebase", step: 2, total: 3, startHead: parent, target: head };
 const changes = (app) => { app.view = "changes"; };
+const remoteCounts = (app) => {
+  changes(app);
+  Object.assign(app.changes, { ahead: 8765, behind: 4321 });
+  app.remoteTracking = { branch: "main", upstream: { short: "origin/main", remote: "origin", ref: "refs/heads/main", pushes: true } };
+};
 const history = (app) => {
   Object.assign(app.history, { snapshot: { head, branch: "main", root, commonDir: app.repo.commonDir }, commits, width: 2,
     rows: [{ lane: 0, segments: [[0, 0, 0, 1, 0, false]] }, { lane: 0, segments: [] }], loaded: true, hasMore: true });
 };
-const drawer = (app) => { history(app); Object.assign(app.history, { selected: head, details }); app.pane = "detail"; };
+const drawer = (app) => { history(app); Object.assign(app.history, { selected: head, details }); };
 const local = { name: "main", ref: "refs/heads/main", head: true, sha: head, worktree: root, upstream: "refs/remotes/origin/main" };
 const tracking = { name: "origin/topic", ref: "refs/remotes/origin/topic", sha: parent, branch: "topic", remote: "origin" };
 const origin = { name: "origin", url: "https://example.test/project.git" };
@@ -34,6 +39,23 @@ const tag = { name: "v1", sha: parent, annotated: true };
 const manyRefs = (count = 5000) => Array.from({ length: count }, (_, i) => ({ kind: "branch", name: "topic-" + i, sha: head }));
 const manyCommits = () => Array.from({ length: 5000 }, (_, i) =>
   ({ ...commits[0], hash: i.toString(16).padStart(40, "0"), subject: "Commit " + i }));
+// The Branches and Remotes sections over 5,000 locals and 5,000 remote
+// branches in two remotes, with a selected row's action bar.
+const refSections = (app, section, selected) => {
+  app.view = section; app.historySection = section;
+  const locals = Array.from({ length: 5000 }, (_, i) => ({ name: "topic-" + i, ref: "refs/heads/topic-" + i, sha: head,
+    head: i === 0, upstream: i % 2 ? "refs/remotes/origin/topic-" + i : null, track: "", ahead: i % 3, behind: i % 5,
+    gone: i % 7 === 0, worktree: i === 1 ? "/fixture/topic" : null, subject: "Work on topic " + i, date: time }));
+  const remoteBranches = Array.from({ length: 5000 }, (_, i) => {
+    const remote = i % 2 ? "origin" : "upstream";
+    return { name: remote + "/topic-" + i, ref: "refs/remotes/" + remote + "/topic-" + i, remote, branch: "topic-" + i,
+      sha: parent, subject: "Remote topic " + i, date: time };
+  });
+  const refs = app.refSections;
+  refs.swap({ head, branch: "topic-0", detached: false, unborn: false, locals, remoteBranches, tags: [],
+    remotes: [{ name: "upstream", url: "https://example.test/upstream.git" }, origin], worktrees });
+  refs.selected[section] = selected;
+};
 const branches = (app) => {
   const panel = app.branches;
   panel.open = true;
@@ -66,6 +88,9 @@ const target = { remote: "origin", ref: local.ref };
 const entry = { oid: parent, index: 0, selector: "stash@{0}", time, message: "Save example" };
 const overlay = (check, id, setup, options = {}) => ({ check, expect: [id], setup, ...options });
 const view = (expect, setup, options = {}) => ({ expect, setup, ...options });
+// A chip's label with the check glyph right after it (it never shrinks), or without.
+const checkAfter = (label) => new RegExp(String.raw`text "${label}"\r?\n *svg "[^"]*/check\.svg"[^\r\n]*\.flex_none`);
+const noCheckAfter = (label) => new RegExp(String.raw`text "${label}"\r?\n(?! *svg "[^"]*/check\.svg")`);
 
 export function seed(app, narrow) {
   Object.assign(app, { width: narrow ? 375 : 1200, height: 780, narrow, wide: !narrow, noDate: narrow, noCommit: narrow,
@@ -83,8 +108,44 @@ const openChangeDiff = (app, helpers) => {
 };
 
 export const cases = {
-  "History graph and worktree chips": view(["runtime-rows-gc-history-", "topic"], history),
+  // The check follows the displayed root's worktree label, never a sibling's.
+  "History graph and worktree chips": view(["runtime-rows-gc-history-", "topic", checkAfter("main"), noCheckAfter("topic")], history),
+  "History rows of mixed graph widths": view(["runtime-rows-gc-history-", "gch-lanes-more"], (app) => {
+    history(app);
+    Object.assign(app.history, { width: 30, rows: [
+      { lane: 1, segments: Array.from({ length: 30 }, (_x, l) => [l, 0, l, 1, l, false]) },
+      { lane: 0, segments: [[0, 0, 0, 1, 0, false]] }] });
+  }),
+  "Narrow History rows of mixed graph widths": view(["runtime-rows-gc-history-", "gch-lanes-more"], (app) => {
+    history(app);
+    Object.assign(app.history, { width: 5, rows: [
+      { lane: 0, segments: [[0, 0, 0, 1, 0, false], [4, 0, 0, 1, 4, false]] },
+      { lane: 0, segments: Array.from({ length: 25 }, (_x, l) => [l, 0, l, 1, l, false]) }] });
+  }, { narrow: true }),
   "Narrow History graph": view(["runtime-rows-gc-history-"], history, { narrow: true }),
+  // The narrowest graph keeps one label: the head branch, its check after the truncated name.
+  "Narrow History head branch with a check": view(["runtime-rows-gc-history-", checkAfter("a-very-long-active-branch-name-that-truncates")], (app) => {
+    history(app);
+    app.history.commits = [{ ...commits[0], refs: [{ kind: "branch", name: "a-very-long-active-branch-name-that-truncates", head: true },
+      { kind: "branch", name: "topic" }] }, commits[1]];
+  }, { narrow: true }),
+  "History sections subheader": view(["gc-section-branches", "gc-section-stashes", "Commits", "runtime-rows-gc-history-"], (app) => {
+    history(app); Object.assign(app.stashes, { loaded: true, list: [entry] });
+  }),
+  "Narrow History sections subheader": view(["gc-section-remotes", "Commits", "runtime-rows-gc-history-"], history, { narrow: true }),
+  "Branches section with 5,000 branches": view(["gc-section-branches", "runtime-rows-gc-ref-branches-", "grs-actions-branches", "grs-checkout"],
+    (app) => refSections(app, "branches", "local:topic-3")),
+  "Narrow Branches section": view(["gc-sections", "runtime-rows-gc-ref-branches-"], (app) => refSections(app, "branches", null), { narrow: true }),
+  "Remotes section with 5,000 remote branches": view(["gc-section-remotes", "runtime-rows-gc-ref-remotes-", "grs-actions-remotes", "grs-delete-remote-branch"],
+    (app) => refSections(app, "remotes", "remote:origin/topic-1")),
+  "Narrow Remotes section with a remote selected": view(["gc-sections", "runtime-rows-gc-ref-remotes-", "grs-fetch"],
+    (app) => refSections(app, "remotes", "remotehost:origin"), { narrow: true }),
+  "Branches section reading": view(["gc-section-branches", "Reading branches"], (app) => {
+    app.view = "branches"; app.historySection = "branches"; app.refSections.loading = true;
+  }),
+  "Remotes section after a failed read": view(["grs-error-remotes", "runtime-rows-gc-ref-remotes-"], (app) => {
+    refSections(app, "remotes", null); app.refSections.error = "Could not read the refs.";
+  }),
   "Held History graph and drawer": view(["runtime-rows-gc-history-", "gch-detail-worktrees"], (app) => {
     drawer(app); app.holdHistory(); app.switchingTo = "/fixture/next";
   }),
@@ -96,7 +157,8 @@ export const cases = {
     drawer(app);
     Object.assign(app.history, { pair: { from: parent, to: head }, compare: { from: parent, to: head, files: [file], stats: details.stats } });
   }),
-  "Narrow History drawer": view(["gch-detail-back"], drawer, { narrow: true }),
+  // Narrow keeps the split: the graph, the divider and the drawer together.
+  "Narrow History drawer": view(["runtime-rows-gc-history-", "gch-divider", "gch-detail-header", "runtime-rows-gc-commit-files-"], drawer, { narrow: true }),
   "History row menu": view(["gch-menu-items"], (app) => {
     history(app);
     app.rowMenu = { anchor: { top: 70, left: 110 }, root, head, hash: parent, branch: "main", sources: [local], worktrees };
@@ -160,6 +222,10 @@ export const cases = {
   }),
   "Worktree menu": overlay("worktreeMenu", "gc-open-folder", (app) => { history(app); app.worktreesOpen = true; }),
   "Changes list": view(["runtime-rows-gc-files-"], changes, { narrow: true }),
+  "Pull and Push counts beside Force push": view(["gc-force-push", "4321", "8765"], remoteCounts),
+  "Narrow Remote toggle and row with counts": view(["gc-remote-menu", "gc-push", "4321", "8765"], (app) => {
+    remoteCounts(app); app.remoteOpen = true;
+  }, { narrow: true }),
   "Changes diff with find closed": view(["runtime-rows-gc-change-diff-"], (app, _cx, h) => openChangeDiff(app, h)),
   "Changes diff with a clipped selection mark": view(["gcc-diff-actions"], (app, _cx, h) => {
     openChangeDiff(app, h);
@@ -191,11 +257,15 @@ export const cases = {
     app.view = "stashes";
     Object.assign(app.stashes, { loaded: true, list: [entry], selected: entry.oid, files: [file], diff: withDiff(h) });
   }),
-  "Reflog refs and rows": view(["runtime-rows-gc-reflog-refs-", "gc-reflog-row-0"], (app) => {
+  "Reflog refs and rows": view(["gc-section-reflog", "runtime-rows-gc-reflog-refs-", "gc-reflog-row-0"], (app) => {
     app.view = "reflog";
+    app.historySection = "reflog";
     const first = { hash: head, message: "commit: Update example", time: "2026-11-30T10:00:00" };
     Object.assign(app.reflog.state, { entries: [first], selection: first, branches: [local.ref], choosing: true, more: true });
   }),
+  "Narrow Reflog in the subheader": view(["gc-sections", "gc-section-reflog", "gc-reflog-row-0"], (app, cx, h) => {
+    cases["Reflog refs and rows"].setup(app, cx, h);
+  }, { narrow: true }),
   "File history list and diff": view(["runtime-rows-gc-file-history-", "runtime-rows-gc-change-diff-"], (app, _cx, h) => {
     changes(app);
     app.fileHistory = { path, display: path, commits, selected: head, details, diff: withDiff(h) };
@@ -206,6 +276,15 @@ export const cases = {
   }),
   "Branches popup and action rows": view(["gbr-backdrop", "gbr-actions", "runtime-rows-gbr-list"], branches,
     { check: ["branchBackdrop", "renderBranches"] }),
+  // The popup's Checkout opens the dialog, which paints over the popup.
+  "Checkout dialog over the Branches popup": view(["gbr-backdrop", "runtime-rows-gbr-list", "gbr-ask", "gbr-local-keep",
+    "Checkout topic"], (app) => {
+    branches(app);
+    const row = { ...local, name: "topic", ref: "refs/heads/topic", head: false, worktree: null };
+    app.branches.ask = { kind: "checkout", pick: 0, local: "keep", state: { head, branch: "main" },
+      counts: { changed: 1, staged: 1, untracked: 0, conflicts: 0, any: true },
+      items: [{ key: "local:topic", group: "local", row }], list: app.branches.list };
+  }, { check: ["branchBackdrop", "renderBranches", "renderBranchAsk"] }),
   "Changes during a branch write": view(["Wait for the branch action to finish."], (app) => {
     changes(app);
     app.branches.job = { kind: "checkout", gitDir: app.repo.gitDir };
@@ -247,6 +326,44 @@ export const cases = {
   "Branches confirmation": overlay("renderBranchAsk", "gbr-ask-message", (app) => {
     app.branches.ask = { kind: "new-tag", title: "New tag", tagMode: "annotated", state: { head } };
   }),
+  // The checkout dialog: a picker over two remote labels and the name field,
+  // with each local-changes choice; Discard adds its warning and danger button.
+  ...Object.fromEntries([["keep", "Checkout"], ["stash", "Stash and checkout"], ["discard", "Discard and checkout"]]
+    .map(([choice, button]) => [`Checkout dialog, ${choice}`, overlay("renderBranchAsk", "gbr-local-" + choice, (app) => {
+      const other = { ...tracking, name: "upstream/topic", ref: "refs/remotes/upstream/topic", remote: "upstream" };
+      app.branches.ask = { kind: "checkout", pick: 0, local: choice, state: { head, branch: "main" },
+        counts: { changed: 8, staged: 3, untracked: 2, conflicts: 0, any: true },
+        items: [{ group: "remote", row: tracking }, { group: "remote", row: other }],
+        list: { head, branch: "main", locals: [local], remoteBranches: [tracking, other] } };
+      app.branches.input.set_value("topic");
+    }, { expect: ["gbr-local", "gbr-pick-origin/topic", "gbr-ask-input", "Track origin/topic", button,
+      ...(choice === "discard" ? ["gbr-discard-warning", "8 changed files (3 staged) and 2 untracked files are discarded. This cannot be undone."] : [])],
+    narrow: choice === "stash" })])),
+  "Checkout dialog without local changes": overlay("renderBranchAsk", "gbr-local-keep", (app) => {
+    app.branches.ask = { kind: "checkout", pick: 0, local: "stash", state: { head, branch: "main" },
+      counts: { changed: 0, staged: 0, untracked: 0, conflicts: 0, any: false },
+      items: [{ group: "local", row: { ...local, name: "topic", head: false, worktree: null } }],
+      list: { head, branch: "main", locals: [local], remoteBranches: [] } };
+  }, { expect: ["Checkout topic", "Local changes: none"] }),
+  // A commit checkout: the dialog on the commit alone, and the picker of a
+  // graph row with a local and a remote label plus the commit.
+  "Checkout dialog on a commit": overlay("renderBranchAsk", "gbr-checkout-commit", (app) => {
+    const row = { sha: commits[0].hash, short: commits[0].hash.slice(0, 8), subject: commits[0].subject };
+    app.branches.ask = { kind: "checkout", pick: 0, local: "discard", state: { head, branch: "main" },
+      counts: { changed: 2, staged: 1, untracked: 1, conflicts: 0, any: true },
+      items: [{ key: `commit:${row.sha}`, group: "commit", row }],
+      list: { head, branch: "main", locals: [local], remoteBranches: [] } };
+  }, { expect: ["gbr-local", "gbr-discard-warning", `Checkout ${commits[0].hash.slice(0, 8)} (detached HEAD)`, "detached HEAD mode"] }),
+  "Checkout picker with branches and a commit": overlay("renderBranchAsk", "gbr-local-keep", (app) => {
+    const row = { sha: commits[0].hash, short: commits[0].hash.slice(0, 8), subject: commits[0].subject };
+    const topic = { ...local, name: "topic", ref: "refs/heads/topic", head: false, worktree: null };
+    app.branches.ask = { kind: "checkout", pick: 2, local: "keep", state: { head, branch: "main" },
+      counts: { changed: 0, staged: 0, untracked: 0, conflicts: 0, any: false },
+      items: [{ key: "local:topic", group: "local", row: topic }, { key: "remote:origin/topic", group: "remote", row: tracking },
+        { key: `commit:${row.sha}`, group: "commit", row }],
+      list: { head, branch: "main", locals: [local, topic], remoteBranches: [tracking] } };
+  }, { expect: ["gbr-pick-topic", "gbr-pick-origin/topic", `gbr-pick-commit-${commits[0].hash.slice(0, 8)}`,
+    `Commit ${commits[0].hash.slice(0, 8)} (detached HEAD)`] }),
   "Undo dialog": overlay("undoDialog", "gc-undo-ask", (app) => {
     app.reflog.ask = { record: { kind: "branch", action: "delete branch", ref: local.ref, oid: parent } };
   }, { expect: ["gc-undo-ask", "Upstream configuration is not restored."] }),

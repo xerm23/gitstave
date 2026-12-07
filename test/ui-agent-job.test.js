@@ -594,7 +594,7 @@ test("a dialog already open in another copy cannot abort during an agent job", a
   second.branches.toggle(ui.cx);
   await ui.settled();
   assert.equal(ui.at(second, "gbr-new-branch")?.attrs.opacity, 0.45);
-  second.branches.openAsk("new-branch", null, ui.cx);
+  second.branches.openAsk("new-branch", null, second.branches.list, ui.cx);
   assert.equal(second.branches.ask, null);
 });
 

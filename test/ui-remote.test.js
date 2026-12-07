@@ -117,6 +117,65 @@ test("Publish names the chosen remote and keeps the differently named upstream e
   assert.match(words(find("gc-push")), /Publish/);
 });
 
+test("Pull and Push show the commits they would move, refreshed by a fetch", async (t) => {
+  const { app, root, source, host, find, click, settle, refresh } = await fixture(t);
+  const pill = (id) => words(find(id)).match(/\d+/)?.[0] ?? null;
+  assert.equal(pill("gc-pull"), null);
+  assert.equal(pill("gc-push"), null);
+  for (let i = 0; i < 5; i++) commit(source, `incoming ${i}`, { files: { [`in${i}.txt`]: `${i}\n` } });
+  sh(source, ["push", "-q", "origin", "main"]);
+  commit(root, "local 1", { files: { "l1.txt": "1\n" } });
+  commit(root, "local 2", { files: { "l2.txt": "2\n" } });
+  await refresh();
+  assert.equal(pill("gc-pull"), null);
+  assert.equal(pill("gc-push"), "2");
+  click("gc-fetch");
+  await settle();
+  assert.equal(pill("gc-pull"), "5");
+  assert.equal(pill("gc-push"), "2");
+  assert.equal(pill("gc-force-push"), null);
+
+  const drawn = app.changes;
+  app.changes = { ...drawn, upstreamKnown: false };
+  assert.equal(pill("gc-pull"), null);
+  assert.equal(pill("gc-push"), null);
+  app.changes = { ...drawn, branch: "other" };
+  assert.equal(pill("gc-pull"), null);
+  assert.equal(pill("gc-push"), null);
+  app.changes = drawn;
+
+  app.narrow = true;
+  app.setView("changes", host.cx);
+  await settle();
+  assert.equal(pill("gc-remote-menu"), "5");
+  app.narrow = false;
+
+  // Push would send to another remote, so the upstream's ahead count is not
+  // what it would send.
+  const alternate = temp();
+  sh(alternate, ["init", "-qb", "main", "--bare"]);
+  sh(root, ["remote", "add", "alternate", alternate]);
+  sh(root, ["config", "branch.main.pushRemote", "alternate"]);
+  await refresh();
+  assert.match(words(find("gc-push")), /Push/);
+  assert.equal(pill("gc-pull"), "5");
+  assert.equal(pill("gc-push"), null);
+  sh(root, ["config", "--unset", "branch.main.pushRemote"]);
+  await refresh();
+  assert.equal(pill("gc-push"), "2");
+
+  sh(root, ["switch", "-q", "--detach"]);
+  await refresh();
+  assert.equal(pill("gc-pull"), null);
+  assert.equal(pill("gc-push"), null);
+
+  sh(root, ["switch", "-qc", "topic"]);
+  commit(root, "topic", { files: { "topic.txt": "topic\n" } });
+  await refresh();
+  assert.match(words(find("gc-push")), /Publish/);
+  assert.equal(pill("gc-push"), null);
+});
+
 test("narrow Remote menu fetches and shows the refreshed upstream counts", async (t) => {
   const { app, source, host, find, click, key, settle, render } = await fixture(t);
   commit(source, "incoming", { files: { "incoming.txt": "upstream\n" } });

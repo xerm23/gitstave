@@ -24,7 +24,7 @@ register(new URL("./stubs/ui-hooks.mjs", import.meta.url));
 
 const MOD_ROOT = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const Gitstave = (await import(pathToFileURL(path.join(MOD_ROOT, "ui", "app.js")).href)).default;
-const { reflowMessage } = await import(pathToFileURL(path.join(MOD_ROOT, "ui", "history-view.js")).href);
+const { reflowMessage, HISTORY_CHROME_H } = await import(pathToFileURL(path.join(MOD_ROOT, "ui", "history-view.js")).href);
 
 const HEADERS = 100;
 const hash = (n) => n.toString(16).padStart(40, "0");
@@ -47,7 +47,12 @@ function newClient(overrides = {}) {
   return { client, host, bench, backend };
 }
 
-const bodyOf = (client, host) => client.body(client.colors, "mono", host.cx);
+// The History section's own area, under the section subheader the body draws
+// above it; the whole body when no area is drawn.
+const bodyOf = (client, host) => {
+  const body = client.body(client.colors, "mono", host.cx);
+  return findById(body, "gch-area") ?? body;
+};
 
 function findById(node, id) {
   if (node?.attrs?.id === id) return node;
@@ -128,7 +133,6 @@ test("the History divider drags with clamps, ends on release, and re-clamps on r
     client.render(host.cx).attrs.on_size_change({ width: 900, height: 700 }, host.cx);
     measure(client, host, 900, 700);
     assert.deepEqual(client.historyViewport, { width: 900, height: 700 });
-    assert.equal(client.historyOnePane(), false);
 
     clickRow(client, host, 5);
     assert.equal(client.history.selected, hash(5));
@@ -152,10 +156,10 @@ test("the History divider drags with clamps, ends on release, and re-clamps on r
     move(600);
     assert.equal(client.historyDetailPref, 150, "the drawer never drops below its minimum");
     move(20);
-    assert.equal(client.historyDetailPref, 560, "three commit rows stay visible below the headers");
+    assert.equal(client.historyDetailPref, 700 - HISTORY_CHROME_H - 6 - 78, "three commit rows stay visible below the headers");
     // A drag that leaves the pane still tracks through the window observer.
     move(-80);
-    assert.equal(client.historyDetailPref, 560);
+    assert.equal(client.historyDetailPref, 700 - HISTORY_CHROME_H - 6 - 78);
     // The first move without the button ends the drag (its own repaint is
     // the last), and later moves change nothing.
     move(100, "none");
@@ -167,11 +171,10 @@ test("the History divider drags with clamps, ends on release, and re-clamps on r
     // A resize re-clamps the preference against the new room, and the room
     // coming back restores the split the person chose.
     measure(client, host, 900, 400);
-    assert.equal(client.historyDetailPx(), 400 - 56 - 6 - 78, "the drawer shrank to fit");
-    assert.equal(client.historyDetailPref, 560, "the preference itself survives");
+    assert.equal(client.historyDetailPx(), 400 - HISTORY_CHROME_H - 6 - 78, "the drawer shrank to fit");
+    assert.equal(client.historyDetailPref, 700 - HISTORY_CHROME_H - 6 - 78, "the preference itself survives");
     measure(client, host, 900, 700);
-    assert.equal(client.historyDetailPx(), 560, "the chosen split returns with the room");
-    assert.equal(client.historyOnePane(), false);
+    assert.equal(client.historyDetailPx(), 700 - HISTORY_CHROME_H - 6 - 78, "the chosen split returns with the room");
 
     // A double-click returns the split to its default preference.
     findById(bodyOf(client, host), "gch-divider").attrs["on_mouse_down:left"]({ click_count: 2 }, host.cx);
@@ -183,31 +186,39 @@ test("the History divider drags with clamps, ends on release, and re-clamps on r
   }
 });
 
-test("a pane too short for both minimums falls back to one pane with no divider", async () => {
+test("a short or narrow pane keeps the graph and the drawer together", async () => {
   const { client, host, bench } = newClient();
   try {
     assert.equal(await host.settle(), true);
-    measure(client, host, 900, 200);
-    assert.equal(client.historyOnePane(), true, "200px cannot hold headers plus three rows plus a drawer");
-    assert.equal(findById(bodyOf(client, host), "gch-divider"), null);
-
+    // 120px under the chrome and the divider cannot hold three rows (78px)
+    // beside even half of it: the graph and the drawer share it evenly.
+    measure(client, host, 900, HISTORY_CHROME_H + 6 + 120);
     clickRow(client, host, 5);
-    assert.equal(client.pane, "detail");
-    const detail = bodyOf(client, host);
-    assert.equal(findById(detail, "gch-detail-back") != null, true);
-    assert.equal(findByText(detail, "History") != null, true);
-    assert.equal(detail.attrs.h, undefined, "the drawer fills the pane");
-    assert.equal(findById(detail, "gch-divider"), null);
+    assert.equal(client.history.selected, hash(5), "the first click selects at once");
+    assert.equal(client.historyDetailPx(), 60);
+    const view = bodyOf(client, host);
+    assert.ok(findById(view, client.ids.history), "the graph stays");
+    assert.ok(findById(view, "gch-divider"));
+    assert.equal(view._children.at(-1).attrs.h, 60);
+    assert.ok(view._children.at(-1).calls.includes("overflow_hidden"), "a short drawer clips its header");
+    assert.equal(findById(view, "gch-detail-back"), null, "there is no one-pane Back");
+    // With room for three rows beside a drawer under its minimum, the
+    // drawer shrinks first and the graph keeps its three rows.
+    measure(client, host, 900, HISTORY_CHROME_H + 6 + 78 + 100);
+    assert.equal(client.historyDetailPx(), 100);
 
-    // Back returns to the graph with the selection kept.
-    key(client, host, "backspace");
-    assert.equal(client.pane, "list");
-    assert.equal(client.history.selected, hash(5));
-    assert.equal(findById(bodyOf(client, host), client.ids.history) != null, true);
-
-    // The same fallback applies to narrow panes even with height to spare.
+    // Narrow keeps the split; Backspace leaves the selection alone and
+    // Escape closes the drawer.
+    measure(client, host, 500, 700);
     client.narrow = true;
-    assert.equal(client.historyOnePane(), true);
+    const narrow = bodyOf(client, host);
+    assert.ok(findById(narrow, client.ids.history));
+    assert.ok(findById(narrow, "gch-divider"));
+    assert.ok(findById(narrow, "gch-detail-header"));
+    key(client, host, "backspace");
+    assert.equal(client.history.selected, hash(5));
+    key(client, host, "escape");
+    assert.equal(client.history.selected, null);
     assert.equal(findById(bodyOf(client, host), "gch-divider"), null);
     assert.deepEqual(bench.errors, []);
   } finally {
@@ -340,15 +351,14 @@ test("the commit drawer is a header with the name, hash, author line and totals,
     assert.ok(message.calls.includes("overflow_y_scroll"));
     // The cap is half the space under the header, at every drawer height.
     const cap = () => findById(bodyOf(client, host), id).attrs.max_h;
-    const half = (height) => Math.floor((height - 46 - 24 - 2) / 2);
+    const half = (height) => Math.max(32, Math.floor((height - 46 - 24 - 26 - 2) / 2));
     assert.equal(message.attrs.max_h, half(client.historyDetailPx()));
     client.historyDetailPref = 560;
     assert.equal(cap(), half(560), "a taller drawer shows more of the message");
     client.historyDetailPref = 150;
     assert.equal(cap(), half(150), "the smallest drawer still leaves half to the files");
     client.narrow = true;
-    client.pane = "detail";
-    assert.equal(cap(), half(700), "the one-pane drawer shares the whole area");
+    assert.equal(cap(), half(150), "a narrow pane keeps the same drawer");
     const scrollbars = (node) => (node?.calls?.includes("overflow_y_scrollbar") ? 1 : 0)
       + (node?._children ?? []).reduce((sum, child) => sum + scrollbars(child), 0);
     assert.equal(scrollbars(long), 0);
@@ -462,6 +472,52 @@ test("the menu shows Merge only for another branch's tip, never the current one"
   }
 });
 
+test("each History row sizes its graph by the lanes it draws itself", async () => {
+  const { client, host } = newClient();
+  try {
+    assert.equal(await host.settle(), true);
+    const lane = 12, pad = 7, one = pad * 2 + lane;
+    const commits = client.history.commits, rows = client.history.rows;
+    // A busy stretch that widened the whole history before.
+    client.history.width = 9;
+    rows[0] = { lane: 0, segments: Array.from({ length: 9 }, (_x, l) => [l, 0, l, 1, l, false]) };
+    // Lines passing through: as wide as the outermost one.
+    rows[1] = { lane: 0, segments: [[0, 0, 0, 1, 0, false], [4, 0, 4, 1, 4, false]] };
+    // A merge row: its incoming lanes count.
+    rows[2] = { lane: 0, segments: [[0, 0, 0, 0.5, 0, false], [0, 0.5, 0, 1, 0, false], [2, 0, 0, 0.5, 2, false]] };
+    // A linear row below the merged stretch.
+    rows[3] = { lane: 0, segments: [[0, 0, 0, 1, 0, false]] };
+    // More lanes than fit 240 px.
+    rows[4] = { lane: 1, segments: Array.from({ length: 30 }, (_x, l) => [l, 0, l, 1, l, false]) };
+    const cell = (i) => findById(bodyOf(client, host), `hc-${commits[i].hash}`)._children[0];
+    assert.equal(cell(0).attrs.w, pad * 2 + 9 * lane);
+    assert.equal(cell(1).attrs.w, pad * 2 + 5 * lane, "lines passing through count");
+    assert.equal(cell(2).attrs.w, pad * 2 + 3 * lane, "a merge counts its incoming lane");
+    assert.equal(cell(3).attrs.w, one, "a linear row below a merged stretch gets one lane");
+    assert.equal(findById(cell(3), "gch-lanes-more"), null);
+    assert.equal(cell(4).attrs.w, 240, "the cap holds");
+    assert.ok(findById(cell(4), "gch-lanes-more"), "lanes past the cap are marked at the edge");
+    assert.equal(findById(cell(0), "gch-lanes-more"), null);
+  } finally {
+    host.shutdown();
+  }
+});
+
+test("the commit graph has no column header row above the list", async () => {
+  const { client, host } = newClient();
+  try {
+    assert.equal(await host.settle(), true);
+    client.wide = true;
+    const view = bodyOf(client, host);
+    for (const label of ["Graph", "Description", "Author", "Commit", "Date"]) {
+      assert.equal(findByText(view, label), null, `no "${label}" header`);
+    }
+    assert.ok(findById(view, client.ids.history), "the list is still drawn");
+  } finally {
+    host.shutdown();
+  }
+});
+
 test("worktree chips replace matching branch chips, sort first, and show their path and state in the drawer", async () => {
   const { client, host } = newClient();
   try {
@@ -479,7 +535,7 @@ test("worktree chips replace matching branch chips, sort first, and show their p
       return node._children.flatMap(collectChips);
     };
     const refs = () => collectChips(rowView()).filter((node) => node._children[0]?.attrs.path?.endsWith(".svg"));
-    const label = (node) => node._children.at(-1)._children[0];
+    const label = (node) => node._children.find((child) => child.tag !== "svg")._children[0];
     const worktreeChip = () => refs().find((node) => label(node) === "patch");
     assert.deepEqual(refs().map(label).slice(0, 2), ["main", "patch"]);
     assert.equal(refs().filter((node) => label(node) === "patch").length, 1);
@@ -491,6 +547,48 @@ test("worktree chips replace matching branch chips, sort first, and show their p
     clickRow(client, host, 7);
     assert.ok(findByText(bodyOf(client, host), path));
     assert.ok(findByText(bodyOf(client, host), "Locked"));
+  } finally { host.shutdown(); }
+});
+
+test("a check marks the active branch: the head branch or the displayed root's worktree, never a detached HEAD", async () => {
+  const { client, host } = newClient();
+  try {
+    assert.equal(await host.settle(), true);
+    const row = client.history.commits[7];
+    const collectChips = (node) => {
+      if (!node?._children) return [];
+      if (node._children[0]?.tag === "svg") return [node];
+      return node._children.flatMap(collectChips);
+    };
+    const chips = () => collectChips(findById(bodyOf(client, host), `hc-${row.hash}`));
+    const label = (node) => node._children.find((child) => child.tag !== "svg")._children[0];
+    const checked = () => chips().filter((node) => node._children.some((child) => child.tag === "svg" && /check\.svg$/.test(child.attrs.path)))
+      .map(label);
+
+    row.refs = [{ name: "main", kind: "branch", head: true }, { name: "topic", kind: "branch" }, { name: "v1", kind: "tag" },
+      { name: "origin/main", kind: "remote" }];
+    assert.deepEqual(checked(), ["main"], "only the head branch");
+    const main = chips().find((node) => label(node) === "main");
+    assert.match(main._children.at(-1).attrs.path, /check\.svg$/, "the check follows the name");
+    assert.ok(main._children.at(-1).calls.includes("flex_none"), "the name truncates before the check does");
+
+    row.refs = [{ name: "HEAD", kind: "detached", head: true }, { name: "topic", kind: "branch" }];
+    assert.deepEqual(checked(), [], "a detached HEAD has no active branch");
+
+    const root = client.repo.root;
+    row.refs = [
+      { name: "main", kind: "branch", head: true }, { name: "topic", kind: "branch" },
+      { name: "main", kind: "worktree", path: root, branch: "main", locked: null, prunable: null },
+      { name: "topic", kind: "worktree", path: "D:/fixture/topic", branch: "topic", locked: null, prunable: null },
+    ];
+    assert.deepEqual(checked(), ["main"], "the current worktree, not a sibling's");
+    assert.ok(collectChips(findById(bodyOf(client, host), `hc-${row.hash}`))
+      .find((node) => label(node) === "main")._children[0].attrs.path.endsWith("folder.svg"), "the worktree label carries it");
+    client.repo = { ...client.repo, root: "D:/fixture/topic" };
+    assert.deepEqual(checked(), ["topic"], "the displayed root decides");
+
+    row.refs = [{ name: "try", kind: "worktree", path: "D:/fixture/topic", branch: null, locked: null, prunable: null }];
+    assert.deepEqual(checked(), [], "a detached worktree has no branch to mark");
   } finally { host.shutdown(); }
 });
 
@@ -555,7 +653,7 @@ test("New branch, New tag and Checkout run through the dialog with the captured 
 
     // A moved HEAD is refused before any write, with the dialog saying why.
     await open(9);
-    clickListRow(bodyOf(client, host), "gch-menu-checkout", host.cx);
+    clickListRow(bodyOf(client, host), "gch-menu-cherry", host.cx);
     client.repo.head = hash(1);
     ok();
     assert.match(client.rowAsk.error, /HEAD moved/);
@@ -563,16 +661,16 @@ test("New branch, New tag and Checkout run through the dialog with the captured 
     cancel();
     client.repo.head = hash(999);
 
-    const readsBeforeCheckout = backend.snapshotCalls;
-    // Checkout runs with the same plan shape when the state still matches.
+    const readsBeforeCherry = backend.snapshotCalls;
+    // Cherry-pick runs with the same plan shape when the state still matches.
     await open(9);
-    clickListRow(bodyOf(client, host), "gch-menu-checkout", host.cx);
+    clickListRow(bodyOf(client, host), "gch-menu-cherry", host.cx);
     ok();
     assert.equal(await host.settle(), true);
-    assert.deepEqual(writes()[2], { action: "checkout", plan: { sha: hash(9), head: hash(999), branch: "main" } });
-    assert.match(client.lastMessage, /detached/);
+    assert.deepEqual(writes()[2], { action: "cherry-pick", plan: { sha: hash(9), head: hash(999), branch: "main" } });
+    assert.match(client.lastMessage, /Cherry-picked/);
 
-    assert.ok(backend.snapshotCalls > readsBeforeCheckout);
+    assert.ok(backend.snapshotCalls > readsBeforeCherry);
     assert.deepEqual(bench.errors, []);
   } finally {
     host.shutdown();
@@ -936,47 +1034,40 @@ test("the pair survives pagination and same-scope refreshes, and clears on a sco
   }
 });
 
-test("one-pane layouts keep the graph visible for the first pick and retain it across Back", async () => {
+test("narrow layouts draw the selection, the pair and the comparison under the graph", async () => {
   const { client, host, bench } = newClient();
   try {
     assert.equal(await host.settle(), true);
     client.narrow = true;
+    const both = (view) => Boolean(findById(view, client.ids.history) && findById(view, "gch-divider"));
 
-    // Ctrl+click with no selection keeps the graph on screen.
+    // Ctrl+click with no selection marks From, with its drawer under the graph.
     clickRow(client, host, 3, { control: true });
-    assert.equal(client.pane, "list");
     assert.deepEqual(client.history.pair, { from: hash(3), to: null });
-    assert.equal(findById(bodyOf(client, host), client.ids.history) != null, true);
+    assert.ok(both(bodyOf(client, host)));
 
-    // Back from a commit's detail retains the first selection.
+    // A plain click selects at once.
     clickRow(client, host, 5);
-    assert.equal(client.pane, "detail");
-    key(client, host, "backspace");
-    assert.equal(client.pane, "list");
     assert.equal(client.history.selected, hash(5));
+    assert.equal(client.history.pair, null);
+    assert.ok(both(bodyOf(client, host)));
 
-    // Completing the pair switches to the comparison; its Back returns to
-    // the list with the pair intact.
+    // Completing the pair puts the comparison in the drawer.
     clickRow(client, host, 6, { control: true });
     assert.deepEqual(client.history.pair, { from: hash(5), to: hash(6) });
-    assert.equal(client.pane, "detail");
     assert.equal(await host.settle(), true);
-    const full = bodyOf(client, host);
-    assert.equal(findById(full, "gch-compare-back") != null, true);
-    assert.equal(findByText(full, "History") != null, true);
-    assert.equal(findById(full, "gch-compare-single") != null, true);
+    const compare = bodyOf(client, host);
+    assert.ok(both(compare));
+    assert.ok(findById(compare, "gch-compare-single"));
+    assert.equal(findById(compare, "gch-compare-back"), null);
     key(client, host, "backspace");
-    assert.equal(client.pane, "list");
-    assert.deepEqual(client.history.pair, { from: hash(5), to: hash(6) }, "Back retains the pair");
+    assert.deepEqual(client.history.pair, { from: hash(5), to: hash(6) }, "Backspace leaves the pair alone");
 
     // Escape from the comparison steps back to the single To.
-    key(client, host, "enter");
-    assert.equal(client.pane, "detail");
     key(client, host, "escape");
-    assert.equal(client.pane, "detail");
     assert.equal(client.history.pair, null);
     assert.equal(client.history.selected, hash(6));
-    assert.equal(findById(bodyOf(client, host), "gch-detail-back") != null, true);
+    assert.ok(findById(bodyOf(client, host), "gch-detail-header"));
     assert.deepEqual(bench.errors, []);
   } finally {
     host.shutdown();
@@ -997,7 +1088,7 @@ test("zoomed divider releases anywhere and the area keeps measuring while detail
     assert.equal(client.historyDrag, false);
     measure(client, host, 1350, 300);
     clickRow(client, host, 4);
-    assert.equal(client.historyOnePane(), true);
+    assert.ok(findById(bodyOf(client, host), "gch-divider"), "a short pane keeps the drawer");
     measure(client, host, 1350, 1050);
     assert.ok(findById(bodyOf(client, host), "gch-divider"));
     secondaryClick(client, host, hash(4), menuEvent(450, 150, 390, 350));
@@ -1178,6 +1269,11 @@ test("the drawer copies commit fields, opens the permalink, exports a patch and 
     clickRow(client, host, 5);
     assert.equal(await host.settle(), true);
     const view = bodyOf(client, host);
+
+    // The actions are the header's last row, never beside the subject.
+    const header = findById(view, "gch-detail-header");
+    assert.equal(header._children.at(-1).attrs.id, "gch-detail-actions");
+    assert.equal(findById(header._children[0], "gch-detail-copy-sha"), null);
 
     findById(view, "gch-detail-copy-sha").attrs.on_click({}, host.cx);
     assert.deepEqual(bench.clipboard, [hash(5)]);

@@ -12,14 +12,19 @@
 // Shapes
 //
 // List (readBranches): one parallel round, five processes, run only when the
-// popup opens.
+// popup opens or a History Branches or Remotes section shows.
 //   {
 //     head: string|null, branch: string|null, detached, unborn,
-//     locals: [{ name, sha, head, upstream, upstreamRemote, track, worktree }],
+//     locals: [{ name, sha, head, upstream, upstreamRemote, track, ahead, behind,
+//                gone, worktree, subject, date }],
 //       // upstream is the full tracking ref or null; track is Git's
-//       // "[ahead 2, behind 1]"/"[gone]" display string or ""; worktree is
+//       // "[ahead 2, behind 1]"/"[gone]" display string or ""; ahead and
+//       // behind are the same counts as numbers (0 without an upstream), and
+//       // gone is true when the upstream ref no longer exists; worktree is
 //       // the path of another checkout holding the branch, or null.
-//     remoteBranches: [{ name, remote, branch, sha }],   // "origin/main"
+//     remoteBranches: [{ name, remote, branch, sha, subject, date }], // "origin/main"
+//       // subject is the tip commit's subject line; date is its committer
+//       // date in Unix seconds, or 0.
 //     tags: [{ name, sha, oid, annotated }],          // oid is the ref's exact object
 //     remotes: [{ name, url, pushUrl, urls, pushUrls }],
 //     worktrees: worktree[],                             // as listWorktrees
@@ -28,16 +33,50 @@
 //
 // Write results follow changes.js: { ok, action, code, message, changes }.
 //   Codes beyond the shared ones: "blocked" (a switch that would overwrite
-//   local changes; the caller offers Stash and switch), "checked-out" (the
+//   local changes; the checkout dialog offers its other choices), "checked-out" (the
 //   branch is held by another worktree; `worktree` in the result names it),
 //   "unmerged" (a delete that needs -D; the caller asks before retrying)
 //   and "unknown". Deleting anything on a remote always requires the caller's
 //   confirmation: the plan carries `confirmed`, and the message names the
 //   remote.
+//
+// Switch plan (writeSwitch):
+//   { mode: "switch"|"track"|"create", name, start?, targetSha?, head, branch?,
+//     review?, stay?, track?, local?: "keep"|"stash"|"discard" }
+//   { mode: "detach", targetSha, head, branch?, review?, local? }
+//   "detach" checks out the exact commit `targetSha` (a full id that must
+//   name a commit, otherwise "invalid") in detached HEAD, with the same local
+//   choices; its messages and stash message use Git's short id, the one
+//   History shows ("Gitstave: checkout <short>"). It records no Undo entry.
+//   local "keep" (the default) is a plain switch: Git carries edits that do
+//   not collide and refuses the rest as "blocked". "stash" pushes every
+//   change, untracked included ("Gitstave: checkout <name>"), switches and
+//   reapplies it with --index, then drops it by object id, only if that apply
+//   was clean and the stack still holds the object. When Git refuses the
+//   index part, a plain apply follows and the stash is kept, as the only
+//   record of what was staged. "discard" deletes the untracked files of the
+//   reviewed Changes list by name (no -x, no -ff: ignored files and nested
+//   repositories stay) and switches with --discard-changes. Both need
+//   `review` (missing: "stale") and refuse conflicts, an unborn HEAD and
+//   submodule entries; `stay` cannot be combined with them ("invalid"). Stash needs exactly the
+//   reviewed rows. Discard needs the same HEAD and index, every reviewed row
+//   and no tracked row beyond them; an untracked file that appeared after
+//   the review is never deleted and does not make it stale. Neither records
+//   an Undo entry.
+//   Results add "conflict" (the reapply conflicted or could not restore an
+//   untracked file; the stash is kept) and, whenever this switch saved a
+//   stash that is kept, `stash: { oid, name }` with name like
+//   "stash@{0} (Gitstave: checkout <name>)", on any code, "ok" included.
+//   A discard Git still refuses (a file that appeared after the review, a
+//   nested repository) is "blocked" with Git's own words, and its message
+//   says when the reviewed untracked files were already deleted.
 import { git, gitError, gitInC, READ, HOOK_TIMEOUT_MS, listWorktrees, resolveRepo, samePath } from "./git.js";
 import { readHead, refName } from "./history.js";
-import { gitQueueKey, commonQueueKey, enqueueGit, readChanges, staleReason } from "./changes.js";
-import { stashProblem } from "./stashes.js";
+import {
+  gitQueueKey, commonQueueKey, enqueueGit, readChanges, staleReason, hiddenEditProblem, inPathGroups,
+  worktreePathProblem,
+} from "./changes.js";
+import { applyStashHeld, dropStashHeld, listStashes, stashProblem } from "./stashes.js";
 import { beginUndoPush, recordDeletedBranch, recordHeadUndo } from "./undo-record.js";
 import { fetchRemote, pushRemoteRef, readRemotes, remoteTracking } from "./remote.js";
 
@@ -80,14 +119,27 @@ function enqueueBranch(repo, task) {
   return enqueueGit(common, () => enqueueGit(local, task));
 }
 
+// Git's "[ahead 2, behind 1]", "[behind 1]" or "[gone]" as numbers. Parsed
+// from %(upstream:track) instead of adding %(upstream:track,nobracket): Git
+// walks the history to count ahead and behind once per track atom.
+function counts(track) {
+  const text = track ?? "";
+  return {
+    ahead: Number(/\bahead (\d+)/.exec(text)?.[1] ?? 0),
+    behind: Number(/\bbehind (\d+)/.exec(text)?.[1] ?? 0),
+    gone: text === "[gone]",
+  };
+}
+
 /** The grouped branch list the header popup draws. Throws Git's own error
  *  message; five processes in one parallel round, so opening the popup stays
- *  cheap and nothing runs before it is opened. */
+ *  cheap and nothing runs before it is opened (or a section shows it). */
 export async function readBranches(repo) {
   const root = repo?.root;
   if (!root) throw new Error("readBranches needs a resolved repository");
   const format = ["%(refname)", "%(objectname)", "%(objecttype)", "%(*objectname)",
-    "%(symref)", "%(upstream)", "%(upstream:track)", "%(HEAD)", "%(upstream:remotename)"].join("%00");
+    "%(symref)", "%(upstream)", "%(upstream:track)", "%(HEAD)", "%(upstream:remotename)",
+    "%(committerdate:unix)", "%(contents:subject)"].join("%00");
   const [refs, headInfo, worktrees, remotes, tracking] = await Promise.all([
     git(root, [...READ, "for-each-ref", `--format=${format}`, "refs/heads", "refs/remotes", "refs/tags"]),
     readHead(root),
@@ -100,7 +152,9 @@ export async function readBranches(repo) {
   const locals = [], remoteBranches = [], tags = [];
   for (const line of refs.stdout.split(/\r?\n/)) {
     if (!line) continue;
-    const [name, sha, type, peeled, symref, upstream, track, headMark, upstreamRemote] = line.split("\0");
+    const [name, sha, type, peeled, symref, upstream, track, headMark, upstreamRemote, unix,
+      subject = ""] = line.split("\0");
+    const date = Number(unix) || 0;
     if (!name || symref) continue; // refs/remotes/<remote>/HEAD is a symbolic alias
     if (name.startsWith("refs/heads/")) {
       const label = name.slice(11);
@@ -108,13 +162,13 @@ export async function readBranches(repo) {
       locals.push({
         name: label, ref: name, sha, head: headMark === "*",
         upstream: upstream || null, upstreamRemote: upstreamRemote || null,
-        track: track || "", worktree: null,
+        track: track || "", ...counts(track), worktree: null, subject, date,
       });
     } else if (name.startsWith("refs/remotes/")) {
       const label = name.slice(13);
       if (!refName(label)) continue;
       const target = tracking(name);
-      remoteBranches.push({ name: label, ref: name, remote: target?.remote ?? null, branch: target?.ref.slice(11) ?? null, sha });
+      remoteBranches.push({ name: label, ref: name, remote: target?.remote ?? null, branch: target?.ref.slice(11) ?? null, sha, subject, date });
     } else if (name.startsWith("refs/tags/")) {
       const label = name.slice(10);
       if (!refName(label)) continue;
@@ -174,24 +228,40 @@ async function refAt(root, ref) {
 /** A switch writes the worktree, so it runs like the other worktree writes:
  *  the same queue, the captured state rechecked inside it, and post-checkout
  *  hooks given the host's maximum timeout. A switch Git refuses because
- *  local changes would be lost reports "blocked" — the caller offers Stash
- *  and switch, which re-runs this with `plan.stash`. A branch held by another
+ *  local changes would be lost reports "blocked": the caller offers the
+ *  other choices of `plan.local`. A branch held by another
  *  worktree reports "checked-out" with the folder in `worktree`. */
 export async function writeSwitch(repo, plan = {}, isCurrent) {
   const root = repo?.root;
   if (!root) throw new Error("writeSwitch needs a resolved repository");
-  const mode = plan.mode === "switch" || plan.mode === "track" || plan.mode === "create" ? plan.mode : null;
-  const name = typeof plan.name === "string" ? plan.name.trim() : "";
+  const mode = ["switch", "track", "create", "detach"].includes(plan.mode) ? plan.mode : null;
+  const detach = mode === "detach";
+  if (detach && !objectId(plan.targetSha)) return result("switch", "invalid", "The target commit id is not usable.", null);
+  // A detached checkout names the commit by its short id in messages and in
+  // the stash message: Git's own abbreviation, as History shows it, once the
+  // queue has confirmed the commit.
+  let name = detach ? plan.targetSha.slice(0, 7) : typeof plan.name === "string" ? plan.name.trim() : "";
   const current = currentCheck(isCurrent);
   if (!mode) return result("switch", "invalid", "Unknown switch action.", null);
-  if (!refName(name)) return result("switch", "invalid", "Enter a valid Git branch name.", null);
+  if (!detach && !refName(name)) return result("switch", "invalid", "Enter a valid Git branch name.", null);
   const stay = mode === "create" && plan.stay === true;
   if (repo.bare && !stay) return result("switch", "invalid", "Checkout needs a working tree.");
   // A switch to a new branch starts from a full commit id, a ref, or nothing
   // (HEAD); a tracking switch always starts from a remote-tracking ref.
-  if (mode !== "switch" && plan.start != null
+  if (mode !== "switch" && !detach && plan.start != null
     && !(objectId(plan.start) || (typeof plan.start === "string" && /^refs\/(heads|remotes)\//.test(plan.start) && refName(plan.start)))) {
     return result("switch", "invalid", "A switch to a new branch needs a full commit id or a ref.", null);
+  }
+
+  const local = plan.local == null ? "keep" : plan.local;
+  if (local !== "keep" && local !== "stash" && local !== "discard") {
+    return result("switch", "invalid", "Unknown choice for the local changes.", null);
+  }
+  if (local !== "keep" && stay) {
+    return result("switch", "invalid", "Local changes can be kept, stashed or discarded only on a checkout.", null);
+  }
+  if (local !== "keep" && !(plan.review && typeof plan.review === "object" && Array.isArray(plan.review.keys))) {
+    return result("switch", "stale", "Review the local changes before switching.", null);
   }
 
   return enqueueBranch(repo, async () => {
@@ -201,6 +271,13 @@ export async function writeSwitch(repo, plan = {}, isCurrent) {
     }
     if ((mode === "track" || mode === "create") && plan.targetSha != null && !objectId(plan.targetSha)) {
       return result("switch", "invalid", "The target commit id is not usable.", null);
+    }
+    if (detach) {
+      if (!await commitAt(root, plan.targetSha)) {
+        return result("switch", "invalid", "The target commit id does not name a commit.", null);
+      }
+      const short = await git(root, [...READ, "rev-parse", "--short", plan.targetSha]).catch(() => null);
+      if (short?.code === 0 && /^[0-9a-f]+$/.test(short.stdout.trim())) name = short.stdout.trim();
     }
     const before = await reviewedState(repo);
     if (!before) return changed("switch");
@@ -212,6 +289,7 @@ export async function writeSwitch(repo, plan = {}, isCurrent) {
     // The ref being switched to must still be where the popup saw it; a moved
     // branch would check out the wrong history.
     const targetRef = mode === "switch" ? `refs/heads/${name}`
+      : detach ? `${plan.targetSha}^{commit}`
       : objectId(plan.start) ? `${plan.start}^{commit}` : plan.start ?? "HEAD";
     if (plan.targetSha != null) {
       if (await refAt(root, targetRef) !== plan.targetSha) {
@@ -227,78 +305,270 @@ export async function writeSwitch(repo, plan = {}, isCurrent) {
     const start = plan.start ? [plan.start] : [];
     const args = stay ? ["branch", tracking, "--", name, ...start]
       : mode === "switch" ? ["switch", "--no-guess", "--", name]
+      : detach ? ["switch", "--detach", plan.targetSha]
       : ["switch", tracking, "-c", name, "--", ...start];
-    if (plan.stash && !stay) {
+    if (local !== "keep" && !stay) {
       const keys = plan.review?.keys;
-      if (keys && (keys.length !== before.review.keys.length || staleReason(repo, plan.review, before, keys))) {
-        return result("switch", "stale", "The files to stash changed. Review them again.", before);
+      if (keys && (local === "discard" ? discardStale(repo, plan.review, before)
+        : keys.length !== before.review.keys.length || staleReason(repo, plan.review, before, keys))) {
+        return result("switch", "stale", local === "discard" ? "The files to discard changed. Review them again."
+          : "The files to stash changed. Review them again.", before);
       }
       if (before.conflictCount || !before.head || before.entries.some((row) => row.submodule)) {
-        return result("switch", "invalid", "This worktree cannot be stashed before switching.", before);
+        return result("switch", "invalid", local === "discard" ? "This worktree's changes cannot be discarded before switching."
+          : "This worktree cannot be stashed before switching.", before);
       }
-      if (mode !== "switch" && await refAt(root, `refs/heads/${name}`)) return changed("switch");
+      if (mode !== "switch" && !detach && await refAt(root, `refs/heads/${name}`)) return changed("switch");
       const held = mode === "switch" && (await listWorktrees(root)).find((wt) =>
         wt.branch === name && !samePath(wt.path, root));
       if (held) return result("switch", "checked-out", `${name} is checked out in another worktree.`, before, { worktree: held.path });
     }
-    // Stash and switch is one queued write: the stash is pushed (tracked and
-    // untracked, so a switch that would overwrite either can go ahead), then
-    // the switch runs behind it. The shared queue goes first so a stash
-    // racing in from a linked checkout cannot interleave with the new entry.
-    const commands = plan.stash && !stay
-      ? [["stash", "push", "-u", "-m", `Gitstave switch to ${name}`], args]
-      : [args];
-    let stashed = false;
-    for (const command of commands) {
-      if (stashed) {
-        const saved = "Local changes are in the stash.";
-        if (!current()) return result("switch", "cancelled", saved);
-        const live = await liveRepo(repo);
-        if (!live || stateStale(plan, live, repo)
-            || (plan.targetSha != null && await refAt(root, targetRef) !== plan.targetSha)) {
-          return result("switch", "stale", `${saved} The checkout changed. Review it again.`);
-        }
-        if (!current()) return result("switch", "cancelled", saved);
-      } else if (!current()) return cancelled("switch");
-      if (command !== args) {
-        const problem = await stashProblem(repo, before.entries, true);
-        if (problem) return result("switch", "stale", problem, before);
-        if (!current()) return cancelled("switch");
+    if (local === "stash") return stashAndReapply(repo, { plan, name, mode, args, targetRef, before }, current);
+    if (local === "discard") {
+      const discardArgs = mode === "switch" ? ["switch", "--discard-changes", "--no-guess", "--", name]
+        : detach ? ["switch", "--discard-changes", "--detach", plan.targetSha]
+        : ["switch", "--discard-changes", tracking, "-c", name, "--", ...start];
+      return discardAndSwitch(repo, { plan, name, mode, args: discardArgs, targetRef, before }, current);
+    }
+    if (!current()) return cancelled("switch");
+    let outcome;
+    try {
+      // post-checkout hooks run on every switch.
+      outcome = await (stay ? git : gitInC)(root, args, { timeout: HOOK_TIMEOUT_MS });
+    } catch {
+      const changes = await refresh(repo);
+      const done = stay
+        ? await refAt(root, `refs/heads/${name}`).catch(() => null) === (plan.targetSha ?? before.head)
+        : landed(changes, plan, name);
+      if (done) return result("switch", "ok", "", changes);
+      return result("switch", "unknown", "Git may still be running. The checkout result is unknown.", changes);
+    }
+    if (outcome.code !== 0) {
+      const message = gitError(outcome, "Git branch action failed");
+      const changes = await refresh(repo);
+      const held = mode === "switch"
+        && (await listWorktrees(root)).find((wt) => wt.branch === name && !samePath(wt.path, root));
+      if (held) {
+        return result("switch", "checked-out", `${name} is checked out in another worktree.`, changes, { worktree: held.path });
       }
-      let outcome;
-      try {
-        // post-checkout hooks run on every switch.
-        const run = command === args && !stay ? gitInC : git;
-        outcome = await run(root, command, { timeout: HOOK_TIMEOUT_MS });
-      } catch {
-        const changes = await refresh(repo);
-        const done = command === args && (stay
-          ? await refAt(root, `refs/heads/${name}`).catch(() => null) === (plan.targetSha ?? before.head)
-          : changes?.branch === name && (plan.targetSha == null || changes.head === plan.targetSha));
-        if (done) return result("switch", "ok", "", changes);
-        const step = command === args ? "checkout" : "stash";
-        return result("switch", "unknown", `Git may still be running. The ${step} result is unknown.`, changes);
+      if (/would be overwritten by checkout|Please commit your changes or stash them/i.test(message)) {
+        return result("switch", "blocked", "Local changes would be overwritten by the switch.", changes);
       }
-      if (outcome.code !== 0) {
-        const message = gitError(outcome, command === args ? "Git branch action failed" : "Git stash failed");
-        const changes = await refresh(repo);
-        const held = command === args && mode === "switch"
-          && (await listWorktrees(root)).find((wt) => wt.branch === name && !samePath(wt.path, root));
-        if (held) {
-          return result("switch", "checked-out", `${name} is checked out in another worktree.`, changes, { worktree: held.path });
-        }
-        if (command === args && !plan.stash && /would be overwritten by checkout|Please commit your changes or stash them/i.test(message)) {
-          return result("switch", "blocked",
-            "Local changes would be overwritten by the switch. Stash and switch, or cancel.", changes);
-        }
-        return result("switch", "git-error", stashed ? `Local changes are in the stash. ${message}` : message,
-          changes, { stderr: outcome.stderr });
-      }
-      if (command !== args) stashed = true;
+      return result("switch", "git-error", message, changes, { stderr: outcome.stderr });
     }
     const changes = await refresh(repo);
     return result("switch", "ok", "", repo.bare ? null : changes);
   });
+}
+
+// Whether the worktree ended up where the plan sends it: on the branch, at
+// the target commit when one is named, or detached at the commit.
+function landed(changes, plan, name) {
+  if (!changes) return false;
+  if (plan.mode === "detach") return !changes.branch && changes.head === plan.targetSha;
+  return changes.branch === name && (plan.targetSha == null || changes.head === plan.targetSha);
+}
+
+// The state a switch with local changes rechecks between its steps: still the
+// shown worktree, HEAD and the branch as the plan captured them, and the
+// target ref where the dialog saw it. Returns the fresh Changes, or null.
+async function stillPlanned(repo, plan, targetRef) {
+  const live = await liveRepo(repo);
+  const now = live ? await refresh(repo) : null;
+  if (!now || (plan.head ?? null) !== (now.head ?? null)) return null;
+  if ("branch" in plan && plan.branch !== now.branch) return null;
+  if (now.operation || now.conflictCount) return null;
+  if (plan.targetSha != null && await refAt(repo.root, targetRef) !== plan.targetSha) return null;
+  return now;
+}
+
+// Discard needs the review to cover every change it throws away: the same
+// HEAD and index, every reviewed row still there, and no tracked row beyond
+// them. An untracked file that appeared later is left alone, so it does not
+// make the review stale.
+function discardStale(repo, review, now) {
+  if (staleReason(repo, review, now, review.keys)) return true;
+  const reviewed = new Set(review.keys);
+  return now.entries.some((row) => !row.untracked && !reviewed.has(row.key));
+}
+
+const SWITCH_REFUSED = /would be overwritten by|would lose untracked files|Please commit your changes or stash them/i;
+
+/** Stash and reapply, inside the switch's queue entry (both queues held):
+ *  push everything, untracked included, switch, then apply the stash by its
+ *  object id with --index (plain when Git refuses the index part) and drop
+ *  it only when the apply was clean and the stack still holds that object.
+ *  The stash is kept on every other outcome, and the result says so. */
+async function stashAndReapply(repo, { plan, name, mode, args, targetRef, before }, current) {
+  const root = repo.root;
+  const kept = "Local changes are in the stash.";
+  const problem = await stashProblem(repo, before.entries, true);
+  if (problem) return result("switch", "stale", problem, before);
+  if (!current()) return cancelled("switch");
+  const previous = await refAt(root, "refs/stash");
+  const message = `Gitstave: checkout ${name}`;
+  const saved = (ref) => ref && ref !== previous ? { oid: ref, name: `stash@{0} (${message})` } : null;
+  let pushed;
+  try {
+    pushed = await git(root, ["stash", "push", "-u", "-m", message], { timeout: HOOK_TIMEOUT_MS });
+  } catch {
+    const stash = saved(await refAt(root, "refs/stash").catch(() => null));
+    const changes = await refresh(repo);
+    return result("switch", "unknown", stash
+      ? `Git may still be running. The stash result is unknown. ${kept}`
+      : "Git may still be running. The stash result is unknown.", changes, stash ? { stash } : {});
+  }
+  // An unchanged ref means Git had nothing to save, so nothing is reapplied.
+  // A push that failed after saving (Git could not clean the worktree) still
+  // left its entry, which is named and kept.
+  const after = await refAt(root, "refs/stash");
+  const stash = saved(after);
+  const oid = stash?.oid ?? null;
+  const said = oid ? `${kept} ` : "";
+  const extra = stash ? { stash } : {};
+  if (pushed.code !== 0) {
+    return result("switch", "git-error", `${said}${gitError(pushed, "Git stash failed")}`, await refresh(repo),
+      { stderr: pushed.stderr, ...extra });
+  }
+  if (!current()) return result("switch", "cancelled", `${said}The worktree is no longer the selected one.`, null, extra);
+  if (!await stillPlanned(repo, plan, targetRef)) {
+    return result("switch", "stale", `${said}The checkout changed. Review it again.`, await refresh(repo), extra);
+  }
+  if (!current()) return result("switch", "cancelled", `${said}The worktree is no longer the selected one.`, null, extra);
+  let outcome;
+  try {
+    outcome = await gitInC(root, args, { timeout: HOOK_TIMEOUT_MS });
+  } catch {
+    return result("switch", "unknown", `Git may still be running. The checkout result is unknown. ${said}`.trim(),
+      await refresh(repo), extra);
+  }
+  if (outcome.code !== 0) {
+    const changes = await refresh(repo);
+    const held = mode === "switch" && (await listWorktrees(root)).find((wt) => wt.branch === name && !samePath(wt.path, root));
+    if (held) {
+      return result("switch", "checked-out", `${said}${name} is checked out in another worktree.`, changes,
+        { worktree: held.path, ...extra });
+    }
+    return result("switch", "git-error", `${said}${gitError(outcome, "Git branch action failed")}`, changes,
+      { stderr: outcome.stderr, ...extra });
+  }
+  if (!oid) return result("switch", "ok", "", await refresh(repo));
+  const applied = await applyStashHeld(repo, { oid, restoreIndex: true, fallback: true }, current);
+  if (applied.code === "conflict") {
+    return result("switch", "conflict",
+      `Switched to ${name}. Reapplying the local changes conflicted; they stay in the stash. ${applied.message}`.trim(),
+      applied.changes, { stash });
+  }
+  if (applied.code === "unknown") {
+    return result("switch", "unknown",
+      `Switched to ${name}. Git may still be running. The reapply result is unknown. ${kept}`, applied.changes, { stash });
+  }
+  if (!applied.ok) {
+    return result("switch", applied.code === "cancelled" ? "cancelled" : "git-error",
+      `Switched to ${name}, but the local changes were not reapplied. ${kept} ${applied.message}`.trim(),
+      applied.changes ?? await refresh(repo), { stash });
+  }
+  // A plain apply after Git refused the index part leaves every change
+  // unstaged; the stash is the only record of what was staged, so it stays.
+  if (applied.withoutIndex) {
+    return result("switch", "ok",
+      `Reapplied the local changes without their staged state. ${kept}`, applied.changes ?? await refresh(repo), { stash });
+  }
+  // Drop only the entry this switch pushed, wherever it now sits: another
+  // stash pushed meanwhile renumbers the stack but is never dropped.
+  let dropped = null, gone = false;
+  try {
+    const list = (await listStashes(repo)).list;
+    const at = list.find((entry) => entry.oid === oid);
+    gone = !at;
+    if (at) {
+      dropped = await dropStashHeld(repo, { index: at.index, oid, stack: list.map((entry) => entry.oid), record: false }, current);
+    }
+  } catch {
+    dropped = null;
+  }
+  const changes = await refresh(repo);
+  if (gone) return result("switch", "ok", "", changes);
+  if (dropped?.code === "unknown") {
+    return result("switch", "unknown", "Reapplied the local changes. Git may still be running. Dropping the stash is unknown.",
+      changes, { stash });
+  }
+  if (!dropped?.ok) {
+    return result("switch", "ok", "Reapplied the local changes. The stash was kept.", changes, { stash });
+  }
+  return result("switch", "ok", "", changes);
+}
+
+/** Discard and switch, inside the switch's queue entry: deletes the reviewed
+ *  untracked files by name (never ignored files, never nested repositories),
+ *  then `switch --discard-changes`, which resets staged and unstaged edits.
+ *  A switch Git still refuses is "blocked" with its own words. */
+async function discardAndSwitch(repo, { plan, name, mode, args, targetRef, before }, current) {
+  const root = repo.root;
+  if (!current()) return cancelled("switch");
+  const now = await stillPlanned(repo, plan, targetRef);
+  if (!now || discardStale(repo, plan.review, now)) {
+    return result("switch", "stale", "The checkout or its local changes changed. Review them again.", now ?? before);
+  }
+  const hidden = await hiddenEditProblem(repo, "Discarding");
+  if (hidden) return result("switch", "stale", hidden, now);
+  const reviewed = new Set(plan.review.keys);
+  // A nested repository is one status entry ending in a slash; Git's clean
+  // leaves it without -ff, so it is not asked to.
+  const untracked = now.entries
+    .filter((row) => row.untracked && reviewed.has(row.key) && !row.path.endsWith("/"))
+    .map((row) => row.path);
+  // Checked right before the deletion: a reviewed file that became a folder,
+  // or sits below a link, must not take anything else with it.
+  if (untracked.length) {
+    const problem = await worktreePathProblem(repo, untracked);
+    if (problem) return result("switch", "stale", problem, now);
+  }
+  if (!current()) return cancelled("switch");
+  let deleted = false;
+  if (untracked.length) {
+    const results = [];
+    try {
+      // Clean takes no path list from a file.
+      await inPathGroups(untracked, async (group) => {
+        if (results.some(({ code }) => code !== 0) || !current()) return;
+        results.push(await git(root, [...READ, "--literal-pathspecs", "clean", "-f", "--", ...group],
+          { timeout: HOOK_TIMEOUT_MS }));
+      });
+    } catch {
+      return result("switch", "unknown", "Git may still be running. Deleting the untracked files is unknown.", await refresh(repo));
+    }
+    deleted = results.length > 0;
+    const failed = results.find(({ code }) => code !== 0);
+    if (failed) {
+      return result("switch", "git-error",
+        `${gitError(failed, "Git clean failed")} Some of the reviewed untracked files may already be deleted.`,
+        await refresh(repo), { stderr: failed.stderr });
+    }
+  }
+  const gone = deleted ? " The reviewed untracked files were already deleted." : "";
+  if (!current()) return result("switch", "cancelled", `The worktree is no longer the selected one.${gone}`, await refresh(repo));
+  let outcome;
+  try {
+    outcome = await gitInC(root, args, { timeout: HOOK_TIMEOUT_MS });
+  } catch {
+    const changes = await refresh(repo);
+    if (landed(changes, plan, name)) {
+      return result("switch", "ok", "", changes);
+    }
+    return result("switch", "unknown", `Git may still be running. The checkout result is unknown.${gone}`, changes);
+  }
+  if (outcome.code !== 0) {
+    const message = gitError(outcome, "Git branch action failed");
+    const changes = await refresh(repo);
+    const held = mode === "switch" && (await listWorktrees(root)).find((wt) => wt.branch === name && !samePath(wt.path, root));
+    if (held) {
+      return result("switch", "checked-out", `${name} is checked out in another worktree.${gone}`, changes, { worktree: held.path });
+    }
+    if (SWITCH_REFUSED.test(message)) return result("switch", "blocked", `${message}${gone}`, changes, { stderr: outcome.stderr });
+    return result("switch", "git-error", `${message}${gone}`, changes, { stderr: outcome.stderr });
+  }
+  return result("switch", "ok", "", await refresh(repo));
 }
 
 /** Branch ref writes: rename, delete (with the unmerged warning), force

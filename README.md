@@ -12,7 +12,31 @@ If you have the local PowerShell deploy script, run `./deploy.ps1` from this che
 
 Gitstave follows the terminal you work in. When it moves to another worktree, space or scope, the graph on screen stays until the next one has been read, and is then replaced at once. Between worktrees of one repository the selected commit, its drawer and the scroll position stay.
 
+A check after a label in the graph marks the active branch: the branch HEAD is on, or, in repositories with linked worktrees, the label of the worktree on screen. A detached HEAD has none.
+
 In repositories with linked worktrees, a folder icon marks checked-out branches, and detached worktrees have their own labels. **All refs** includes commits reachable only from a detached worktree. The current worktree's label is bold, locked or missing worktrees are dimmed, and the commit drawer shows their paths and states. Right-click a labeled commit to switch worktrees in Gitstave or open one in a new Herdr space.
+
+## History sections
+
+The main header has two tabs, **History** and **Changes**. Under History, a row of sections reads **Branches**, **Remotes**, **Stashes**, **Commits** and **Reflog**. Commits is the graph and the default; the History tab returns to the section you used last. Branches, Remotes and Stashes show their counts once loaded.
+
+**Branches** lists the local branches with their upstream, ahead and behind counts (or *gone* when the upstream was deleted), the folder of another worktree holding the branch, and the tip's subject and date. **Remotes** lists every remote, origin first, each under a header with its URL, followed by its remote-tracking branches; a branch that a local branch tracks says so. Type in the filter field, or press `/` to focus it. Select a row to see the same actions as the Branches popup in the bar below the list. In Remotes, select a remote's header row for **Fetch**, **Fetch with prune** and its other actions. Up and Down move the selection, and Enter or a double-click on a branch opens the checkout dialog. The lists are read when you first open the section and follow later fetches and branch changes.
+
+**Stashes** is the stash stack, and **Reflog** shows recent HEAD or local branch activity (see Undo and Reflog).
+
+## Checking out a branch
+
+Every checkout in Gitstave opens the checkout dialog: a double-click on a row in Branches or Remotes, Enter or **Checkout** there, the Branches popup's Checkout, **Checkout branch** in a commit's row menu on a branch label, **Checkout commit** in the row menu, and a double-click on any row of the graph. A double-clicked graph row offers its branch labels in a picker at the top of the dialog, local branches first, then remote-tracking ones, then the commit itself in detached HEAD, and starts on the first. A row without branch labels opens the dialog on the commit. The current branch, a remote branch it tracks, a label that moved off the commit and the commit HEAD already points at are left out; with nothing left, the double-click just selects the row. **Checkout commit** in the row menu offers the commit HEAD points at too while HEAD is on a branch, to detach there; it is unavailable when HEAD is already detached at that commit. Ctrl+click, the search results and bare repositories never open the dialog.
+
+The dialog is titled **Checkout** for a local branch, **Track** for a remote-tracking branch, and **Checkout** with the short id and "(detached HEAD)" for a commit, which shows the commit's subject: HEAD moves off the current branch, which keeps its commits. For a remote branch, enter the name of the new local branch, prefilled with the branch's own name. If a local branch already tracks it, the dialog switches to that branch instead. If a local branch of that name exists and does not track it, enter another name. A branch checked out in another worktree offers **Open that worktree**.
+
+Choose what happens to your local changes:
+
+- **Don't change** switches as Git does: edits that do not collide come along. If Git would overwrite them, the dialog stays open and asks you to choose one of the other options.
+- **Stash and reapply** saves every change, untracked files included, in a stash named "Gitstave: checkout <branch>", switches, and applies it again with the staged state. A clean reapply drops the stash. If the switch itself fails, the changes stay in the stash and the message says so. If the reapply conflicts or cannot restore an untracked file, the stash is kept and Changes opens on the conflicts, naming the stash. If Git cannot restore what was staged, the changes are applied unstaged and the stash is kept as the record of what was staged.
+- **Discard** throws away staged and unstaged changes to tracked files and deletes the untracked files Changes listed when the dialog opened. Ignored files, nested repositories and untracked files that appeared later stay, although Git overwrites an ignored file that is in the way, as a plain checkout does. If a newer untracked file or a nested repository is in the way, Git refuses the checkout and the message says whether the listed untracked files were already deleted. If tracked files changed since the dialog opened, Gitstave asks you to review them again. The dialog counts the files it discards and warns that this cannot be undone.
+
+The options are unavailable when there are no local changes, or when Changes has not read the current state yet; the checkout then keeps local changes. Stash and reapply and Discard refuse while there are conflicts. Gitstave remembers your choice for the repository, except Discard, which you pick again each time. A checkout records no Undo entry.
 
 ## File icons
 
@@ -39,8 +63,8 @@ returns to the graph.
 Right-click a commit or press Shift+F10 on the selected row for its actions.
 Copy its SHA, subject or message, open its GitHub or GitLab permalink, save a
 patch to a chosen folder, or create a detached worktree at the commit.
-The commit drawer offers these actions too. Choose **Restore a file** from
-the menu or drawer and pick a file. You can also right-click a file in the
+The commit drawer offers these actions too, as the last row of its header.
+Choose **Restore a file** from the menu or drawer and pick a file. You can also right-click a file in the
 drawer to restore its working copy from that commit. Gitstave asks before
 overwriting local changes.
 Restore, Discard and conflict file actions refuse a file path blocked by a
@@ -63,7 +87,7 @@ cherry-pick the selection oldest first or revert it newest first.
 
 Click the branch badge to open Branches. Search local branches, remote-tracking branches, tags and remotes. Select a row to see its actions.
 
-- Check out a local branch or create a tracking branch from a remote-tracking branch. For a branch checked out elsewhere, choose **Open that worktree**. If local edits block checkout, choose **Stash and switch** to save tracked and untracked changes, or **Cancel**.
+- Check out a local branch or create a tracking branch from a remote-tracking branch, through the checkout dialog (see Checking out a branch). For a branch checked out elsewhere, choose **Open that worktree**.
 - Use **Checkout branch** from a commit's History menu, or select **Switch to it** when creating a branch at that commit. A differently named branch created from a remote-tracking branch has no upstream by default.
 - Rename or delete branches, set or unset an upstream, fast-forward a branch that is free in all worktrees, or rebase the current branch onto a selected branch. Rebases that stop on conflicts open the Changes conflict workspace. Deleting an unmerged branch takes a second confirmation.
 - Create lightweight, annotated or signed tags, push them to a selected remote, or delete them locally or on a remote. Add, edit, rename or remove remotes, and fetch a remote with optional pruning. Deleting a branch or tag on a remote requires confirmation that names the remote.
@@ -81,7 +105,7 @@ Undo of a branch deletion restores the branch ref. Set its upstream again if
 it previously tracked another branch.
 
 Undo restores a dropped stash by its original object ID at the top of the
-stack. The **Reflog** tab (Ctrl+4) shows recent HEAD or local branch activity.
+stack. **History > Reflog** (Ctrl+4) shows recent HEAD or local branch activity.
 Select an entry to create a branch at that commit or open the reset dialog.
 
 ## Git operations
@@ -96,7 +120,7 @@ The manual workspace lists conflicted files alongside their named Git sides. Use
 
 Choosing a side or deleting a conflict asks before replacing edits to Git's generated file. If the file changes after the preview or while the confirmation is open, review it again. This also protects binary and large files.
 
-While the workspace is active, other Gitstave writes to that worktree are locked. Fetch, History, Stashes and the worktree picker remain available. When the last conflict is resolved, review the staged diff and click **Continue** to advance the operation. Conflicts without an operation, or in one Gitstave cannot name, offer **Leave** to return to the regular Changes view.
+While the workspace is active, other Gitstave writes to that worktree are locked. Fetch, History and its sections, and the worktree picker remain available. When the last conflict is resolved, review the staged diff and click **Continue** to advance the operation. Conflicts without an operation, or in one Gitstave cannot name, offer **Leave** to return to the regular Changes view.
 
 Choose **Let an agent resolve them** in the conflict popup or **Hand to agent** in the manual workspace to start an installed agent in a background terminal. Gitstave remembers the agent you pick. It asks the agent to resolve and stage the files, leaving **Continue** to you. Set `settings.agent.task` in `mod.json` to supply your own task text.
 
@@ -116,7 +140,7 @@ Both diffs — a file's local changes and a commit's — colour each line by the
 
 ## Large repositories
 
-The History graph draws at most about 40 lanes. A commit on a lane beyond that still shows its dot at the graph's right edge, with a small `›` on its row marking that more lanes exist; the lane layout itself stays complete, so nothing is forgotten, only kept off screen.
+Each row's graph is as wide as the lanes that row draws, so the description starts right after them, as in `git log --graph`, and a quiet stretch below a busy one is not indented by it. A row's graph is at most 240 pixels wide, about 18 lanes. A commit on a lane beyond that still shows its dot at the graph's right edge, with a small `›` on its row marking that more lanes exist; the lane layout itself stays complete, so nothing is forgotten, only kept off screen.
 
 A repository with linked worktrees watches each checkout's administrative folder for what matters to the whole repository — a checkout appearing, disappearing or switching branches. A sibling worktree staging its own files no longer wakes a refresh here.
 
@@ -124,7 +148,7 @@ Snapshots cached between sessions remember the last history table and the last C
 
 ## Keyboard
 
-Every tab takes the keyboard once something inside Gitstave has focus (a click anywhere in the view is enough). In the file list, `↑`/`↓` move file by file and `PageUp`/`PageDown` by ten, stepping over the group headers and folder rows; `Home`/`End` jump to the first and last file. `Enter` opens the selected file's diff, `Space` adds it to (or removes it from) the selection, `s` stages and `u` unstages the selected files, `c` focuses the commit form, and `Escape` backs out of the diff, the selection, or an input field in turn. In History, the same arrows move through commits and `Enter` opens the commit's details. `Ctrl+1` to `Ctrl+4` open History, Changes, Stashes and Reflog, and `Ctrl+R` refreshes. While a dialog is open, the keys go to it alone and `Escape` cancels it.
+Every tab takes the keyboard once something inside Gitstave has focus (a click anywhere in the view is enough). In the file list, `↑`/`↓` move file by file and `PageUp`/`PageDown` by ten, stepping over the group headers and folder rows; `Home`/`End` jump to the first and last file. `Enter` opens the selected file's diff, `Space` adds it to (or removes it from) the selection, `s` stages and `u` unstages the selected files, `c` focuses the commit form, and `Escape` backs out of the diff, the selection, or an input field in turn. In History, the same arrows move through commits and `Enter` opens the commit's details. `Ctrl+1` opens History at its last section, `Ctrl+2` Changes, `Ctrl+3` History > Stashes and `Ctrl+4` History > Reflog, and `Ctrl+R` refreshes. While a dialog is open, the keys go to it alone and `Escape` cancels it.
 
 ## Hunk actions
 
@@ -153,6 +177,8 @@ Use **Commit & publish** for a branch without an upstream and choose a remote if
 Push checks that required submodule commits are available on a submodule remote when Git config requests `check`, `on-demand` or `only`, or sets `submodule.recurse=true`. Gitstave pushes the reviewed ref only, so it does not apply `push.followTags` or push submodules automatically.
 
 If a push is rejected because the remote has commits the local branch lacks, or if the branch and upstream have diverged, **Force push…** opens a review showing the remote tip and the commits that would leave the destination branch. Git verifies that exact tip before accepting the force push.
+
+**Pull** and **Push** show how many commits they would bring in or send, counted against the upstream as last fetched. They follow every fetch, from Gitstave or a terminal. Push shows a count only when it sends to the same-named upstream that Git's push configuration names; Publish, Force push and other destinations show none. In the narrow layout the **Remote** toggle shows the Pull count.
 
 **Pull** fast-forwards when possible. For divergent branches, choose **Merge**, **Rebase** or **Cancel**. Gitstave highlights the last choice for that repository. If Git stops on conflicts, Changes shows what to resolve.
 
@@ -187,6 +213,7 @@ An open Gitstave re-checks Herdr's theme about once a second, so switching Herdr
 | Hover, selection, and borders | `hover`, `selected`, `border` |
 | Text and accents | `foreground`, `muted`, `dim`, `accent`, `blocked` |
 | Primary buttons | `solid`, `solid_foreground` |
+| Destructive buttons | `danger`, `danger_foreground` |
 | Unstaged file status | `unstaged` |
 | Graph lanes, refs, and Git status accents | `ansi4`, `ansi2`, `ansi5`, `ansi3`, `ansi6`, `ansi1`, `ansi12`, `ansi10`, `ansi13`, `ansi11`, `ansi14`, `ansi9` (lane order) |
 | Diff lines | `diffAdded`, `diffRemoved`, `diffAddedNumber`, `diffRemovedNumber`, `diffContextNumber` |

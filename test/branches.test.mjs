@@ -8,10 +8,11 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { readBranches, writeBranch, writeRemote, writeSwitch, writeTag } from "../branches.js";
 import { resolveRepo } from "../history.js";
+import { readChanges } from "../changes.js";
 import { cleanup, commit, initRepo, temp, write } from "./helpers.js";
 
 after(cleanup);
@@ -95,6 +96,57 @@ test("readBranches() groups locals, remote branches, tags and remotes", async ()
   const linked = await readBranches(await resolveRepo(dir));
   assert.match(linked.locals.find((local) => local.name === "feature").worktree ?? "", /br-linked/);
   assert.equal(linked.locals.find((local) => local.name === "topic").worktree, null);
+});
+
+test("readBranches() parses ahead, behind, gone, the subject and the date", async () => {
+  const { dir, repo, origin, remoteTopic } = await fresh();
+  // origin/topic moves two commits ahead of the local topic, which gains one.
+  const other = temp("gitstave-br-other-");
+  sh(other, ["clone", "-q", origin, "."]);
+  sh(other, ["config", "user.name", "Other"]);
+  sh(other, ["config", "user.email", "other@example.test"]);
+  sh(other, ["checkout", "-q", "topic"]);
+  commit(other, "remote one", { day: 5, files: { "r1.txt": "1\n" } });
+  const remoteTip = commit(other, "remote two", { day: 6, files: { "r2.txt": "2\n" } });
+  sh(other, ["push", "-q", "origin", "topic"]);
+  sh(dir, ["fetch", "-q", "origin"]);
+  sh(dir, ["checkout", "-q", "topic"]);
+  commit(dir, "local topic", { day: 7, files: { "l.txt": "l\n" } });
+  sh(dir, ["checkout", "-q", "main"]);
+  // A branch whose upstream disappears is gone.
+  sh(dir, ["branch", "-q", "lost", "main"]);
+  sh(dir, ["update-ref", "refs/remotes/origin/lost", "HEAD"]);
+  sh(dir, ["branch", "-q", "--set-upstream-to=origin/lost", "lost"]);
+  sh(dir, ["update-ref", "-d", "refs/remotes/origin/lost"]);
+  // Behind only: tracks origin/topic from the commit before its two new ones.
+  sh(dir, ["branch", "-q", "--track", "late", "origin/topic"]);
+  sh(dir, ["update-ref", "refs/heads/late", remoteTopic]);
+  // A first paragraph over two lines with separators in it, and no message.
+  sh(dir, ["checkout", "-q", "-b", "odd"]);
+  sh(dir, ["commit", "-q", "--allow-empty", "-m", "first | %(x) \\0\nsecond", "-m", "body"]);
+  sh(dir, ["checkout", "-q", "-b", "blank"]);
+  sh(dir, ["commit", "-q", "--allow-empty", "--allow-empty-message", "-m", ""]);
+  sh(dir, ["checkout", "-q", "main"]);
+  const list = await readBranches(repo);
+  const local = (name) => list.locals.find((item) => item.name === name);
+  assert.deepEqual([local("topic").ahead, local("topic").behind, local("topic").gone], [1, 2, false]);
+  assert.deepEqual([local("main").ahead, local("main").behind, local("main").gone], [1, 0, false]);
+  assert.deepEqual([local("feature").ahead, local("feature").behind, local("feature").gone], [0, 0, false]);
+  assert.deepEqual([local("lost").ahead, local("lost").behind, local("lost").gone], [0, 0, true]);
+  assert.match(local("lost").track, /gone/, "the display string stays for the popup");
+  assert.deepEqual([local("late").ahead, local("late").behind, local("late").gone], [0, 2, false]);
+  assert.equal(local("odd").subject, "first | %(x) \\0 second", "one line, separators kept");
+  assert.equal(local("blank").subject, "");
+  assert.ok(local("blank").date > 0);
+  assert.equal(list.locals.length, 7, "no line of the read was split");
+  assert.equal(local("topic").subject, "local topic");
+  assert.equal(local("feature").subject, "feature work");
+  assert.equal(typeof local("topic").date, "number");
+  assert.ok(local("topic").date > local("feature").date, "the committer date in Unix seconds");
+  const remote = list.remoteBranches.find((item) => item.name === "origin/topic");
+  assert.equal(remote.sha, remoteTip);
+  assert.equal(remote.subject, "remote two");
+  assert.ok(remote.date > 0);
 });
 
 test("readBranches() reports a detached HEAD and no upstream as null", async () => {
@@ -186,7 +238,7 @@ test("writeSwitch() creates a branch from a commit or a remote ref", async () =>
   assert.equal(trySh(dir, ["config", "--get", "branch.work.merge"]), null);
 });
 
-test("writeSwitch() reports a blocked switch, and stash and switch goes through", async () => {
+test("writeSwitch() reports a blocked switch", async () => {
   const { dir, repo, ahead, featureTip } = await fresh();
   // A local edit to a file the other branch changes differently.
   write(dir, "shared.txt", "dirty edit\n");
@@ -196,14 +248,7 @@ test("writeSwitch() reports a blocked switch, and stash and switch goes through"
   assert.equal(blocked.code, "blocked");
   assert.match(blocked.message, /Local changes would be overwritten/);
   assert.equal(branchOf(dir), "main");
-
-  const stashed = await writeSwitch(repo, {
-    mode: "switch", name: "feature", targetSha: featureTip, head: headOf(dir), branch: "main", stash: true,
-  });
-  assert.equal(stashed.code, "ok");
-  assert.equal(branchOf(dir), "feature");
-  assert.match(sh(dir, ["stash", "list"]).trim(), /Gitstave switch to feature/);
-  assert.equal(sh(dir, ["status", "--porcelain"]).trim(), "", "the worktree is clean after the switch");
+  assert.equal(sh(dir, ["stash", "list"]).trim(), "", "nothing is stashed");
 });
 
 test("writeSwitch() offers the worktree that holds a checked-out branch", async () => {
@@ -257,6 +302,332 @@ test("writeSwitch() passes the hook timeout and reports a cut-off switch that la
     // happened: the fresh state proves it, and it is never a plain failure.
     assert.equal(result.code, "ok", result.message);
     assert.equal(branchOf(dir), "feature");
+    await waitHook(3000);
+  } finally {
+    globalThis.__gcExecCalls = null;
+    delete globalThis.__gcExecTimeoutCap;
+  }
+});
+
+// ---- writeSwitch with local changes ------------------------------------------
+
+// Both kinds of checkout to topic, whose main.txt differs from main's and
+// whose topic.txt main lacks; shared.txt is the same on both sides.
+const KINDS = ["local", "tracking"];
+async function switchTo(kind) {
+  const fixture = await fresh();
+  const { dir, remoteTopic } = fixture;
+  if (kind === "tracking") sh(dir, ["branch", "-D", "topic"]);
+  const target = kind === "local"
+    ? { mode: "switch", name: "topic", targetSha: remoteTopic }
+    : { mode: "track", name: "topic", start: "refs/remotes/origin/topic", targetSha: remoteTopic };
+  const plan = async (local, extra = {}) => ({
+    ...target, local, head: headOf(dir), branch: branchOf(dir),
+    review: (await readChanges(fixture.repo)).review, ...extra,
+  });
+  return { ...fixture, plan };
+}
+const exists = (dir, path) => existsSync(join(dir, ...path.split("/")));
+const read = (dir, path) => readFileSync(join(dir, ...path.split("/")), "utf8");
+const porcelain = (dir) => sh(dir, ["status", "--porcelain", "-uall"]).split(/\r?\n/).filter(Boolean).sort();
+const stashes = (dir) => sh(dir, ["stash", "list", "--format=%H %gs"]).trim().split(/\r?\n/).filter(Boolean);
+
+for (const kind of KINDS) {
+  test(`writeSwitch() keep, ${kind}: edits that do not collide come along, the rest is blocked`, async () => {
+    const { dir, repo, plan, remoteTopic } = await switchTo(kind);
+    write(dir, "main.txt", "collides\n");
+    const blocked = await writeSwitch(repo, await plan("keep"));
+    assert.equal(blocked.code, "blocked", blocked.message);
+    assert.equal(branchOf(dir), "main");
+    assert.equal(read(dir, "main.txt"), "collides\n", "nothing changed");
+    sh(dir, ["checkout", "--", "main.txt"]);
+    write(dir, "shared.txt", "carried\n");
+    const ok = await writeSwitch(repo, await plan("keep"));
+    assert.equal(ok.code, "ok", ok.message);
+    assert.equal(branchOf(dir), "topic");
+    assert.equal(headOf(dir), remoteTopic);
+    assert.equal(read(dir, "shared.txt"), "carried\n");
+  });
+
+  test(`writeSwitch() stash, ${kind}: a clean reapply restores everything and drops the stash`, async () => {
+    const { dir, repo, plan } = await switchTo(kind);
+    write(dir, "new.txt", "staged\n");
+    sh(dir, ["add", "new.txt"]);
+    write(dir, "shared.txt", "unstaged\n");
+    write(dir, "loose.txt", "untracked\n");
+    const ok = await writeSwitch(repo, await plan("stash"));
+    assert.equal(ok.code, "ok", ok.message);
+    assert.equal(branchOf(dir), "topic");
+    assert.deepEqual(porcelain(dir), ["?? loose.txt", "A  new.txt", " M shared.txt"].sort());
+    assert.deepEqual(stashes(dir), [], "the stash was dropped");
+    assert.equal(ok.stash, undefined);
+  });
+
+  test(`writeSwitch() stash, ${kind}: a clean tree creates no stash`, async () => {
+    const { dir, repo, plan } = await switchTo(kind);
+    const ok = await writeSwitch(repo, await plan("stash"));
+    assert.equal(ok.code, "ok", ok.message);
+    assert.equal(branchOf(dir), "topic");
+    assert.equal(trySh(dir, ["rev-parse", "--verify", "-q", "refs/stash"]), null);
+  });
+
+  test(`writeSwitch() stash, ${kind}: a conflicting reapply keeps the stash`, async () => {
+    const { dir, repo, plan } = await switchTo(kind);
+    write(dir, "main.txt", "mine\n");
+    write(dir, "loose.txt", "untracked\n");
+    const result = await writeSwitch(repo, await plan("stash"));
+    assert.equal(result.code, "conflict", result.message);
+    assert.equal(branchOf(dir), "topic");
+    const kept = stashes(dir);
+    assert.equal(kept.length, 1);
+    assert.equal(result.stash.oid, kept[0].split(" ")[0]);
+    assert.match(result.stash.name, /Gitstave: checkout topic/);
+    assert.ok(result.changes.conflictCount > 0);
+  });
+
+  test(`writeSwitch() stash, ${kind}: a failed switch keeps the stash`, async () => {
+    const { dir, repo, plan } = await switchTo(kind);
+    write(dir, "shared.txt", "kept\n");
+    const lock = join(dir, ".git", "index.lock");
+    const result = await writeSwitch(repo, await plan("stash"), () => {
+      // Once the stash is saved, a lock left by someone else makes the
+      // switch fail.
+      if (trySh(dir, ["rev-parse", "--verify", "-q", "refs/stash"]) && !existsSync(lock)) writeFileSync(lock, "");
+      return true;
+    });
+    rmSync(lock, { force: true });
+    assert.equal(result.code, "git-error", result.message);
+    assert.match(result.message, /Local changes are in the stash/);
+    assert.equal(branchOf(dir), "main");
+    assert.equal(stashes(dir).length, 1);
+    assert.equal(result.stash.oid, stashes(dir)[0].split(" ")[0]);
+  });
+
+  test(`writeSwitch() stash, ${kind}: a stash pushed meanwhile by someone else is never dropped`, async () => {
+    const { dir, repo, plan } = await switchTo(kind);
+    write(dir, "shared.txt", "theirs\n");
+    const foreign = sh(dir, ["stash", "create"]).trim();
+    sh(dir, ["checkout", "--", "shared.txt"]);
+    write(dir, "shared.txt", "mine\n");
+    let stored = false;
+    const ok = await writeSwitch(repo, await plan("stash"), () => {
+      if (!stored && branchOf(dir) === "topic") {
+        stored = true;
+        sh(dir, ["stash", "store", "-m", "someone else", foreign]);
+      }
+      return true;
+    });
+    assert.ok(stored);
+    assert.equal(ok.code, "ok", ok.message);
+    assert.equal(read(dir, "shared.txt"), "mine\n");
+    assert.deepEqual(stashes(dir), [`${foreign} someone else`]);
+  });
+
+  test(`writeSwitch() stash, ${kind}: a refused index part falls back to a plain apply and keeps the stash`, async () => {
+    const { dir, repo, plan } = await switchTo(kind);
+    // The target changes line 2 of lines.txt and the staged edit line 5:
+    // the merge is clean, but the staged patch's context no longer matches.
+    const lines = (n, line) => Array.from({ length: 10 }, (_, i) => (i + 1 === n ? line : String(i + 1))).join("\n") + "\n";
+    sh(dir, ["checkout", "-q", "--detach", kind === "local" ? "topic" : "origin/topic"]);
+    const target = commit(dir, "lines on topic", { day: 5, files: { "lines.txt": lines(2, "TWO") } });
+    sh(dir, ["update-ref", kind === "local" ? "refs/heads/topic" : "refs/remotes/origin/topic", target]);
+    sh(dir, ["checkout", "-q", "main"]);
+    commit(dir, "lines on main", { day: 5, files: { "lines.txt": lines(0, "") } });
+    write(dir, "lines.txt", lines(5, "FIVE"));
+    sh(dir, ["add", "lines.txt"]);
+    write(dir, "loose.txt", "untracked\n");
+    const ok = await writeSwitch(repo, await plan("stash", { targetSha: target }));
+    assert.equal(ok.code, "ok", ok.message);
+    assert.match(ok.message, /without their staged state/);
+    assert.equal(branchOf(dir), "topic");
+    assert.equal(read(dir, "lines.txt"), lines(5, "FIVE").replace("\n2\n", "\nTWO\n"));
+    assert.deepEqual(porcelain(dir), ["?? loose.txt", " M lines.txt"].sort());
+    const kept = stashes(dir);
+    assert.equal(kept.length, 1, "the stash keeps the staged state");
+    assert.equal(ok.stash.oid, kept[0].split(" ")[0]);
+  });
+
+  test(`writeSwitch() discard, ${kind}: tracked changes and reviewed untracked files go, ignored files stay`, async () => {
+    const { dir, repo, plan, remoteTopic } = await switchTo(kind);
+    writeFileSync(join(dir, ".git", "info", "exclude"), "*.log\n");
+    write(dir, "kept.log", "ignored\n");
+    write(dir, "new.txt", "staged\n");
+    sh(dir, ["add", "new.txt"]);
+    write(dir, "main.txt", "collides\n");
+    write(dir, "deep/loose.txt", "untracked\n");
+    const reviewed = await plan("discard");
+    write(dir, "later.txt", "after the review\n");
+    const ok = await writeSwitch(repo, reviewed);
+    assert.equal(ok.code, "ok", ok.message);
+    assert.equal(branchOf(dir), "topic");
+    assert.equal(headOf(dir), remoteTopic);
+    assert.deepEqual(porcelain(dir), ["?? later.txt"], "only the file nobody reviewed is left");
+    assert.equal(read(dir, "kept.log"), "ignored\n");
+    assert.ok(!exists(dir, "deep/loose.txt") && !exists(dir, "new.txt"));
+  });
+
+  test(`writeSwitch() discard, ${kind}: an untracked file in the way after the review blocks`, async () => {
+    const { dir, repo, plan } = await switchTo(kind);
+    write(dir, "loose.txt", "untracked\n");
+    const reviewed = await plan("discard");
+    write(dir, "topic.txt", "in the way\n");
+    const blocked = await writeSwitch(repo, reviewed);
+    assert.equal(blocked.code, "blocked", blocked.message);
+    assert.match(blocked.message, /already deleted/);
+    assert.equal(branchOf(dir), "main");
+    assert.equal(read(dir, "topic.txt"), "in the way\n");
+    assert.ok(!exists(dir, "loose.txt"));
+    if (kind === "tracking") assert.equal(trySh(dir, ["rev-parse", "--verify", "-q", "refs/heads/topic"]), null);
+  });
+
+  test(`writeSwitch() discard, ${kind}: a nested repository stays`, async () => {
+    const { dir, repo, plan } = await switchTo(kind);
+    const nested = join(dir, "nested");
+    initRepo(nested);
+    commit(nested, "inner", { files: { "inner.txt": "inner\n" } });
+    write(dir, "main.txt", "collides\n");
+    const ok = await writeSwitch(repo, await plan("discard"));
+    assert.equal(ok.code, "ok", ok.message);
+    assert.equal(branchOf(dir), "topic");
+    assert.ok(exists(dir, "nested/.git") && exists(dir, "nested/inner.txt"));
+  });
+
+  test(`writeSwitch() discard, ${kind}: refuses hidden edits, stale reviews and a moved target`, async () => {
+    const { dir, repo, plan, ahead } = await switchTo(kind);
+    write(dir, "loose.txt", "untracked\n");
+    sh(dir, ["update-index", "--assume-unchanged", "shared.txt"]);
+    write(dir, "shared.txt", "hidden\n");
+    const hidden = await writeSwitch(repo, await plan("discard"));
+    assert.equal(hidden.code, "stale", hidden.message);
+    assert.match(hidden.message, /Discarding/);
+    sh(dir, ["update-index", "--no-assume-unchanged", "shared.txt"]);
+    sh(dir, ["checkout", "--", "shared.txt"]);
+
+    const reviewed = await plan("discard");
+    write(dir, "main.txt", "edited after the review\n");
+    const stale = await writeSwitch(repo, reviewed);
+    assert.equal(stale.code, "stale", stale.message);
+    assert.equal(read(dir, "main.txt"), "edited after the review\n");
+    sh(dir, ["checkout", "--", "main.txt"]);
+
+    const before = await plan("discard");
+    if (kind === "local") sh(dir, ["update-ref", "refs/heads/topic", ahead]);
+    else sh(dir, ["update-ref", "refs/remotes/origin/topic", ahead]);
+    const moved = await writeSwitch(repo, before);
+    assert.equal(moved.code, "stale", moved.message);
+    assert.equal(branchOf(dir), "main");
+    assert.equal(read(dir, "loose.txt"), "untracked\n", "nothing was deleted");
+  });
+}
+
+// ---- writeSwitch detach --------------------------------------------------------
+
+// A detached checkout of topic's tip, whose main.txt differs from main's.
+async function detachTo() {
+  const fixture = await fresh();
+  const { dir, remoteTopic } = fixture;
+  const plan = async (local, extra = {}) => ({
+    mode: "detach", targetSha: remoteTopic, local, head: headOf(dir), branch: branchOf(dir),
+    review: (await readChanges(fixture.repo)).review, ...extra,
+  });
+  return { ...fixture, plan };
+}
+const detachedAt = (dir) => trySh(dir, ["symbolic-ref", "-q", "HEAD"]) === null;
+
+test("writeSwitch() detach, keep: edits that do not collide come along, the rest is blocked", async () => {
+  const { dir, repo, plan, remoteTopic, ahead } = await detachTo();
+  write(dir, "main.txt", "collides\n");
+  const blocked = await writeSwitch(repo, await plan("keep"));
+  assert.equal(blocked.code, "blocked", blocked.message);
+  assert.equal(branchOf(dir), "main");
+  assert.equal(headOf(dir), ahead);
+  sh(dir, ["checkout", "--", "main.txt"]);
+  write(dir, "shared.txt", "carried\n");
+  const ok = await writeSwitch(repo, await plan("keep"));
+  assert.equal(ok.code, "ok", ok.message);
+  assert.ok(detachedAt(dir), "HEAD is detached");
+  assert.equal(headOf(dir), remoteTopic);
+  assert.equal(read(dir, "shared.txt"), "carried\n");
+  assert.equal(ok.changes.branch ?? null, null);
+});
+
+test("writeSwitch() detach, stash: a clean reapply drops the stash, a conflict keeps it", async () => {
+  {
+    const { dir, repo, plan, remoteTopic } = await detachTo();
+    write(dir, "shared.txt", "unstaged\n");
+    write(dir, "loose.txt", "untracked\n");
+    const ok = await writeSwitch(repo, await plan("stash"));
+    assert.equal(ok.code, "ok", ok.message);
+    assert.ok(detachedAt(dir));
+    assert.equal(headOf(dir), remoteTopic);
+    assert.deepEqual(porcelain(dir), ["?? loose.txt", " M shared.txt"].sort());
+    assert.deepEqual(stashes(dir), [], "the stash was dropped");
+  }
+  {
+    const { dir, repo, plan, remoteTopic } = await detachTo();
+    write(dir, "main.txt", "mine\n");
+    // The stash names the commit by Git's own short id, as History does.
+    sh(dir, ["config", "core.abbrev", "10"]);
+    const result = await writeSwitch(repo, await plan("stash"));
+    assert.equal(result.code, "conflict", result.message);
+    assert.ok(detachedAt(dir));
+    assert.equal(headOf(dir), remoteTopic);
+    const kept = stashes(dir);
+    assert.equal(kept.length, 1);
+    assert.equal(result.stash.oid, kept[0].split(" ")[0]);
+    assert.match(result.stash.name, new RegExp(`Gitstave: checkout ${remoteTopic.slice(0, 10)}\\)`));
+    assert.match(result.message, new RegExp(`Switched to ${remoteTopic.slice(0, 10)}\\.`));
+  }
+});
+
+test("writeSwitch() detach, discard: tracked and reviewed untracked changes are gone", async () => {
+  const { dir, repo, plan, remoteTopic } = await detachTo();
+  write(dir, "main.txt", "collides\n");
+  write(dir, "new.txt", "staged\n");
+  sh(dir, ["add", "new.txt"]);
+  write(dir, "loose.txt", "untracked\n");
+  const ok = await writeSwitch(repo, await plan("discard"));
+  assert.equal(ok.code, "ok", ok.message);
+  assert.ok(detachedAt(dir));
+  assert.equal(headOf(dir), remoteTopic);
+  assert.deepEqual(porcelain(dir), []);
+  assert.equal(exists(dir, "loose.txt"), false);
+  assert.equal(exists(dir, "new.txt"), false);
+});
+
+test("writeSwitch() detach refuses a target that is not a full commit id", async () => {
+  const { dir, repo, plan, remoteTopic, ahead } = await detachTo();
+  const short = await writeSwitch(repo, await plan("keep", { targetSha: remoteTopic.slice(0, 12) }));
+  assert.equal(short.code, "invalid");
+  const blob = sh(dir, ["rev-parse", "HEAD:main.txt"]).trim();
+  const notCommit = await writeSwitch(repo, await plan("keep", { targetSha: blob }));
+  assert.equal(notCommit.code, "invalid");
+  const missing = await writeSwitch(repo, await plan("keep", { targetSha: "1".repeat(40) }));
+  assert.equal(missing.code, "invalid");
+  assert.equal(branchOf(dir), "main");
+  assert.equal(headOf(dir), ahead);
+});
+
+test("writeSwitch() detach refuses a moved HEAD as stale", async () => {
+  const { dir, repo, plan, featureTip } = await detachTo();
+  const stale = await writeSwitch(repo, await plan("keep", { head: featureTip }));
+  assert.equal(stale.code, "stale");
+  assert.equal(branchOf(dir), "main");
+});
+
+test("writeSwitch() detach passes the hook timeout and reports a cut-off checkout that landed", async () => {
+  const { dir, repo, plan, remoteTopic } = await detachTo();
+  const planned = await plan("keep");
+  slowHook(dir, ".git/hooks/post-checkout", 5);
+  globalThis.__gcExecCalls = [];
+  globalThis.__gcExecTimeoutCap = 2_000;
+  try {
+    const result = await writeSwitch(repo, planned);
+    const call = globalThis.__gcExecCalls.find((c) => c.args.includes("switch"));
+    assert.equal(call?.options?.timeout, 600_000);
+    assert.ok(call.args.includes("--detach"));
+    assert.equal(result.code, "ok", result.message);
+    assert.equal(headOf(dir), remoteTopic);
     await waitHook(3000);
   } finally {
     globalThis.__gcExecCalls = null;

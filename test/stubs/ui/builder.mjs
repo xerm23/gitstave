@@ -29,6 +29,7 @@ export class El {
   set(k, v) { this.attrs[k] = v; return this.self(); }
   disabled(value) { return this.set("disabled", value); }
   checked(value) { return this.set("checked", value); }
+  axis(value) { return this.set("axis", value); }
   id(value) { return this.set("id", value); }
   top(value) { return this.set("top", value); }
   left(value) { return this.set("left", value); }
@@ -195,6 +196,15 @@ export const Checkbox = {
   new: (id) => make("checkbox").id(id),
 };
 
+// The host's unstyled Radio and RadioGroup: the view draws the dot and lays
+// the group out; `axis` is only announced.
+export const Radio = {
+  new: (id) => make("radio").id(id),
+};
+export const RadioGroup = {
+  new: (id) => make("radio_group").id(id),
+};
+
 export class VirtualListScrollHandle {
   constructor() { this.calls = []; this.pos = { x: 0, y: 0 }; this.contentH = 0; this.viewH = 0; }
   static new() { return new VirtualListScrollHandle(); }
@@ -217,5 +227,5 @@ export const Text = (s) => make("text").set("text", s);
 
 export default {
   div, h_flex, v_flex, svg, img, PathBuilder, Scrollbar, v_virtual_list, TextView, View,
-  InputState, TextareaState, VirtualListScrollHandle, Input, Textarea, Checkbox, canvas, image,
+  InputState, TextareaState, VirtualListScrollHandle, Input, Textarea, Checkbox, Radio, RadioGroup, canvas, image,
 };
