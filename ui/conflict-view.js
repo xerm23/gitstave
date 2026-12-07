@@ -1,5 +1,5 @@
 import { div, image, svg } from "gpui-kit";
-import { h_flex, v_flex, v_virtual_list, Scrollbar } from "gpui-base";
+import { h_flex, v_flex, v_virtual_list, Popover, Radio, RadioGroup, Scrollbar } from "gpui-base";
 import { actionButton, dialogCard } from "./chrome.js";
 import { diffText } from "./diff-chrome.js";
 import { syntaxColors } from "./syntax.js";
@@ -11,52 +11,97 @@ const header = (label, t) => div().font_semibold().text_color(t.foreground).chil
 function dialog(id, child, t, app) {
   return v_flex().id(`gc-conflict-${id}`).absolute().inset_0().items_center().justify_center().bg(`${t.background}e6`)
     .on_mouse_down("left", (_e, cx) => { app.handle.focus(); cx.stop_propagation(); })
-    .child(dialogCard(`gc-conflict-${id}-card`, t, { w: 400, height: app.height, width: app.width, p: 14, gap: 9 }, (card) => card.children(child)));
+    .child(dialogCard(`gc-conflict-${id}-card`, t, { w: 440, height: app.height, width: app.width, p: 14, gap: 9 }, (card) => card.children(child)));
 }
 
+// The agent to hand the conflicts to, on the right of its option. The list
+// floats in a host `Popover` above the window, so opening it leaves the
+// card's size alone; the popover owns the press, the press outside and Escape.
 function agentPicker(app, prompt, t) {
   const job = app.agentJob, catalog = job.catalog;
-  if (!catalog || catalog.loading) return note("Checking for installed agents…", t);
-  if (catalog.error) return h_flex().gap(6).items_center().flex_wrap()
-    .child(note(`Could not check for agents. ${catalog.error}`, t))
-    .child(button("agents-retry", "Retry", (cx) => job.loadAgents(prompt, cx), t));
-  if (!catalog.options.length) return note("No installed agents found.", t);
-  const label = (agent, suffix = "") => h_flex().gap(5).items_center()
-    .when(Boolean(agent.icon), (e) => e.child((agent.tint ? svg(agent.icon) : image(agent.icon)).size(12).flex_none()))
-    .child(agent.name + suffix);
-  return v_flex().gap(4)
-    .child(button("agents", label(catalog.selected, " ▾"), (cx) => {
-      prompt.agentMenu = !prompt.agentMenu;
-      cx.notify();
-    }, t))
-    // As tall as the agents it lists, up to 180: an `overflow_y_scrollbar`
-    // area would fill all 180 whatever it holds.
-    .when(Boolean(prompt.agentMenu), (e) => e.child(v_flex().relative().flex_none().max_h(180)
-      .child(v_flex().id("gc-conflict-agent-list").max_h(180).overflow_y_scroll().gap(3)
-        .children(catalog.options.map((agent, i) => button(`agent-${i}`, label(agent),
-          (cx) => job.pick(agent, prompt, cx), t, { active: catalog.selected === agent }))))
-      .child(Scrollbar.vertical("gc-conflict-agent-list").absolute().inset_0())));
+  if (!catalog || catalog.loading) return note("Checking agents\u2026", t);
+  // The error itself is the row's second line.
+  if (catalog.error) return button("agents-retry", "Retry", (cx) => job.loadAgents(prompt, cx), t);
+  if (!catalog.options.length) return note("None installed", t);
+  const icon = (agent) => (agent.tint ? svg(agent.icon) : image(agent.icon)).size(12).flex_none();
+  const trigger = h_flex().id("gc-conflict-agents").h(24).px(8).gap(6).items_center().flex_none().max_w(180)
+    .rounded(5).border_1().border_color(prompt.agentMenu ? t.accent : t.border).bg(t.input)
+    .text_size(11).text_color(t.foreground).cursor_pointer().hover((h) => h.bg(t.hover))
+    .when(Boolean(catalog.selected.icon), (e) => e.child(icon(catalog.selected)))
+    .child(div().min_w(0).truncate().child(catalog.selected.name))
+    .child(div().flex_none().text_size(8).text_color(t.muted).child("\u25be"));
+  // As tall as the agents it lists, up to 220: an `overflow_y_scrollbar`
+  // area would fill all 220 whatever it holds.
+  const list = v_flex().relative().mt(4).w(220).max_h(220).rounded(7).overflow_hidden()
+    .border_1().border_color(t.border).bg(t.popover)
+    .child(v_flex().id("gc-conflict-agent-list").w_full().max_h(218).overflow_y_scroll().p(4).gap(1)
+      .children(catalog.options.map((agent, i) => {
+        const picked = catalog.selected === agent;
+        return h_flex().id(`gc-conflict-agent-${i}`).h(26).flex_none().px(8).gap(7).items_center().rounded(5)
+          .cursor_pointer().text_size(11).bg(picked ? t.selected : t.popover).hover((h) => h.bg(t.hover))
+          .on_click((_e, cx) => job.pick(agent, prompt, cx))
+          .child(div().w(10).flex_none().text_color(t.accent).child(picked ? "\u2713" : ""))
+          .when(Boolean(agent.icon), (e) => e.child(icon(agent)))
+          .child(div().min_w(0).flex_1().truncate().text_color(t.foreground).child(agent.name));
+      })))
+    .child(Scrollbar.vertical("gc-conflict-agent-list").absolute().inset_0());
+  return Popover.new("gc-conflict-agent-popover").anchor("top_right")
+    .open(Boolean(prompt.agentMenu))
+    .on_open_change((open, cx) => { prompt.agentMenu = open; cx.notify(); })
+    .trigger(trigger)
+    .when(Boolean(prompt.agentMenu), (e) => e.content(list));
+}
+
+// One choice of the prompt: a radio dot, its label and a line under it, in a
+// row whose border lights up while it is the choice. `extra` sits on the
+// right, outside the radio, so a press on it does not pick the row.
+function choiceRow(id, { label, detail, checked, disabled, pick, extra }, t) {
+  const radio = Radio.new(`gc-conflict-${id}`).checked(checked).disabled(disabled)
+    .on_change((value, cx) => { if (value) pick(cx); })
+    .flex().flex_row().flex_1().min_w(0).gap(9).items_start().py(9).pl(10)
+    .when(!disabled, (e) => e.cursor_pointer())
+    .when(disabled, (e) => e.opacity(0.45))
+    .child(div().mt(2).w(14).h(14).flex_none().rounded(7).border_1().flex().items_center().justify_center()
+      .border_color(checked ? t.accent : t.border).bg(t.input)
+      .when(checked, (e) => e.child(div().w(6).h(6).rounded(3).bg(t.accent))))
+    .child(v_flex().min_w(0).flex_1().gap(2)
+      .child(div().text_size(12).text_color(t.foreground).child(label))
+      .child(div().text_size(10.5).text_color(t.muted).child(detail)));
+  return h_flex().id(`gc-conflict-${id}-row`).w_full().items_center().gap(8).pr(10).rounded(6).border_1()
+    .border_color(checked ? t.accent : t.border).bg(checked ? t.selected : t.surface)
+    .when(!disabled && !checked, (e) => e.hover((h) => h.bg(t.hover)))
+    .child(radio)
+    .when(Boolean(extra), (e) => e.child(extra));
 }
 
 export function conflictPrompt(app, t) {
   const workspace = app.conflict, { prompt } = workspace, op = prompt.operation;
-  const agentEnabled = Boolean(app.agentJob.catalog?.selected);
-  const choose = (choice, label, disabled) => button(choice, label, (cx) => {
+  const catalog = app.agentJob.catalog, agentEnabled = Boolean(catalog?.selected);
+  const pick = (choice) => (cx) => {
     prompt.choice = choice;
     prompt.choiceTouched = true;
     cx.notify();
-  }, t, { active: prompt.choice === choice, disabled });
+  };
   const name = op?.name === "am" ? "Git am" : op?.name ?? "";
+  const files = `${prompt.count} file${prompt.count === 1 ? "" : "s"}`;
   return dialog("prompt", [
     header(op ? `${name.charAt(0).toUpperCase() + name.slice(1)} stopped on conflicts` : "Files need conflict resolution", t),
-    note(`${prompt.count} file${prompt.count === 1 ? " needs" : "s need"} a decision.`, t),
-    h_flex().gap(6).items_start().flex_wrap()
-      .child(choose("agent", "Let an agent resolve them", !agentEnabled))
-      .child(agentPicker(app, prompt, t)),
-    choose("manual", "Resolve them manually", false),
+    note(`${files} ${prompt.count === 1 ? "needs" : "need"} a decision. How do you want to resolve ${prompt.count === 1 ? "it" : "them"}?`, t),
+    RadioGroup.new("gc-conflict-choice").axis("vertical").flex().flex_col().gap(6)
+      .child(choiceRow("agent", {
+        label: "Let an agent resolve them",
+        detail: catalog?.error ? `Could not check for agents. ${catalog.error}` : "It works in a terminal; you review what it did.",
+        checked: prompt.choice === "agent", disabled: !agentEnabled, pick: pick("agent"),
+        extra: agentPicker(app, prompt, t),
+      }, t))
+      .child(choiceRow("manual", {
+        label: "Resolve them manually",
+        detail: "Pick sides conflict by conflict, or open a merge tool.",
+        checked: prompt.choice === "manual", disabled: false, pick: pick("manual"),
+      }, t)),
     ...(prompt.working ? [note(`${prompt.working} is working in this folder.`, t)] : []),
-    h_flex().gap(6).items_center().flex_wrap()
-      .when(Boolean(op && op.name !== "sequencer"), (e) => e.child(button("abort", `Abort ${name}…`, (cx) => workspace.choose("abort", cx), t)))
+    h_flex().gap(6).items_center().flex_wrap().pt(2)
+      .when(Boolean(op && op.name !== "sequencer"), (e) => e.child(button("abort", `Abort ${name}\u2026`, (cx) => workspace.choose("abort", cx), t)))
       .child(div().flex_1())
       .child(button("later", "Decide later", (cx) => workspace.choose("later", cx), t, { primary: Boolean(prompt.working) }))
       .child(button("start", "Start", (cx) => workspace.choose(prompt.choice, cx), t, {
@@ -222,7 +267,10 @@ export function conflictView(app, t, mono) {
             .when(side2 !== side3, (b) => b.child(run("keep", "Keep file", file.fileMode === "000000" ? overwrites : undefined)))
             .when(!(side2 && side3), (b) => b.child(run("delete", "Delete file", overwrites)))
             .when(Boolean(file.fileMode && file.fileMode !== "000000"), (b) => b.child(run("open", "Open")))
-            .when(Boolean(manual.mergeTool), (b) => b.child(run("tool", manual.mergeTool.kind === "code" ? "Merge in VS Code" : "Merge tool",
+            // Gitstave's own three-pane merge, for a text file with both sides.
+            .when(Boolean(side2 && side3 && /^100/.test(file.fileMode ?? "")), (b) => b.child(button("merge", "Merge\u2026",
+              (cx) => workspace.openMerge(cx), t, { glyph: "merge", disabled: blocked || !worktreeReviewed })))
+            .when(Boolean(manual.mergeTool), (b) => b.child(run("tool", manual.mergeTool.kind === "code" ? "VS Code" : "External tool",
               { disabled: blocked || !app.canLaunchTerminal() })))
             .child(run("mark", "Mark resolved", { primary: true })))
           .when(!remaining && !isStaged && !file?.undo, (e) => e.child(note("No staged differences for this file.", t))))

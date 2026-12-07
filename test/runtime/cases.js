@@ -418,6 +418,21 @@ export const cases = {
     agentJob(app, h, { state: "review", outcome: "markers", markers: Array.from({ length: 100 }, (_, i) => `file${i}.txt`) });
     Object.assign(app.changes, { conflicts: [], conflictCount: 0 });
   }, { narrow: true }),
+  // The merge tool's own copy: three panes over 3,000 lines, one conflict
+  // resolved and one open, with a line each side lost.
+  "Merge tool with three panes": overlay("renderMergeTool", "gm-rows", (app, _cx, h) => {
+    const lines = Array.from({ length: 3000 }, (_, i) => `const line${i} = ${i};\n`).join("");
+    const block = (a, b) => `<<<<<<< HEAD\n${a}\n=======\n${b}\n>>>>>>> topic\n`;
+    const original = "import a from 'a';\n" + block("let x = 1;", "let x = 2;") + "shared();\n" + block("one();", "two();") + lines;
+    const working = original.replace(block("let x = 1;", "let x = 2;"), "let x = 2;\n");
+    app.mergeMode = true;
+    const tool = app.mergeTool = new h.MergeTool(app, { owner: "case", repo: app.repo, sides: ["main", "topic"],
+      file: { path, stages: [], fileMode: "100644" } });
+    const built = h.buildMergeModel({ original, working, ours: "import a from 'a';\nlet x = 1;\nold();\nshared();\none();\n" + lines,
+      theirs: "import a from 'a';\nlet x = 2;\nshared();\ntwo();\n" + lines }, { maxBytes: 1 << 20, maxLines: 4000 });
+    Object.assign(tool, { loading: false, model: built.model, picks: built.picks, text: working, current: 1 });
+    tool.relayout();
+  }, { expect: ["gm-rows", "1/2 resolved", "Unresolved: pick a side above", "Incoming", "Conflict 2 of 2", "old();"] }),
   "Agent confirmation": overlay("agentConfirmation", "gc-agent-confirmation", (app) => {
     app.agentJob.ask = { action: "replace" };
   }),

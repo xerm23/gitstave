@@ -8,7 +8,8 @@ import { divergent, runGit, startOperation } from "./operation-fixtures.js";
 import { exec } from "./stubs/host.mjs";
 
 globalThis.__gcAppHome = temp("gitstave-conflict-patches-");
-const { conflictSideNames, mergeToolArgv, mergeToolChoice, readConflictDigest, readConflictPreview, readConflictText, readConflicts, startConflictPreview, writeConflict } = await import("../conflicts.js");
+const { conflictSideNames, MERGE_LIMITS, mergeToolArgv, mergeToolChoice, readConflictDigest, readConflictPreview, readConflictText, readConflicts, readMergeSources, startConflictPreview, writeConflict } = await import("../conflicts.js");
+const { buildMergeModel, resultText } = await import("../merge-model.js");
 const { parseConflictSlice } = await import("../conflict-blocks.js");
 const { enqueueGit, gitQueueKey, readChanges } = await import("../changes.js");
 const { resolveRepo } = await import("../git.js");
@@ -126,6 +127,36 @@ test("block patch preserves CRLF and an incomplete last line, keeps the index un
   assert.equal(result.code, "ok", result.message);
   assert.equal(readFileSync(join(dir, path), "utf8"), "prefix\r\nB\r\nA\r\ntail");
   assert.equal(output(dir, "ls-files", "-u", "-z"), entries);
+});
+
+test("the merge tool reads Git's conflict record and both sides in the file's line endings, and writes its whole result", async () => {
+  const fixture = divergent();
+  output(fixture.dir, "config", "core.autocrlf", "true");
+  startOperation(fixture, "merge");
+  const repo = await resolveRepo(fixture.dir);
+  const changes = await readChanges(repo);
+  const file = (await readConflicts(repo, changes, [])).find((entry) => entry.path === "one.txt");
+  const sources = await readMergeSources(repo, file);
+  assert.equal(sources.original, sources.text);
+  assert.equal(sources.text, "<<<<<<< HEAD\r\nmain\r\n=======\r\ntopic\r\n>>>>>>> topic\r\n");
+  assert.equal(sources.ours, "main\r\n");
+  assert.equal(sources.theirs, "topic\r\n");
+  const { model, picks } = buildMergeModel({ ...sources, working: sources.text }, MERGE_LIMITS);
+  assert.deepEqual(picks, [null]);
+  const result = resultText(model, ["ba"]);
+  const stages = output(fixture.dir, "ls-files", "-u", "--", "one.txt");
+  write(fixture.dir, "one.txt", sources.text + "edit\r\n");
+  assert.equal((await writeConflict(repo, changes.review, "one.txt", "merge", { text: sources.text, result })).code, "stale");
+  write(fixture.dir, "one.txt", sources.text);
+  const written = await writeConflict(repo, changes.review, "one.txt", "merge", { text: sources.text, result });
+  assert.equal(written.code, "ok", written.message);
+  assert.equal(readFileSync(join(fixture.dir, "one.txt"), "utf8"), "topic\r\nmain\r\n");
+  assert.equal(output(fixture.dir, "ls-files", "-u", "--", "one.txt"), stages);
+  // Without Git's record the sides still come from the index stages.
+  output(fixture.dir, "update-ref", "-d", "AUTO_MERGE");
+  const later = await readMergeSources(repo, file);
+  assert.equal(later.original, null);
+  assert.equal(later.ours, "main\r\n");
 });
 
 test("a block can leave an empty working file without deleting it or altering its stages", async () => {

@@ -130,6 +130,29 @@ export async function readConflictDigest(repo, file) {
   return (await worktreeState(repo, [file.path]))[file.path];
 }
 
+/** What the merge tool is built from, in working-tree form (checkout
+ *  filters applied, so line endings match the file): Git's conflict file
+ *  from AUTO_MERGE, null when Git did not record one, and the two sides
+ *  (stages 2 and 3). `text` and `digest` are the working file's, as
+ *  `readConflictPreview` gives them. */
+export async function readMergeSources(repo, file) {
+  const snapshot = await readConflictPreview(repo, file);
+  if (!snapshot || typeof snapshot.text !== "string") return null;
+  const stage = (n) => file.stages.find((entry) => entry.stage === n)?.id;
+  const blob = async (args) => {
+    const res = await git(repo.root, [...READ, "cat-file", "--filters", ...args]).catch(() => null);
+    return res?.code === 0 && res.stdout.length <= MAX_DIFF_BYTES ? res.stdout : null;
+  };
+  const [original, ours, theirs] = await Promise.all([
+    blob([`AUTO_MERGE:${file.path}`]),
+    stage(2) ? blob([`--path=${file.path}`, stage(2)]) : null,
+    stage(3) ? blob([`--path=${file.path}`, stage(3)]) : null,
+  ]);
+  return { ...snapshot, original, ours, theirs };
+}
+
+export const MERGE_LIMITS = { maxBytes: MAX_DIFF_BYTES, maxLines: MAX_DIFF_LINES };
+
 export function startConflictPreview(text) {
   return startConflictParse(text, { maxBytes: MAX_DIFF_BYTES, maxLines: MAX_DIFF_LINES });
 }
@@ -205,7 +228,8 @@ async function conflictMarkers(repo, path) {
  *  Whole-file replacements require the preview digest, and ask before
  *  overwriting content that differs from Git's generated file. Undo always
  *  asks, and takes the digest its confirmation was about.
- *  A block write changes the worktree alone and refuses a changed worktree file.
+ *  A block or merge write changes the worktree alone and refuses a changed
+ *  worktree file.
  *  For Merge tool, the queue covers review and terminal launch only.
  */
 export function writeConflict(repo, reviewed, path, action, options, isCurrent) {
@@ -214,7 +238,7 @@ export function writeConflict(repo, reviewed, path, action, options, isCurrent) 
   return enqueueGit(gitQueueKey(repo), async () => {
     const stale = (changes, reason) => result("stale", reason ?? "The conflict changed. Review the file again.", changes);
     if (!current()) return stale(null);
-    if (!safePath(path) || !reviewed || !["side2", "side3", "keep", "delete", "mark", "undo", "block", "tool"].includes(action)) {
+    if (!safePath(path) || !reviewed || !["side2", "side3", "keep", "delete", "mark", "undo", "block", "merge", "tool"].includes(action)) {
       return result("invalid", "Select a reviewed conflict and action.", null);
     }
     const before = await readChanges(repo).catch(() => null);
@@ -282,6 +306,12 @@ export function writeConflict(repo, reviewed, path, action, options, isCurrent) 
         const { block, choice } = options;
         const next = block && replaceConflictBlock(text, block, choice);
         if (typeof next !== "string" || !await applyBlock(repo, path, text, next, current)) return stale(before);
+      } else if (action === "merge") {
+        // The merge tool's whole result, over the text it was built from.
+        await checkPath();
+        const text = await readConflictText(repo, file);
+        if (text === null || text !== options?.text || typeof options.result !== "string") return stale(before);
+        if (options.result !== text && !await applyBlock(repo, path, text, options.result, current)) return stale(before);
       } else if (action === "tool") {
         if (typeof options?.openTool !== "function") return result("invalid", "A Herdr terminal is needed to open Merge tool.", before);
         await checkPath();

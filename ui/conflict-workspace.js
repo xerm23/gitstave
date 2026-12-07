@@ -1,7 +1,7 @@
 // Owns the prompt and workspace for the current worktree. The shared record
 // is claimed in one script turn, before painting the prompt in its owner.
 import { VirtualListScrollHandle } from "gpui-base";
-import { panes, run, shared, setShared } from "herdr";
+import { openOverlay, panes, run, shared, setShared } from "herdr";
 import { changeDiff } from "../changes.js";
 import { readConflicts, conflictSideNames, mergeToolChoice, readConflictDigest, readConflictPreview, startConflictPreview, writeConflict } from "../conflicts.js";
 import { parseConflictSlice } from "../conflict-blocks.js";
@@ -13,6 +13,9 @@ import { keyboardHere, tabShowing } from "./showing.js";
 import { languageOf, tokenizeLine } from "./syntax.js";
 
 const promptKey = "gitstave.prompted";
+/** Where a merge tool copy leaves its command for the workspace that opened
+ *  it; the reply goes under the same key plus ".reply". */
+export const mergeCommandKey = (token) => `gitstave.merge.${token}`;
 export const conflictLockReason = "Finish resolving conflicts in Changes.";
 const READ_LIMIT_MS = 180_000;
 const nextTurn = (cx) => new Promise((resolve) => cx.timer.after(1, resolve));
@@ -504,14 +507,17 @@ export class ConflictWorkspace {
     return [sides?.[0] ?? "Current branch", preview?.incoming ?? sides?.[1] ?? "Incoming changes"];
   }
 
+  // `checked.done`, when given, hears how the write ended, a refusal before
+  // it started included, and takes the place of the marker confirmation.
   run(action, cx, options, checked) {
     const { app, manual } = this;
     const file = checked?.file ?? this.selectedFile();
-    if (!manual || !file || file.submodule || app.writing || app.branches.locked() || app.agentJob.locked() || app.syncSpace(cx)) return;
+    const refuse = () => checked?.done?.({ ok: false, code: "busy", message: "Gitstave is busy or locked. Try again." });
+    if (!manual || !file || file.submodule || app.writing || app.branches.locked() || app.agentJob.locked() || app.syncSpace(cx)) return refuse();
     if (action === "block" && (options?.path !== file.path || options.text !== manual.preview?.text)) return;
     const { repo, gen } = app, root = repo.root;
     const review = checked?.review ?? manual.review;
-    if (!review) return;
+    if (!review) return refuse();
     if (!checked && (action === "side2" || action === "side3" || action === "delete" ||
       (action === "keep" && file.fileMode === "000000"))) {
       if (manual.preview?.path !== file.path || !("digest" in manual.preview)) return;
@@ -558,8 +564,11 @@ export class ConflictWorkspace {
       catch (error) { result = { message: String(error?.message ?? error) }; }
       app.pendingWrites = Math.max(0, app.pendingWrites - 1);
       app.writing = app.pendingWrites > 0;
+      checked?.done?.(current() ? result : { ok: false, code: "stale", message: "The conflict workspace changed before the write." });
       if (!current()) { cx.notify(); return; }
-      if (result.code === "markers" || result.code === "overwrite") {
+      if (checked?.done && result.code === "markers") {
+        if (result.changes) app.applyConflictResult(result.changes, cx);
+      } else if (result.code === "markers" || result.code === "overwrite") {
         this.ask = { action, review: result.changes.review, file, confirmed: result.digest };
         if (keyboardHere(app)) app.handle.focus();
       } else if (action !== "tool" || !result.ok) {
@@ -569,6 +578,56 @@ export class ConflictWorkspace {
       }
       cx.notify();
     });
+  }
+
+  // The merge tool is a copy of this mod in a Herdr dialog, the size of the
+  // Ctrl+Shift+G overlay. It reads Git itself and sends each write here,
+  // where it runs on the Changes queue like the toolbar's, for the file and
+  // workspace it was opened over.
+  openMerge(cx) {
+    const { app, manual } = this, file = this.selectedFile();
+    if (!manual || !file || file.resolved || file.submodule || !app.validated || this.outdated()) return;
+    const token = `gcmerge-${app.gen}-${Math.random().toString(36).slice(2, 8)}`;
+    if (this.mergeOwner) setShared(mergeCommandKey(this.mergeOwner.token), null);
+    this.mergeOwner = { token, gen: app.gen, root: app.repo.root, key: this.key(), path: file.path };
+    const op = manual.changes?.operation;
+    openOverlay({
+      mod: "gitstave", kind: "dialog", width: 0.92, height: 0.9,
+      props: {
+        mode: "merge",
+        merge: {
+          owner: token, repo: { ...app.repo }, sides: this.sideNames(), operation: op?.name ?? null,
+          file: { path: file.path, stages: file.stages, fileMode: file.fileMode, resolved: false, submodule: false },
+        },
+      },
+    });
+    cx.notify();
+  }
+
+  // A command from the merge tool: checked against the workspace it was
+  // opened over, run, and answered. Every command gets a reply.
+  receiveMerge(cx) {
+    const owner = this.mergeOwner;
+    if (!owner) return;
+    const key = mergeCommandKey(owner.token), command = shared(key);
+    if (!command || typeof command !== "object") return;
+    setShared(key, null);
+    const reply = (result) => setShared(`${key}.reply`, {
+      id: command.id, ok: Boolean(result.ok), code: result.code ?? null, message: result.message ?? "",
+    });
+    const { app, manual } = this, file = manual?.files?.get(command.path);
+    if (!manual || !app.current(owner.gen, owner.root) || this.key() !== owner.key || command.path !== owner.path
+      || !file || file.resolved || file.submodule) {
+      return reply({ code: "stale", message: "The conflict workspace moved on. Open the merge tool again." });
+    }
+    const checked = { file, review: manual.review, done: reply };
+    if (command.action === "merge" && typeof command.text === "string" && typeof command.result === "string") {
+      this.run("merge", cx, { text: command.text, result: command.result }, checked);
+    } else if (command.action === "mark") {
+      this.run("mark", cx, undefined, checked);
+    } else {
+      reply({ code: "invalid", message: "Unknown merge tool command." });
+    }
   }
 
   confirm(yes, cx) {

@@ -77,6 +77,10 @@ export class El {
   // A slot of a Popup or Popover. The host paints it in a layer of its own;
   // here it is recorded and kept as a child, so a test finds what it holds.
   content(element) { this.attrs.content = element; return this.child(element); }
+  // A Popover's trigger slot, its controlled open state and the change it reports.
+  trigger(element) { this.attrs.trigger = element; return this.child(element); }
+  open(value) { return this.set("open", value); }
+  on_open_change(fn) { return this.set("on_open_change", fn); }
 }
 
 const make = (tag) => new El(tag);
@@ -211,6 +215,10 @@ export const RadioGroup = {
 
 // The host's bare anchored surface: the trigger is drawn in place, and the
 // content slot floats beside it while it is filled.
+// The host's controlled anchored surface: trigger and content are slots.
+export const Popover = {
+  new: (id) => make("popover").id(id),
+};
 export const Popup = {
   new: (id, trigger) => make("popup").id(id).set("trigger", trigger).child(trigger),
 };
@@ -237,5 +245,5 @@ export const Text = (s) => make("text").set("text", s);
 
 export default {
   div, h_flex, v_flex, svg, img, PathBuilder, Scrollbar, v_virtual_list, TextView, View,
-  InputState, TextareaState, VirtualListScrollHandle, Input, Textarea, Checkbox, Radio, RadioGroup, Popup, canvas, image,
+  InputState, TextareaState, VirtualListScrollHandle, Input, Textarea, Checkbox, Radio, RadioGroup, Popover, Popup, canvas, image,
 };

@@ -21,6 +21,8 @@ import { openWithDefault, openWebUrl, revealPaths, externalDiff } from "./outsid
 import { icon } from "./icons.js";
 import { WatchManager } from "../watch.js";
 import { renderMenu } from "./menu.js";
+import { MergeTool } from "./merge-tool.js";
+import { renderMergeTool } from "./merge-view.js";
 import {
   cachedChanges, cachedWorktrees, forgetRepo, hydrate, historySelection, patchChanges, patchHistorySelection,
   putChanges, putHistory, putWorktrees, rememberRepo, rememberedRepo, sharedHistory, sharedHistoryFor, sweepStorage,
@@ -307,6 +309,18 @@ export default class Gitstave extends View {
       });
       return;
     }
+    // The merge tool is another overlay copy: one file's three panes, with
+    // its writes sent back to the conflict workspace that opened it.
+    this.mergeMode = props()?.mode === "merge";
+    if (this.mergeMode) {
+      this.mergeTool = new MergeTool(this, props()?.merge);
+      this.mergeTool.start(cx);
+      cx.spawn(async (cx) => {
+        const colors = await loadTheme();
+        if (!this.closed) { this.colors = colors; cx.notify(); }
+      });
+      return;
+    }
     this.drafts = new Map();
     this.view = props()?.view === "changes" ? "changes" : "history";
     // The History section the History tab returns to: Commits (`history`),
@@ -572,7 +586,7 @@ export default class Gitstave extends View {
         const colors = refreshTheme();
         if (colors) { this.colors = colors; cx.notify(); }
       }
-      if (!this.syncSpace(cx)) { this.pumpMore(cx); this.receiveMenuCommand(cx); }
+      if (!this.syncSpace(cx)) { this.pumpMore(cx); this.receiveMenuCommand(cx); this.conflict.receiveMerge(cx); }
       this.agentJob.sync(cx);
       this.messageAgent.tick(cx);
       if ((this.commitShift || this.commitPointer) && this.commitInputBlocked()) {
@@ -593,6 +607,7 @@ export default class Gitstave extends View {
         if (this.closed) return;
         if (command === "focus") this.handle.focus();
         else if (command === "menu") this.receiveMenuCommand(cx);
+        else if (command === "merge") this.conflict.receiveMerge(cx);
         else if (command === "refresh") this.refreshAll(cx);
         else if (command === "history") this.setView(this.historySection, cx);
         else if (command === "changes") this.setView("changes", cx);
@@ -5840,6 +5855,7 @@ export default class Gitstave extends View {
   render(cx) {
     const t = this.colors, mono = settings().font_family ?? "JetBrains Mono";
     if (this.menuMode) return renderMenu(this, t);
+    if (this.mergeMode) return renderMergeTool(this, t, mono);
     if (this.checkingMode) {
       return v_flex().id("gitstave").size_full().bg(t.surface).text_color(t.foreground)
         .child(emptyState("Gitstave", "Checking the view.", t, { glyph: "graph" }));
@@ -6232,7 +6248,9 @@ export default class Gitstave extends View {
     }
     if (this.conflict.prompt || this.conflict.ask) {
       if (key === "escape") {
-        if (this.conflict.prompt) this.conflict.choose("later", cx);
+        // An open agent list closes first, then Escape means Decide later.
+        if (this.conflict.prompt?.agentMenu) { this.conflict.prompt.agentMenu = false; cx.notify(); }
+        else if (this.conflict.prompt) this.conflict.choose("later", cx);
         else this.conflict.confirm(false, cx);
       }
       cx.stop_propagation();
@@ -6585,6 +6603,7 @@ export default class Gitstave extends View {
 
   async close(_cx) {
     if (this.menuMode) { this.closed = true; return; }
+    if (this.mergeMode) { this.closed = true; this.mergeTool.release(); return; }
     this.closed = true;
     this.dismissCommitDialog();
     this.branches?.release();

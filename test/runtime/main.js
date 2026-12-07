@@ -7,6 +7,8 @@ import { InputState } from "gpui-base";
 import { packPaths } from "./ui/shared-paths.js";
 import { parseDiffRows } from "./ui/diff-rows.js";
 import { materializeRows } from "./virtual-list.js";
+import { MergeTool } from "./ui/merge-tool.js";
+import { buildMergeModel } from "./merge-model.js";
 import { name, narrow, palette } from "./case.js";
 
 export default class RuntimeRender extends View {
@@ -19,7 +21,7 @@ export default class RuntimeRender extends View {
     app.checkingMode = false;
     seed(app, narrow);
     app.colors = resolveTheme(undefined, palette);
-    cases[name].setup(app, cx, { setShared, InputState, parseDiffRows, packPaths });
+    cases[name].setup(app, cx, { setShared, InputState, parseDiffRows, packPaths, MergeTool, buildMergeModel });
   }
 
   render(cx) {

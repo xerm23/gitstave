@@ -72,6 +72,8 @@ function content(node) {
 const element = (client, ui, id) => find(client.render(ui.host.cx), id);
 function click(client, ui, id) {
   const button = element(client, ui, id);
+  // A radio reports through on_change(true), not on_click.
+  if (button?.tag === "radio") return button.attrs.on_change(true, ui.host.cx);
   assert.equal(typeof button?.attrs.on_click, "function", id);
   button.attrs.on_click({}, ui.host.cx);
 }
@@ -582,13 +584,96 @@ test("the conflict toolbar steps through a file's conflicts side by side and res
   assert.equal(element(client, ui, "gc-conflict-block-next").attrs.opacity, 0.45);
 });
 
+async function until(ui, check, what) {
+  const deadline = Date.now() + 30_000;
+  while (!check()) {
+    if (Date.now() > deadline) assert.fail(what);
+    await sleep(40);
+  }
+  await ui.settled();
+}
+
+test("Merge opens Gitstave's three-pane tool, whose picks and Mark resolved run through the workspace", async (t) => {
+  const fixture = divergent();
+  startOperation(fixture, "merge");
+  const ui = await harness(t, fixture.dir);
+  const owner = await ui.open();
+  click(owner, ui, "gc-conflict-start");
+  await ui.settled();
+  click(owner, ui, "gc-conflict-merge");
+  const spec = ui.host.bench.overlays.at(-1);
+  assert.deepEqual([spec.mod, spec.kind, spec.width, spec.height, spec.props.mode], ["gitstave", "dialog", 0.92, 0.9, "merge"]);
+  assert.equal(spec.props.merge.file.path, "one.txt");
+  assert.deepEqual(spec.props.merge.sides, ["main", "topic"]);
+
+  // Herdr opens the tool as another copy of the mod with those props.
+  const saved = ui.host.bench.props;
+  ui.host.bench.props = spec.props;
+  const copy = await ui.open();
+  ui.host.bench.props = saved;
+  const tool = copy.mergeTool;
+  await until(ui, () => tool.model, "the tool read its file");
+  assert.equal(tool.model.source, "original");
+  assert.equal(content(element(copy, ui, "gm-count")), "0/1 resolved");
+  assert.match(content(element(copy, ui, "gm-titles")), /HEAD main .*Result .*Incoming topic/);
+  assert.match(content(element(copy, ui, "gm-rows")), /Unresolved: pick a side above/);
+  assert.equal(element(copy, ui, "gm-mark").attrs.opacity, 0.45);
+
+  click(copy, ui, "gm-use-b");
+  assert.equal(content(element(copy, ui, "gm-count")), "1/1 resolved", "the pick shows at once");
+  assert.equal(element(copy, ui, "gm-use-a").attrs.opacity, 0.45, "one write at a time");
+  assert.ok(ui.host.bench.runs.some(([command]) => command === "gitstave.merge"));
+  owner.conflict.receiveMerge(ui.host.cx);
+  await until(ui, () => !tool.pending && !tool.reading && tool.text === readFileSync(join(fixture.dir, "one.txt"), "utf8"),
+    "the tool heard back and read the file again");
+  assert.equal(readFileSync(join(fixture.dir, "one.txt"), "utf8").replace(/\r\n/g, "\n"), "topic\n");
+  assert.match(runGit(fixture.dir, ["status", "--short"]), /UU one.txt/, "a pick does not stage the file");
+  assert.deepEqual(tool.picks, ["b"]);
+  assert.equal(tool.message, null);
+
+  // A file changed behind the tool's back refuses the write; the tool reads
+  // it again and starts from what it holds.
+  write(fixture.dir, "one.txt", "edited by hand" + "\n");
+  click(copy, ui, "gm-reset");
+  owner.conflict.receiveMerge(ui.host.cx);
+  await until(ui, () => !tool.pending && !tool.reading && tool.text?.startsWith("edited"), "the refused write was read again");
+  assert.match(tool.message, /changed/i);
+  assert.equal(readFileSync(join(fixture.dir, "one.txt"), "utf8").replace(/\r\n/g, "\n"), "edited by hand\n");
+  // The whole file is that one conflict, so the edit is its resolution.
+  assert.deepEqual(tool.picks, [{ text: "edited by hand\n" }]);
+  assert.equal(content(element(copy, ui, "gm-count")), "1/1 resolved");
+  assert.match(content(element(copy, ui, "gm-rows")), /Edited by hand/);
+
+  click(copy, ui, "gm-mark");
+  owner.conflict.receiveMerge(ui.host.cx);
+  await until(ui, () => tool.closed, "Mark resolved closes the tool");
+  assert.match(runGit(fixture.dir, ["status", "--short"]), /^M  one.txt/m);
+});
+
+test("the workspace answers a merge tool command for another file or an older workspace with a refusal", async (t) => {
+  const { ui, client } = await manualMode(t, divergent());
+  click(client, ui, "gc-conflict-merge");
+  const { owner } = ui.host.bench.overlays.at(-1).props.merge;
+  const key = `gitstave.merge.${owner}`;
+  ui.host.bench.shared[key] = { id: "1", action: "merge", path: "two.txt", text: "", result: "" };
+  client.conflict.receiveMerge(ui.host.cx);
+  assert.equal(ui.host.bench.shared[key], null);
+  assert.deepEqual(ui.host.bench.shared[`${key}.reply`], { id: "1", ok: false, code: "stale",
+    message: "The conflict workspace moved on. Open the merge tool again." });
+  client.conflict.leave(ui.host.cx);
+  ui.host.bench.shared[key] = { id: "2", action: "mark", path: "one.txt" };
+  client.conflict.receiveMerge(ui.host.cx);
+  assert.equal(ui.host.bench.shared[`${key}.reply`].code, "stale");
+  assert.match(runGit(client.repo.root, ["status", "--short"]), /UU one.txt/);
+});
+
 test("Merge tool is named after the tool it opens and hidden without one", async (t) => {
   const { ui, client } = await manualMode(t, divergent());
   const manual = client.conflict.manual;
   manual.mergeTool = { kind: "code", exe: "/bin/code" };
-  assert.equal(content(element(client, ui, "gc-conflict-tool")), "Merge in VS Code");
+  assert.equal(content(element(client, ui, "gc-conflict-tool")), "VS Code");
   manual.mergeTool = { kind: "configured", name: "meld" };
-  assert.equal(content(element(client, ui, "gc-conflict-tool")), "Merge tool");
+  assert.equal(content(element(client, ui, "gc-conflict-tool")), "External tool");
   manual.mergeTool = null;
   assert.equal(element(client, ui, "gc-conflict-tool"), null, "Git would fall back to vimdiff in a terminal");
 });

@@ -102,6 +102,8 @@ function harness(t, dir, extra = {}) {
   const at = (client, id) => find(frame(client), (node) => node?.attrs?.id === id);
   const click = (client, id) => {
     const button = at(client, id);
+    if (button?.tag === "radio") return button.attrs.on_change(true, cx);
+    if (button?.tag === "popover") return button.attrs.on_open_change(!button.attrs.open, cx);
     assert.equal(typeof button?.attrs.on_click, "function", id);
     button.attrs.on_click({}, cx);
   };
@@ -146,13 +148,28 @@ test("picker retries discovery, puts Claude Code and Codex first, and remembers 
   assert.match(content(ui.at(app, "gc-conflict-prompt")), /Discovery offline/);
   ui.click(app, "gc-conflict-agents-retry");
   await ui.settled();
-  ui.click(app, "gc-conflict-agents");
+  assert.equal(ui.at(app, "gc-conflict-agent-0"), null);
+  ui.click(app, "gc-conflict-agent-popover");
   assert.match(content(ui.at(app, "gc-conflict-agent-0")), /Claude Code/);
   assert.ok(find(ui.at(app, "gc-conflict-agent-0"), (node) => node?.attrs?.path === claude.icon));
   assert.match(content(ui.at(app, "gc-conflict-agent-1")), /Codex/);
   assert.match(content(ui.at(app, "gc-conflict-agent-2")), /Another agent/);
   assert.equal(ui.at(app, "gc-conflict-agent-3"), null);
+  // Escape closes the floating list before it means Decide later.
+  app.keyDown({ key: "escape", modifiers: {} }, ui.cx);
+  assert.equal(ui.at(app, "gc-conflict-agent-0"), null);
+  assert.ok(ui.at(app, "gc-conflict-prompt"));
+  ui.click(app, "gc-conflict-agent-popover");
   ui.click(app, "gc-conflict-agent-1");
+  // A pick closes the list and checks the agent row, whose border lights up.
+  assert.equal(ui.at(app, "gc-conflict-agent-0"), null);
+  assert.equal(ui.at(app, "gc-conflict-agent").attrs.checked, true);
+  assert.equal(ui.at(app, "gc-conflict-manual").attrs.checked, false);
+  assert.notEqual(ui.at(app, "gc-conflict-agent-row").attrs.borderColor, ui.at(app, "gc-conflict-manual-row").attrs.borderColor);
+  ui.click(app, "gc-conflict-manual");
+  assert.equal(ui.at(app, "gc-conflict-manual").attrs.checked, true);
+  assert.equal(ui.at(app, "gc-conflict-agent").attrs.checked, false);
+  ui.click(app, "gc-conflict-agent");
   ui.click(app, "gc-conflict-later");
   ui.click(app, "gcc-operation-resolve");
   await ui.settled();

@@ -27,9 +27,10 @@ test("every menu and dialog drawn by Gitstave.render has a runtime case", () => 
   assert.ok(render.includes(chrome), "Could not find the header above the overlays");
   const overlays = [...render.split(chrome)[1].matchAll(/\.child\((?:this\.)?(\w+)\(/g)]
     .map((match) => match[1]).filter((name) => name !== "body" && name !== "footer");
-  const popup = /if \(this\.menuMode\) return (\w+)\(/.exec(render);
-  assert.ok(popup, "Could not find the popup-mode renderer");
-  overlays.push(popup[1]);
+  // The overlay copies of the mod: the row menu and the merge tool.
+  const popups = [...render.matchAll(/if \((?:this\.)?(?:menu|merge)Mode\) return (\w+)\(/g)].map((match) => match[1]);
+  assert.equal(popups.length, 2, "Could not find the overlay-mode renderers");
+  overlays.push(...popups);
   const covered = Object.values(cases).flatMap(({ check }) => check ?? []);
   assert.deepEqual([...new Set(overlays)].sort(), [...new Set(covered)].sort());
 });

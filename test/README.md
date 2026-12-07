@@ -8,7 +8,7 @@ From the repository root:
 ```sh
 node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs test/search.test.mjs test/commit-extras.test.js test/operations.test.js test/conflicts.test.mjs test/unreviewed.test.mjs test/remote.test.js test/branches.test.mjs test/undo.test.mjs
 node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-refresh.test.js test/ui-cache.test.js test/ui-held.test.js test/ui-search.test.js test/ui-operations.test.js test/ui-commit.test.js test/ui-conflicts.test.js test/ui-remote.test.js test/ui-branches.test.js test/ui-agent-job.test.js test/ui-undo.test.js test/ui-sections.test.js test/ui-checkout.test.js
-node --test test/diff-rows.test.mjs test/cache.test.mjs test/conflict-blocks.test.mjs
+node --test test/diff-rows.test.mjs test/cache.test.mjs test/conflict-blocks.test.mjs test/merge-model.test.mjs
 node --test test/runtime-render.test.mjs
 ```
 
@@ -314,7 +314,9 @@ Fixtures live in the system temp folder and are removed when each file ends.
   merge that leaves no temporary or backup file in the worktree.
   It also covers obstructed side choices and Undo, edits behind an open Undo
   confirmation, Undo's post-checkout hook, slow index hooks, changed text, binary
-  and oversized previews, and replacing Git's own conflict files without asking.
+  and oversized previews, and replacing Git's own conflict files without asking, and the merge tool's
+  sources (AUTO_MERGE and both stages in the file's CRLF form) and its
+  whole-result write, which refuses changed text and leaves the stages alone.
 - `ui-conflicts.test.js` uses real Git with the UI harness to exercise prompt
   visibility and persistence across copies, restarts and operation steps,
   retrying a merge, the working-agent note and disabled handoff, worktree
@@ -326,9 +328,14 @@ Fixtures live in the system temp folder and are removed when each file ends.
   the conflict toolbar (side-by-side rows, Previous and Next wrapping, a click
   picking a conflict without writing, the Base toggle, resolving the picked
   conflict and landing on the next), and the Merge tool label per tool,
-  hidden without one.
+  hidden without one. The Merge dialog is opened as a second copy of the mod:
+  its count and pane titles, a pick drawn at once and written through the
+  workspace, a refused write after an edit behind its back, a hand edit read
+  as a resolution, Mark resolved staging the file and closing it, and
+  refusals for another file or a workspace that was left.
 - `ui-agent-job.test.js` uses real Git and replaces only the Herdr terminal
-  calls. It covers agent discovery and selection, launch and tab fallback, an
+  calls. It covers agent discovery and selection (radio rows, a floating
+  agent list that Escape closes first), launch and tab fallback, an
   atomic claim across copies, live progress, all repository outcomes, status
   and restart recovery, reuse on Continue, Stop and Take over, explicit lock
   recovery, refusal of open or queued writes, prompts after a question or Stop,
@@ -336,6 +343,12 @@ Fixtures live in the system temp folder and are removed when each file ends.
   records, and conflict lists too long for a shared array.
 - `conflict-blocks.test.mjs` covers sliced parsing, all four choices, CRLF and
   missing final newlines, diff3/zdiff3 base, and whole-file fallbacks.
+- `merge-model.test.mjs` covers the merge tool's model: Git's conflict file as
+  the model, the three panes lined up (a changed line beside its replacement,
+  lines a side lost, line numbers), every pick and Reset round-tripping through
+  the working file, hand edits with and without markers, the fallback to the
+  working file's conflicts, CRLF, back-to-back conflicts and a missing last
+  newline.
 
 - `search.test.mjs` exercises all five search modes with real Git, including
   literal paths, option-like queries, branch scope, commit IDs and pagination.

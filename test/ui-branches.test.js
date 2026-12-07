@@ -76,6 +76,7 @@ async function fixture(t, setup = () => {}) {
     const node = find(tree, id);
     if (node && id.startsWith("gbr-row-")) return clickListItem(find(tree, "gbr-list"), node, host.cx);
     if (id.startsWith("gch-menu-")) return clickListRow(tree, id, host.cx);
+    if (node?.tag === "radio") return node.attrs.on_change(true, host.cx);
     assert.ok(node?.attrs.on_click, `Expected clickable ${id}`);
     node.attrs.on_click({}, host.cx);
   };
