@@ -8,7 +8,7 @@ import { h_flex, v_flex, Scrollbar, v_virtual_list, Input, Textarea } from "gpui
 import { settings } from "herdr";
 import { icon } from "./icons.js";
 import { fileIcon, isLight } from "./file-icons.js";
-import { actionButton, emptyState, groupHeader, GROUP_HEADER_HEIGHT, GROUP_CORNER_RADIUS, metricText } from "./chrome.js";
+import { actionButton, iconButton, emptyState, groupHeader, GROUP_HEADER_HEIGHT, GROUP_CORNER_RADIUS, metricText } from "./chrome.js";
 import { decorateDiffRows, diffWidth, wordBand, sidePairs } from "./diff-rows.js";
 import { DIFF_ROW, diffText, diffToggles, findStrip, sideRow } from "./diff-chrome.js";
 import { syntaxColors } from "./syntax.js";
@@ -109,9 +109,29 @@ function groupRows(app, list, t, mono) {
 // The search field pinned above the group blocks: the framed Input the
 // commit form uses, with the magnifier glyph inside the same bordered
 // container because the host's Input has no leading-icon slot. It stays
-// with the files pane in the narrow layout and while the divider drags.
+// with the files pane in the narrow layout and while the divider drags. In
+// the wide layout the button that hides the files pane sits to its right.
+// The row is as tall as the diff header beside it (CHANGES_HEADER_H), with
+// the field centered, so the two read as one band.
+export const CHANGES_HEADER_H = 36;
+
+function searchRow(app, t) {
+  return h_flex().h(CHANGES_HEADER_H).flex_none().pl(5).gap(4).items_center()
+    .child(searchBox(app, t))
+    .when(!app.narrow, (e) => e.child(filesToggle(app, t, "panel-left-close")));
+}
+
+// The files pane's toggle: hides the pane from the search row, shows it again
+// from the diff header, and in the narrow layout goes back to the list.
+function filesToggle(app, t, glyph) {
+  return iconButton("gcc-toggle-files", glyph, null, (cx) => {
+    app.toggleChangeFiles();
+    cx.notify();
+  }, t).on_mouse_down("left", (_e, cx) => cx.stop_propagation());
+}
+
 function searchBox(app, t) {
-  return h_flex().id("gcc-search-box").h(26).flex_none().mx(5).mt(6).mb(4).px(6).gap(5).items_center()
+  return h_flex().id("gcc-search-box").h(26).flex_1().min_w(0).px(6).gap(5).items_center()
     .rounded(5).bg(t.input).border_1().border_color(t.border)
     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
     .child(svg(icon("search")).size(11).flex_none().text_color(t.dim))
@@ -136,7 +156,7 @@ function fileList(app, t, mono, cx) {
   // tight against the pane.
   return v_flex().relative().flex_1().min_h(0).pl(5).pr(10)
     .on_mouse_down("left", (e) => { app.changePress = e; app.handle.focus(); })
-    .child(searchBox(app, t))
+    .child(searchRow(app, t))
     // A filter hides rows but never removes them: the selection and the
     // displayed diff are untouched, and hidden rows keep their selection.
     .when(count === 0 && filtering && app.changes.entries.length > 0, (e) => e.child(emptyState("No files match", `No changed file's path contains “${app.filesQuery.trim()}”.`, t, { glyph: "search" })))
@@ -254,12 +274,13 @@ function diffActions(app, d, entry, target, t) {
 
 function diffPane(app, t, mono, cx) {
   const d = app.changes.diff;
-  const filesLabel = !app.narrow && app.changeFilesCollapsed ? "> Files" : "< Files";
-  const header = h_flex().h(30).flex_none().px(8).gap(6).items_center().border_b(1).border_color(t.border)
-    .child(actionButton("gcc-toggle-files", filesLabel, (cx) => {
-      app.toggleChangeFiles();
-      cx.notify();
-    }, t, { compact: true }));
+  // The header carries the files toggle only when the files pane is out of
+  // sight: the back chevron in the narrow layout, the panel glyph that shows
+  // the pane again when it is collapsed. Otherwise the toggle sits beside
+  // the search field (searchRow).
+  const filesGlyph = app.narrow ? "back" : app.changeFilesCollapsed ? "panel-left-open" : null;
+  const header = h_flex().h(CHANGES_HEADER_H).flex_none().px(8).gap(6).items_center().border_b(1).border_color(t.border)
+    .when(Boolean(filesGlyph), (e) => e.child(filesToggle(app, t, filesGlyph)));
   const pane = v_flex().flex_1().min_h(0);
   if (!d) return pane.child(header).child(emptyState("Select a file", "Choose a row to see its staged, unstaged, or untracked diff.", t, { glyph: "commit" }));
   const rows = d.rows ?? [];

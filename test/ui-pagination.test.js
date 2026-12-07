@@ -18,8 +18,9 @@ register(new URL("./stubs/ui-hooks.mjs", import.meta.url));
 
 const MOD_ROOT = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const Gitstave = (await import(pathToFileURL(path.join(MOD_ROOT, "ui", "app.js")).href)).default;
-const { MIN_FILES_WIDTH, MIN_DIFF_WIDTH } = await import(pathToFileURL(path.join(MOD_ROOT, "ui", "changes-view.js")).href);
+const { MIN_FILES_WIDTH, MIN_DIFF_WIDTH, CHANGES_HEADER_H } = await import(pathToFileURL(path.join(MOD_ROOT, "ui", "changes-view.js")).href);
 const { DECO_SLICE, decoPending, decorateDiffRows } = await import(pathToFileURL(path.join(MOD_ROOT, "ui", "diff-rows.js")).href);
+const { icon } = await import(pathToFileURL(path.join(MOD_ROOT, "ui", "icons.js")).href);
 
 const HEADERS = 100;
 const hash = (n) => n.toString(16).padStart(40, "0");
@@ -89,9 +90,12 @@ test("the Changes Files button and divider leave the diff and commit footer in p
       if (button) return button;
     }
   }
-  const clickFiles = (view, label) => {
+  // The toggle is a bare glyph: the panel ones in the wide layout, the back
+  // chevron in the narrow one.
+  const clickFiles = (view, glyph) => {
     const button = findButton(view);
-    assert.deepEqual(button?._children, [label]);
+    assert.equal(button?._children.length, 1);
+    assert.equal(button._children[0].attrs.path, icon(glyph));
     button.attrs.on_click({}, host.cx);
   };
   const assertFooter = (view) => {
@@ -106,9 +110,9 @@ test("the Changes Files button and divider leave the diff and commit footer in p
   try {
     assert.equal(await host.settle(), true);
     client.setView("changes", host.cx);
-    clickFiles(render(), "< Files");
+    clickFiles(render(), "panel-left-close");
     assert.equal(findById(render(), client.ids.files), undefined);
-    clickFiles(render(), "> Files");
+    clickFiles(render(), "panel-left-open");
     assert.notEqual(findById(render(), client.ids.files), undefined);
 
     client.openChangeDiffByKey(host.cx, entry.key);
@@ -118,6 +122,19 @@ test("the Changes Files button and divider leave the diff and commit footer in p
     const expanded = render();
     const area = splitArea(expanded);
     assertFooter(expanded);
+    // With the files pane open, the toggle sits beside the search field and
+    // the diff header carries none.
+    const toggles = [];
+    const searchRows = [];
+    (function walk(node) {
+      if (node?.attrs?.id === "gcc-toggle-files") toggles.push(node);
+      const ids = (node?._children ?? []).map((child) => child?.attrs?.id);
+      if (ids.includes("gcc-search-box") && ids.includes("gcc-toggle-files")) searchRows.push(node);
+      for (const child of node?._children ?? []) walk(child);
+    })(expanded);
+    assert.equal(toggles.length, 1);
+    assert.equal(searchRows.length, 1);
+    assert.equal(searchRows[0].attrs.h, CHANGES_HEADER_H);
 
     // One press-drag with no lifts: the pane clamps at its minimum, collapses
     // at the threshold, reopens past the minimum, and holds through the
@@ -162,9 +179,9 @@ test("the Changes Files button and divider leave the diff and commit footer in p
     assert.equal(client.changes.diff, diff);
 
     // The header button keeps working alongside the divider.
-    clickFiles(render(), "< Files");
+    clickFiles(render(), "panel-left-close");
     assert.equal(findById(render(), client.ids.files), undefined);
-    clickFiles(render(), "> Files");
+    clickFiles(render(), "panel-left-open");
     assert.notEqual(findById(render(), client.ids.files), undefined);
     assert.equal(client.changeFilesWidth, maxFilesWidth);
     assert.equal(client.changes.diff, diff);
@@ -173,7 +190,7 @@ test("the Changes Files button and divider leave the diff and commit footer in p
     assertFooter(render());
     client.pane = "detail";
     assertFooter(render());
-    clickFiles(render(), "< Files");
+    clickFiles(render(), "back");
     assert.equal(client.pane, "list");
     assert.equal(findButton(render()), undefined);
   } finally {
