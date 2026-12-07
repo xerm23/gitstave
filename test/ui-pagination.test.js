@@ -553,6 +553,19 @@ test("the diff's floating buttons act on the hovered hunk and a dragged selectio
     client.diffPressed({ local_position: { x: 850, y: 30 }, bounds: { x: 0, y: 0, width: 900, height: 400 } }, host.cx);
     assert.deepEqual(client.discardAsk?.lines, [7, 8]);
     client.cancelDiscard(host.cx);
+
+    // A diff that fits the pane does not scroll: the content is as tall as the
+    // viewport, the rows stay put, and a wheel offset the handle still
+    // reports must not move the border or the pills off them.
+    client.changeDiffScroll.contentH = 400;
+    client.changeDiffScroll.viewH = 400;
+    client.changeDiffScroll.pos = { x: 0, y: 60 };
+    client.diffMouseMoved({ local_position: { y: 0 } }, host.cx);
+    client.diffMouseMoved({ local_position: { y: 120 } }, host.cx);
+    assert.deepEqual(client.diffHover, { start: 5, end: 9 });
+    const fitted = findById(client.render(host.cx), "gcc-diff-mark");
+    assert.equal(fitted?.attrs?.top, 120);
+    assert.equal(fitted?.attrs?.h, 80);
     client.changeDiffScroll.contentH = 0;
     client.changeDiffScroll.viewH = 0;
     client.changeDiffScroll.pos = { x: 0, y: 0 };

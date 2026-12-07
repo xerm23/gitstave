@@ -434,16 +434,29 @@ function fileRow(app, file, i, t, mono) {
 // The drawer header's rows, which the message's cap subtracts.
 const DETAIL_TITLE_H = 46, DETAIL_META_H = 24, DETAIL_ACTIONS_H = 26;
 
-// The header's last row, the drawer's one-click actions: copy the id or the
-// message, open the commit on its remote host, save it as a patch, create a
-// worktree at it. A row of its own, so a narrow drawer never draws them over
-// the subject and the hash. The row menu carries the same commands with their
-// words.
+// A header label that copies itself: the text, then its glyph as a suffix
+// that never shrinks, so a long subject truncates before the glyph does.
+function copyLabel(id, glyph, text, onClick, t, opts = {}) {
+  const { size, color, bold = false, mono = null, fixed = false } = opts;
+  return h_flex().id(id).min_w(0).max_w_full().gap(5).px(3).rounded(4).items_center().cursor_pointer()
+    .when(fixed, (e) => e.flex_none())
+    .hover((s) => s.bg(t.hover))
+    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+    .on_click((_e, cx) => onClick(cx))
+    .child(div().min_w(0).truncate().text_size(size).text_color(color)
+      .when(bold, (e) => e.font_semibold())
+      .when(Boolean(mono), (e) => e.font_family(mono))
+      .child(text))
+    .child(svg(icon(glyph)).size(opts.glyph).flex_none().text_color(t.dim));
+}
+
+// The header's last row, the drawer's one-click actions: open the commit on
+// its remote host, save it as a patch, create a worktree at it. The subject
+// and the hash above copy themselves. A row of its own, so a narrow drawer
+// never draws them over the subject and the hash. The row menu carries the
+// same commands with their words, Copy message included.
 function detailActions(app, t, locked) {
   return h_flex().id("gch-detail-actions").h(DETAIL_ACTIONS_H).flex_none().pl(8).pr(8).pb(4).gap(2).items_center().overflow_hidden()
-    .child(iconButton("gch-detail-copy-sha", "commit", "id", (cx) => app.copyCommitField(cx, "sha"), t, { compact: true }))
-    .child(iconButton("gch-detail-copy-subject", "tag", "subject", (cx) => app.copyCommitField(cx, "subject"), t, { compact: true }))
-    .child(iconButton("gch-detail-copy-message", "file", "msg", (cx) => app.copyCommitField(cx, "message"), t, { compact: true }))
     .child(iconButton("gch-detail-host", "cloud", "host", (cx) => app.openDetailHost(cx), t, { compact: true }))
     .child(iconButton("gch-detail-patch", "save", "patch", (cx) => app.detailPatch(cx), t, { compact: true }))
     .child(iconButton("gch-detail-worktree", "folder", "wt", (cx) => app.detailWorktree(cx), t, { compact: true, disabled: locked }));
@@ -689,11 +702,14 @@ export function renderDetail(app, t, mono, cx) {
   // header clips it rather than painting over the footer.
   return v_flex().min_h(0).h(app.historyDetailPx()).flex_none().overflow_hidden().border_t(1).border_color(t.border)
     .child(v_flex().id("gch-detail-header").flex_none().border_b(1).border_color(t.border)
-      .child(h_flex().h(DETAIL_TITLE_H).flex_none().pl(12).pr(8).gap(6).items_center()
+      .child(h_flex().h(DETAIL_TITLE_H).flex_none().pl(9).pr(8).gap(6).items_center()
         .child(v_flex().id("gch-detail-title").flex_1().min_w(0).gap(2).overflow_hidden()
-          .child(div().min_w(0).truncate().text_size(14).font_semibold().text_color(t.foreground).child(commit?.subject ?? "Commit"))
+          .when(!commit, (e) => e.child(div().min_w(0).px(3).truncate().text_size(14).font_semibold().text_color(t.foreground).child("Commit")))
+          .when(Boolean(commit), (e) => e.child(copyLabel("gch-detail-copy-subject", "tag", commit.subject ?? "",
+            (cx) => app.copyCommitField(cx, "subject"), t, { size: 14, glyph: 12, color: t.foreground, bold: true })))
           .when(Boolean(commit), (e) => e.child(h_flex().min_w(0).gap(8).items_center()
-            .child(div().flex_none().font_family(mono).text_size(10.5).text_color(t.accent).child(commit.hash))
+            .child(copyLabel("gch-detail-copy-sha", "commit", commit.hash,
+              (cx) => app.copyCommitField(cx, "sha"), t, { size: 10.5, glyph: 10, color: t.accent, mono, fixed: true }))
             .when(refs.length > 0, (e2) => e2.child(h_flex().flex_1().min_w(0).overflow_hidden()
               .child(refsCell(refs, root, t, h.rows[app.historyIndex()]?.lane, 4)))))))
         .child(div().flex_none().text_size(9.5).text_color(t.dim).child(h.detailsLoading ? "reading…" : ""))
@@ -715,8 +731,9 @@ export function renderDetail(app, t, mono, cx) {
 // The draggable edge between the commit graph and the details drawer: six
 // pixels tall with a visible grip, a row-resize cursor, and the same one-press
 // gesture as the Changes files divider — the window observer owns the whole
-// drag, and the first move without the button ends it. A double-click returns
-// the split to its default height.
+// drag, and the first move without the button ends it. A double-click
+// collapses the graph, the drawer taking all of the split, and another one
+// brings the graph back at the split it had.
 function detailDivider(app, t) {
   return h_flex().id("gch-divider").w_full().h(DETAIL_DIVIDER_H).flex_none().items_center().justify_center()
     .cursor_row_resize().border_t(1).border_color(t.border)
@@ -725,9 +742,10 @@ function detailDivider(app, t) {
     .on_mouse_down("left", (e, cx) => {
       if (e.click_count === 2) {
         app.historyDrag = false;
-        app.historyDetailPref = null;
-      } else {
+        app.historyCollapsed = !app.historyCollapsed;
+      } else if (e.click_count < 2) {
         app.historyDrag = true;
+        app.historyDragFrom = null;
       }
       cx.notify();
     })

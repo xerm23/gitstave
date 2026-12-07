@@ -111,7 +111,7 @@ function groupRows(app, list, t, mono) {
 // container because the host's Input has no leading-icon slot. It stays
 // with the files pane in the narrow layout and while the divider drags.
 function searchBox(app, t) {
-  return h_flex().id("gcc-search-box").h(26).flex_none().mx(5).mb(4).px(6).gap(5).items_center()
+  return h_flex().id("gcc-search-box").h(26).flex_none().mx(5).mt(6).mb(4).px(6).gap(5).items_center()
     .rounded(5).bg(t.input).border_1().border_color(t.border)
     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
     .child(svg(icon("search")).size(11).flex_none().text_color(t.dim))

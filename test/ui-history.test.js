@@ -176,10 +176,40 @@ test("the History divider drags with clamps, ends on release, and re-clamps on r
     measure(client, host, 900, 700);
     assert.equal(client.historyDetailPx(), 700 - HISTORY_CHROME_H - 6 - 78, "the chosen split returns with the room");
 
-    // A double-click returns the split to its default preference.
-    findById(bodyOf(client, host), "gch-divider").attrs["on_mouse_down:left"]({ click_count: 2 }, host.cx);
-    assert.equal(client.historyDetailPref, null);
-    assert.equal(client.historyDetailPx(), 308);
+    // A double-click collapses the graph: the drawer takes the whole split.
+    // Its first press starts a drag, but a jitter under four pixels keeps the
+    // graph collapsed; another double-click brings back the chosen split.
+    const chosen = client.historyDetailPx();
+    const dbl = () => {
+      press();
+      findById(bodyOf(client, host), "gch-divider").attrs["on_mouse_down:left"]({ click_count: 2 }, host.cx);
+    };
+    dbl();
+    assert.equal(client.historyCollapsed, true);
+    assert.equal(client.historyDetailPx(), 700 - HISTORY_CHROME_H - 6, "the drawer fills the split");
+    assert.equal(client.historyDetailPref, 700 - HISTORY_CHROME_H - 6 - 78, "the preference survives a collapse");
+    press();
+    move(HISTORY_CHROME_H);
+    move(HISTORY_CHROME_H + 2);
+    assert.equal(client.historyCollapsed, true, "a jitter keeps the graph collapsed");
+    move(0, "none");
+    dbl();
+    assert.equal(client.historyCollapsed, false);
+    assert.equal(client.historyDetailPx(), chosen, "the graph returns at the chosen split");
+
+    // Dragging the divider of a collapsed graph brings the graph back.
+    dbl();
+    press();
+    move(HISTORY_CHROME_H);
+    move(300);
+    assert.equal(client.historyCollapsed, false);
+    assert.equal(client.historyDetailPref, 700 - 300 - 6);
+    move(0, "none");
+
+    // Closing the drawer forgets the collapse.
+    dbl();
+    client.closeDetails();
+    assert.equal(client.historyCollapsed, false);
     assert.deepEqual(bench.errors, []);
   } finally {
     host.shutdown();
@@ -1270,17 +1300,24 @@ test("the drawer copies commit fields, opens the permalink, exports a patch and 
     assert.equal(await host.settle(), true);
     const view = bodyOf(client, host);
 
-    // The actions are the header's last row, never beside the subject.
+    // The actions are the header's last row, never beside the subject. The
+    // subject and the hash in the title copy themselves, so the row has no
+    // copy buttons.
     const header = findById(view, "gch-detail-header");
-    assert.equal(header._children.at(-1).attrs.id, "gch-detail-actions");
-    assert.equal(findById(header._children[0], "gch-detail-copy-sha"), null);
+    const actions = header._children.at(-1);
+    assert.equal(actions.attrs.id, "gch-detail-actions");
+    assert.equal(findById(actions, "gch-detail-copy-sha"), null);
+    assert.equal(findById(actions, "gch-detail-copy-subject"), null);
+    assert.equal(findById(view, "gch-detail-copy-message"), null);
+    const title = findById(view, "gch-detail-title");
 
-    findById(view, "gch-detail-copy-sha").attrs.on_click({}, host.cx);
+    findById(title, "gch-detail-copy-sha").attrs.on_click({}, host.cx);
     assert.deepEqual(bench.clipboard, [hash(5)]);
 
-    findById(view, "gch-detail-copy-subject").attrs.on_click({}, host.cx);
+    findById(title, "gch-detail-copy-subject").attrs.on_click({}, host.cx);
     assert.equal(bench.clipboard.at(-1), client.commitOf(hash(5)).subject);
-    findById(view, "gch-detail-copy-message").attrs.on_click({}, host.cx);
+    // The message is copied from the row menu.
+    client.copyCommitField(host.cx, "message");
     assert.equal(await host.settle(), true);
     assert.deepEqual(bench.clipboard.at(-1), "fixture subject\n\nfixture body");
     assert.match(client.lastMessage, /Copied the commit message/);

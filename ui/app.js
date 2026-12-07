@@ -410,10 +410,13 @@ export default class Gitstave extends View {
     this.searchPending = null;
     // The measured History content area (logical pixels, from the body's
     // on_size_change) with the split's own state: the user's preferred drawer
-    // height and the press that owns a divider drag.
+    // height, the press that owns a divider drag, and whether a double-click
+    // on the divider collapsed the graph (the drawer then takes the split).
     this.historyViewport = null;
     this.historyDetailPref = null;
     this.historyDrag = false;
+    this.historyDragFrom = null;
+    this.historyCollapsed = false;
     // The right-click row menu and the dialog one of its actions opened.
     this.rowMenu = null;
     this.rowAsk = null;
@@ -2226,6 +2229,7 @@ export default class Gitstave extends View {
     this.history.diff = null; this.history.diffKey = null;
     this.clearPairState();
     this.pane = "list";
+    this.historyCollapsed = false;
     this.saveHistorySelection();
   }
 
@@ -2262,6 +2266,7 @@ export default class Gitstave extends View {
     const split = this.historySplitHeight();
     if (split == null) return Math.max(DETAIL_MIN_H, Math.min(360, pref));
     const room = Math.max(0, split - DETAIL_DIVIDER_H);
+    if (this.historyCollapsed) return room;
     const max = room - GRAPH_MIN_ROWS * ROW;
     if (max < DETAIL_MIN_H) return Math.max(max, Math.floor(room / 2));
     return Math.max(DETAIL_MIN_H, Math.min(pref, max));
@@ -2278,6 +2283,13 @@ export default class Gitstave extends View {
     if (!Number.isFinite(y) || !Number.isFinite(height) || height <= 0) return;
     const max = height - HISTORY_CHROME_H - DETAIL_DIVIDER_H - GRAPH_MIN_ROWS * ROW;
     if (max < DETAIL_MIN_H) return;
+    // A collapsed graph comes back only once the pointer has really moved,
+    // so the first press of a double-click never reopens it.
+    if (this.historyCollapsed) {
+      if (this.historyDragFrom == null) { this.historyDragFrom = y; return; }
+      if (Math.abs(y - this.historyDragFrom) < 4) return;
+      this.historyCollapsed = false;
+    }
     // The pointer names the divider's place inside the measured body; the
     // drawer takes everything below it.
     this.historyDetailPref = Math.max(DETAIL_MIN_H, Math.min(max, height - y - DETAIL_DIVIDER_H));
@@ -4127,7 +4139,10 @@ export default class Gitstave extends View {
   // reporting an offset beyond the content's last page while the rows
   // themselves stay clamped — drawing the border and the pills at that raw
   // offset slides them up off their rows — so every reader clamps the same
-  // way, against the extents the handle reports.
+  // way, against the extents the handle reports. A diff that fits the pane
+  // has no extent at all (the content is as tall as the viewport), so any
+  // offset the wheel leaves there clamps to 0. Before the first frame both
+  // extents are 0 and the raw offset stands.
   diffScrollY() {
     const scroll = this.activeDiffScroll();
     let y = 0;
@@ -4135,7 +4150,7 @@ export default class Gitstave extends View {
     try {
       const content = scroll.content_size().height;
       const view = scroll.viewport_size().height;
-      if (Number.isFinite(content) && Number.isFinite(view) && content > view) {
+      if (Number.isFinite(content) && Number.isFinite(view) && view > 0) {
         y = Math.min(y, Math.max(0, content - view));
       }
     } catch {}
