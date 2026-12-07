@@ -1,13 +1,13 @@
 // Fixture checks for the two-commit comparison reads: compareDetails(),
-// compareDiff(), commitAncestor() and rebaseRange(). The pairs cover a
+// compareDiff(), commitAncestor(), rebaseTarget() and rebaseRange(). The pairs cover a
 // parent, an ancestor further back, and commits on divergent branches.
 // Run: node --import ./test/stubs/hooks.mjs --test test/compare.test.js
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  commitDetails, commitDiff, compareDetails, compareDiff, commitAncestor, rebaseRange, resolveRepo,
+  commitDetails, commitDiff, compareDetails, compareDiff, commitAncestor, rebaseRange, rebaseTarget, resolveRepo,
 } from "../history.js";
-import { cleanup, detailsRepo, historyRepo } from "./helpers.js";
+import { cleanup, commit, detailsRepo, historyRepo, initRepo, sh, temp } from "./helpers.js";
 
 after(cleanup);
 
@@ -154,4 +154,37 @@ test("rebaseRange() lists the commits a rebase would replay, oldest first", asyn
 
   const empty = await rebaseRange(historyRepo_, history.merge, history.feat1);
   assert.deepEqual(empty, []);
+});
+
+test("rebaseTarget() tells an ancestor from a diverged commit and refuses the rest", async () => {
+  assert.equal(await rebaseTarget(historyRepo_, history.feat1, history.merge), "ancestor");
+  assert.equal(await rebaseTarget(historyRepo_, history.root, history.merge), "ancestor");
+  // orphan and the merge share only the root: the merge's commits move onto orphan.
+  assert.equal(await rebaseTarget(historyRepo_, history.orphan, history.merge), "onto");
+  assert.equal(await rebaseTarget(historyRepo_, history.merge, history.orphan), "onto");
+  // A descendant of the tip, the tip itself and an invalid id have nothing to replay.
+  assert.equal(await rebaseTarget(historyRepo_, history.merge, history.feat1), null);
+  assert.equal(await rebaseTarget(historyRepo_, history.merge, history.merge), null);
+  assert.equal(await rebaseTarget(historyRepo_, "not-a-commit", history.merge), null);
+  // A parentless commit shares no history with anything.
+  const lone = sh(history.dir, ["commit-tree", `${history.root}^{tree}`, "-m", "lone root"]).trim();
+  assert.equal(await rebaseTarget(historyRepo_, lone, history.merge), null);
+  await assert.rejects(() => rebaseTarget(null, history.root, history.merge), /resolved repository/);
+});
+
+test("rebaseRange() onto a diverged commit lists the tip's own commits, minus those already applied", async () => {
+  const dir = initRepo(temp("gitstave-rebase-onto-"));
+  const base = commit(dir, "base", { day: 1, files: { "a.txt": "a\n" } });
+  sh(dir, ["checkout", "-q", "-b", "topic"]);
+  const picked = commit(dir, "fix shared", { day: 2, files: { "fix.txt": "fix\n" } });
+  const own = commit(dir, "topic work", { day: 3, files: { "topic.txt": "topic\n" } });
+  sh(dir, ["checkout", "-q", "main"]);
+  commit(dir, "main work", { day: 4, files: { "main.txt": "main\n" } });
+  sh(dir, ["cherry-pick", picked], { GIT_COMMITTER_DATE: "2024-01-05T12:00:00Z" });
+  const onto = sh(dir, ["rev-parse", "HEAD"]).trim();
+  const repo = await resolveRepo(dir);
+  assert.equal(await rebaseTarget(repo, onto, own), "onto");
+  assert.equal(await rebaseTarget(repo, base, own), "ancestor");
+  // "fix shared" is already on main, so Git drops it: only "topic work" replays.
+  assert.deepEqual((await rebaseRange(repo, onto, own)).map((c) => c.subject), ["topic work"]);
 });

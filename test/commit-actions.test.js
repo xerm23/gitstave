@@ -9,6 +9,7 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import "./app-home.mjs";
 import { writeCommitAction, writeChanges, detectOperation } from "../changes.js";
 import { resolveRepo } from "../history.js";
 import { cleanup, commit, initRepo, remove, temp, write } from "./helpers.js";
@@ -313,18 +314,100 @@ test("same-commit branch switches and replaced worktree identities refuse a writ
   assert.equal(headOf(dir), other);
 });
 
-test("interactive rebase shares the write queue and checks its base", async () => {
-  const { repo, other, tip1, tip2 } = await fresh();
-  const plan = { sha: tip1, head: other, branch: "main" };
-  let launched = 0;
-  const launch = () => { launched++; };
-  assert.equal((await writeCommitAction(repo, "rebase", plan, true, launch)).ok, true);
-  assert.equal((await writeCommitAction(repo, "rebase", { ...plan, sha: tip2 }, true, launch)).ok, false);
-  const reset = writeCommitAction(repo, "reset", { ...plan, mode: "soft" });
-  const queued = writeCommitAction(repo, "rebase", plan, true, launch);
+test("rebase onto a diverged commit or after an ancestor checks its base and shares the write queue", async () => {
+  const { dir, repo, other, tip1, tip2 } = await fresh();
+  const plan = { sha: tip2, head: other, branch: "main", todo: [{ sha: other, action: "pick" }] };
+  // A commit on a diverged branch: HEAD's own commits move onto it.
+  const onto = await writeCommitAction(repo, "rebase", plan, true);
+  assert.equal(onto.ok, true, onto.message);
+  const moved = headOf(dir);
+  assert.equal(sh(dir, ["rev-parse", "HEAD~1"]).trim(), tip2);
+  assert.equal(sh(dir, ["log", "-1", "--format=%s"]).trim(), "third on main");
+  // HEAD itself, a commit ahead of HEAD and an unrelated root have nothing to replay.
+  const base = { ...plan, head: moved, todo: [] };
+  assert.equal((await writeCommitAction(repo, "rebase", { ...base, sha: moved }, true)).code, "invalid");
+  sh(dir, ["branch", "ahead", moved]);
+  sh(dir, ["checkout", "-q", "ahead"]);
+  const ahead = commit(dir, "ahead of main", { day: 4, files: { "ahead.txt": "ahead\n" } });
+  sh(dir, ["checkout", "-q", "main"]);
+  const behind = await writeCommitAction(repo, "rebase", { ...base, sha: ahead }, true);
+  assert.equal(behind.code, "invalid");
+  assert.match(behind.message, /nothing to replay/);
+  const lone = sh(dir, ["commit-tree", `${tip1}^{tree}`, "-m", "lone root"]).trim();
+  const unrelated = await writeCommitAction(repo, "rebase", { ...base, sha: lone }, true);
+  assert.equal(unrelated.code, "invalid");
+  assert.match(unrelated.message, /shares no history/);
+  // An ancestor with the plan left as it is changes nothing and is refused.
+  const same = await writeCommitAction(repo, "rebase", { ...base, sha: tip2, todo: [{ sha: moved, action: "pick" }] }, true);
+  assert.equal(same.code, "invalid");
+  assert.match(same.message, /Nothing to change/);
+  assert.equal(headOf(dir), moved);
+  // A rebase queued behind a write that moved HEAD is stale.
+  const reset = writeCommitAction(repo, "reset", { sha: tip1, head: moved, branch: "main", mode: "soft" });
+  const queued = writeCommitAction(repo, "rebase", { ...base, sha: tip2, todo: [{ sha: moved, action: "drop" }] }, true);
   assert.equal((await reset).ok, true);
   assert.equal((await queued).code, "stale");
-  assert.equal(launched, 1);
+});
+
+test("rebase after an ancestor runs the plan: reorder, fixup, squash and drop", async () => {
+  const { dir, repo, s1, s2, s3 } = await freshStack();
+  sh(dir, ["checkout", "-q", "stack"]);
+  const at = sh(dir, ["rev-parse", "stack~3"]).trim();
+  const plan = (todo) => ({ sha: at, head: headOf(dir), branch: "stack", todo });
+  // The plan must hold exactly the commits Git would replay.
+  const missing = await writeCommitAction(repo, "rebase", plan([{ sha: s1, action: "pick" }, { sha: s2, action: "pick" }]));
+  assert.equal(missing.code, "stale");
+  const folded = await writeCommitAction(repo, "rebase",
+    plan([{ sha: s1, action: "squash" }, { sha: s2, action: "pick" }, { sha: s3, action: "pick" }]));
+  assert.equal(folded.code, "invalid", "the first kept commit has nothing to fold into");
+  const unknown = await writeCommitAction(repo, "rebase",
+    plan([{ sha: s1, action: "edit" }, { sha: s2, action: "pick" }, { sha: s3, action: "pick" }]));
+  assert.equal(unknown.code, "invalid");
+  assert.equal(headOf(dir), s3);
+
+  const fixed = await writeCommitAction(repo, "rebase",
+    plan([{ sha: s1, action: "pick" }, { sha: s2, action: "fixup" }, { sha: s3, action: "drop" }]));
+  assert.equal(fixed.ok, true, fixed.message);
+  assert.deepEqual(sh(dir, ["log", "--format=%s", "-2"]).trim().split("\n"), ["stack one", "third on main"]);
+  assert.equal(sh(dir, ["show", "HEAD:shared.txt"]).trim(), "one\ns1\ns2");
+  assert.equal(existsSync(join(dir, ".git", "rebase-merge")), false, "no rebase is left in progress");
+
+  sh(dir, ["reset", "-q", "--hard", s3]);
+  write(dir, "other.txt", "x\n");
+  const s4 = commit(dir, "stack four", { day: 14 });
+  const squashed = await writeCommitAction(repo, "rebase", plan([{ sha: s1, action: "pick" }, { sha: s2, action: "pick" },
+    { sha: s4, action: "pick" }, { sha: s3, action: "squash" }]));
+  assert.equal(squashed.ok, true, squashed.message);
+  assert.deepEqual(sh(dir, ["log", "--format=%s", "-3"]).trim().split("\n"), ["stack four", "stack two", "stack one"]);
+  assert.match(sh(dir, ["log", "-1", "--format=%B"]), /stack four[\s\S]*stack three/, "a squash keeps both messages");
+  assert.equal(sh(dir, ["show", "HEAD:shared.txt"]).trim(), "one\ns1\ns2\ns3");
+});
+
+test("rebase that stops on a conflict reports it with the operation in progress", async () => {
+  const { dir, repo, s1, s2, s3 } = await freshStack();
+  sh(dir, ["checkout", "-q", "stack"]);
+  const feature = sh(dir, ["rev-parse", "feature"]).trim();
+  const todo = [sh(dir, ["rev-parse", "main"]).trim(), s1, s2, s3].map((sha) => ({ sha, action: "pick" }));
+  const result = await writeCommitAction(repo, "rebase", { sha: feature, head: s3, branch: "stack", todo });
+  assert.equal(result.code, "conflict", result.message);
+  assert.equal(result.changes.operation?.name, "rebase");
+  assert.ok(result.changes.conflictCount > 0);
+  sh(dir, ["rebase", "--abort"]);
+  assert.equal(headOf(dir), s3);
+});
+
+test("rebase of a range holding a merge replays it only as it is", async () => {
+  const { dir, repo, tip1, other } = await fresh();
+  sh(dir, ["merge", "-q", "--no-edit", "feature"]);
+  const merge = headOf(dir);
+  const tip2 = sh(dir, ["rev-parse", "feature"]).trim();
+  const range = sh(dir, ["log", "--reverse", "--date-order", "--format=%H", `${tip1}...${merge}`]).trim().split("\n");
+  const edited = await writeCommitAction(repo, "rebase", { sha: tip1, head: merge, branch: "main",
+    todo: range.map((sha) => ({ sha, action: sha === other ? "drop" : "pick" })) });
+  assert.equal(edited.code, "invalid");
+  assert.match(edited.message, /merge commit/);
+  assert.equal(headOf(dir), merge);
+  assert.ok(range.includes(tip2));
 });
 
 // ---- hooks and the host's timeout -------------------------------------------

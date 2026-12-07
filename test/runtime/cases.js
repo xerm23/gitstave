@@ -211,7 +211,9 @@ export const cases = {
     const sources = manyRefs(); app.rowAsk = { ...commits[0], kind: "merge", branch: "main", sources, source: sources[0] };
   }),
   "Rebase dialog with 5,000 commits": overlay("rowAskDialog", "gch-ask-c0", (app) => {
-    app.rowAsk = { ...commits[0], kind: "rebase", branch: "main", replay: manyCommits() };
+    const replay = manyCommits();
+    app.rowAsk = { ...commits[0], kind: "rebase", branch: "main", replay, picked: 0, merges: false,
+      todo: replay.map((c) => ({ sha: c.hash, action: "pick", commit: c })) };
   }),
   "Cherry-pick dialog with 5,000 commits": overlay("rowAskDialog", "gch-ask-c0", (app) => {
     const list = manyCommits(); app.rowAsk = { ...commits[0], kind: "cherry", branch: "main", shas: list.map((c) => c.hash), commits: list };

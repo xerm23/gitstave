@@ -2,14 +2,14 @@
 // worktree, the cached history and changes snapshots, the folder watches, and
 // the keyboard focus. Views under ui/ only draw what this object exposes.
 import { View, div, svg } from "gpui-kit";
-import { h_flex, v_flex, v_virtual_list, VirtualListScrollHandle, InputState, TextareaState, Input } from "gpui-base";
+import { h_flex, v_flex, v_virtual_list, VirtualListScrollHandle, InputState, TextareaState, Input, Scrollbar } from "gpui-base";
 import {
   checking, closeOverlay, focused, nextCommand, notify, openOverlay, shared, setShared, panes, pickFolder, props, settings, spaces, run, commands,
   window as hostWindow,
 } from "herdr";
 import {
   resolveRepo, listWorktrees, historySnapshot, historyPage, commitDetails, commitDiff,
-  compareDetails, compareDiff, commitAncestor, commitAvailable, rebaseRange, fileHistory,
+  compareDetails, compareDiff, commitAvailable, rebaseRange, rebaseTarget, fileHistory,
 } from "../history.js";
 import { readChanges, changeDiff, writeChanges, writeDiffLines, writeCommitAction, writeOperation, writeRestoreFile, worktreeState, headCommitMessage, recentCommitMessages, recentFixupTargets, restoreFileState } from "../changes.js";
 import { listStashes, createStash, applyStash, dropStash, stashRestriction, stashFiles, stashFileDiff } from "../stashes.js";
@@ -2323,27 +2323,30 @@ export default class Gitstave extends View {
       parents: commit.parents ?? [], merge: commit.parents.length > 1,
       gen: this.gen, root: this.repo.root,
       head: this.repo.head ?? null, branch: this.repo.branch ?? null, upstream: this.currentUpstream(),
-      rebaseCheck: Boolean(this.repo.head), canRebase: false,
+      rebaseCheck: Boolean(this.repo.head), canRebase: false, rebaseMode: null,
       hostInfo: undefined,
       marks, markCommits: marks ? marks.map((sha) => this.commitOf(sha)).filter(Boolean) : null,
       anchor: { left: 4, top: 4 },
     };
     this.rowMenuRefItems(this.rowMenu);
     cx.notify();
-    // The rebase item needs a proper ancestor of the current tip: one cheap
-    // read, started here, lights the item up (or keeps it inert).
+    // The rebase item needs a commit that shares history with the current
+    // tip and is not ahead of it: an ancestor edits the commits after it, a
+    // diverged commit takes the branch's own commits onto it. One cheap read,
+    // started here, lights the item up (or keeps it inert).
     const menu = this.rowMenu;
     if (repo.branch && repo.head && commit.hash !== repo.head) {
       const hash = commit.hash, head = repo.head;
       cx.spawn(async (cx) => {
-        const ok = await commitAncestor(repo, hash, head).catch(() => false);
+        const mode = await rebaseTarget(repo, hash, head).catch(() => null);
         if (this.rowMenu === menu) {
           this.rowMenu.rebaseCheck = false;
-          this.rowMenu.canRebase = ok;
+          this.rowMenu.canRebase = Boolean(mode);
+          this.rowMenu.rebaseMode = mode;
           cx.notify();
         }
       });
-    }
+    } else menu.rebaseCheck = false;
     // The host item needs the remote's web URL: one read, and the item says
     // which remote it would open.
     if (!marks) {
@@ -2413,7 +2416,8 @@ export default class Gitstave extends View {
   // The menu's commands in their groups. Merge is shown only on a branch and
   // only when a different local or remote-tracking ref names this commit;
   // rebase is inert until the ancestry read says the commit is a proper
-  // ancestor of the tip (or the host cannot launch the editor's terminal).
+  // ancestor of the tip or diverged from it (or the host cannot launch the
+  // editor's terminal).
   // An extended selection changes cherry-pick and revert into their batch
   // forms, ordered the way git needs them; the copy, host, patch and
   // worktree items stay about the row that was clicked.
@@ -2423,8 +2427,8 @@ export default class Gitstave extends View {
   rowMenuItems() {
     const m = this.rowMenu;
     if (!m) return [];
-    const key = JSON.stringify([this.worktreeLocked(), this.repo?.bare, this.repo?.root, m.rebaseCheck, m.canRebase,
-      this.canLaunchTerminal(), m.hostInfo === undefined ? 0 : m.hostInfo]);
+    const key = JSON.stringify([this.worktreeLocked(), this.repo?.bare, this.repo?.root, m.rebaseCheck, m.canRebase, m.rebaseMode,
+      m.hostInfo === undefined ? 0 : m.hostInfo]);
     if (m.built?.key !== key) m.built = { key, groups: this.buildRowMenuItems(m) };
     return m.built.groups;
   }
@@ -2484,8 +2488,8 @@ export default class Gitstave extends View {
       groups.push([{ id: "merge", label: `Merge into ${m.branch}…`, glyph: "merge" }]);
     }
     groups.push([
-      { id: "rebase", label: "Interactive rebase to here…", glyph: "rotate-cw",
-        disabled: m.rebaseCheck || !m.canRebase || !this.canLaunchTerminal() },
+      { id: "rebase", label: m.rebaseMode === "onto" ? "Interactive rebase onto here…" : "Interactive rebase to here…", glyph: "rotate-cw",
+        disabled: m.rebaseCheck || !m.canRebase },
       { id: "reset", label: "Reset to here…", glyph: "back", danger: true },
     ]);
     groups.push([
@@ -2555,7 +2559,7 @@ export default class Gitstave extends View {
     cx.notify();
   }
 
-  // Only a host that can start a terminal may take the interactive rebase.
+  // Only a host that can start a terminal may open the merge tool.
   canLaunchTerminal() {
     return commands().some((command) => command.name === "terminal.open"
       && ["folder", "argv", "place"].every((key) => command.args.some((arg) => arg.name === key)));
@@ -2565,6 +2569,49 @@ export default class Gitstave extends View {
     this.rowInput?.release();
     this.rowInput = null;
     this.rowAsk = null;
+  }
+
+  // ---- the rebase dialog's plan -----------------------------------------
+  //
+  // The rows are the commits Git replays, oldest first, each with pick,
+  // squash, fixup or drop. A virtual list's rows take no handlers, so a click
+  // selects a row and the bar below the list (or a key) changes it.
+
+  // Why the plan cannot run yet, or null. `quiet` marks a reason that is
+  // only the plan being unchanged, which needs no red line.
+  rebasePlanProblem(ask) {
+    if (!ask || ask.replayLoading || ask.replayError || !ask.todo?.length) return { quiet: true };
+    const kept = ask.todo.filter((s) => s.action !== "drop");
+    if (kept[0] && kept[0].action !== "pick") return { text: "The first kept commit has nothing above it to fold into." };
+    const asIs = ask.todo.every((s, i) => s.action === "pick" && s.sha === ask.replay[i]?.hash);
+    if (ask.rebaseMode !== "onto" && asIs) return { quiet: true, text: "Choose an action or a new order to rewrite these commits." };
+    return null;
+  }
+
+  rebaseSelect(index, cx) {
+    const ask = this.rowAsk;
+    if (ask?.kind !== "rebase" || ask.busy || !ask.todo.length) return;
+    ask.picked = Math.max(0, Math.min(ask.todo.length - 1, index));
+    cx.notify();
+  }
+
+  rebaseSet(action, cx) {
+    const ask = this.rowAsk;
+    const step = ask?.kind === "rebase" && !ask.busy && !ask.merges ? ask.todo[ask.picked] : null;
+    if (!step) return;
+    step.action = action;
+    cx.notify();
+  }
+
+  rebaseMove(delta, cx) {
+    const ask = this.rowAsk;
+    if (ask?.kind !== "rebase" || ask.busy || ask.merges) return;
+    const from = ask.picked, to = from + delta;
+    if (!ask.todo[from] || to < 0 || to >= ask.todo.length) return;
+    const [step] = ask.todo.splice(from, 1);
+    ask.todo.splice(to, 0, step);
+    ask.picked = to;
+    cx.notify();
   }
 
   openRefAction(kind, target, cx) {
@@ -2646,17 +2693,21 @@ export default class Gitstave extends View {
     if (id === "merge") {
       this.rowAsk = { ...base, sources: m.sources, source: m.sources[0] ?? null };
     } else if (id === "rebase") {
-      if (!m.canRebase || !this.canLaunchTerminal()) { cx.notify(); return; }
-      this.rowAsk = { ...base, replay: null, replayLoading: true, replayError: null, canRebase: m.canRebase };
+      if (!m.canRebase) { cx.notify(); return; }
+      this.rowAsk = { ...base, replay: null, replayLoading: true, replayError: null, canRebase: m.canRebase, rebaseMode: m.rebaseMode,
+        todo: [], picked: 0, merges: false };
       const ask = this.rowAsk, repo = this.repo;
       cx.spawn(async (cx) => {
         let replay = null, error = null;
         try { replay = await rebaseRange(repo, m.hash, m.head); }
         catch (e) { error = String(e?.message ?? e); }
         if (this.rowAsk === ask) {
-          this.rowAsk.replay = replay;
-          this.rowAsk.replayLoading = false;
-          this.rowAsk.replayError = error;
+          ask.replay = replay;
+          ask.replayLoading = false;
+          ask.replayError = error;
+          // The plan starts as Git's own: every commit picked, oldest first.
+          ask.todo = (replay ?? []).map((c) => ({ sha: c.hash, action: "pick", commit: c }));
+          ask.merges = (replay ?? []).some((c) => c.merge);
           cx.notify();
         }
       });
@@ -2722,7 +2773,10 @@ export default class Gitstave extends View {
     if (ask.kind === "reset") plan.mode = ask.mode ?? "mixed";
     if ((ask.kind === "cherry" || ask.kind === "revert") && ask.mainline != null) plan.mainline = ask.mainline;
 
-    if (ask.kind === "rebase" && (!ask.canRebase || !ask.replay?.length || !this.canLaunchTerminal())) return;
+    if (ask.kind === "rebase") {
+      if (!ask.canRebase || this.rebasePlanProblem(ask)) return;
+      plan.todo = ask.todo.map(({ sha, action }) => ({ sha, action }));
+    }
     const action = ask.kind === "cherry" ? "cherry-pick" : ask.kind;
     const root = repo.root, gen = this.gen;
     ask.busy = true;
@@ -2732,10 +2786,7 @@ export default class Gitstave extends View {
     cx.notify();
     const prior = this.writeQueues.get(root) ?? Promise.resolve();
     const current = () => this.canWriteWorktree(gen, root) && this.rowAsk === ask;
-    const openRebase = () => run("terminal.open", {
-      place: "tab", folder: root, argv: ["git", "rebase", "-i", "--rebase-merges", "--no-autostash", "--no-update-refs", ask.hash],
-    });
-    const task = prior.catch(() => {}).then(() => writeCommitAction(repo, action, plan, current, openRebase));
+    const task = prior.catch(() => {}).then(() => writeCommitAction(repo, action, plan, current));
     this.writeQueues.set(root, task.catch(() => {}));
     cx.spawn(async (cx) => {
       let result;
@@ -2757,7 +2808,13 @@ export default class Gitstave extends View {
           reset: `Reset ${ask.branch ?? "HEAD"} to ${ask.short} (--${plan.mode}).`,
           "cherry-pick": ask.shas ? `Cherry-picked ${ask.shas.length} commits, oldest first.` : `Cherry-picked ${ask.short}.`,
           revert: ask.shas ? `Reverted ${ask.shas.length} commits, newest first.` : `Reverted ${ask.short}.`,
+          rebase: ask.rebaseMode === "onto" ? `Rebased ${ask.branch} onto ${ask.short}.` : `Rewrote ${ask.branch} after ${ask.short}.`,
         })[action] ?? "Done.");
+      } else if (result?.code === "conflict" && action === "rebase") {
+        // The rebase stopped: the dialog gives way to the conflict prompt,
+        // which asks whether to resolve by hand or with an agent.
+        if (this.rowAsk === ask) this.dismissCommitDialog();
+        this.lastMessage = `The rebase stopped on a conflict. ${result.message}`;
       } else if (result?.code === "conflict") {
         // Git stopped on conflicts and left its operation state behind: say
         // so, and leave the dialog open pointing at the worktree.
@@ -4623,18 +4680,24 @@ export default class Gitstave extends View {
       .child(div().w(60).flex_none().font_family(mono).text_size(10).text_color(t.accent).child(c.short ?? shortSha(c.hash)))
       .child(div().min_w(0).flex_1().truncate().text_size(10.5).child(c.subject ?? ""))
       .when(Boolean(c.merge), (e) => e.child(div().flex_none().text_size(9).text_color(t.dim).child("merge")));
-    const card = (w, title, body, actions) => v_flex().w(Math.max(1, Math.min(w, this.width - 12))).flex_none().max_h(Math.max(1, Math.min(480, this.height - 12))).overflow_y_scrollbar().p(16).gap(10).rounded(8)
-      .bg(t.surface).border_1().border_color(t.border)
-      .child(div().id("gch-ask-title").text_size(13).font_semibold().text_color(t.foreground).child(title))
-      .children(body.filter(Boolean))
-      .when(Boolean(ask.error), (e) => e.child(div().id("gch-ask-error").text_size(10.5).text_color(t.ansi1)
-        .cursor_pointer().hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => { cx.write_to_clipboard(String(ask.error)); this.lastMessage = "Copied."; cx.notify(); })
-        .child(ask.error)))
-      .child(h_flex().gap(7).items_center()
-        .when(ask.busy, (e) => e.child(div().text_size(10).text_color(t.dim).child("running…")))
-        .child(div().flex_1())
-        .children(actions.filter(Boolean)));
+    // As tall as what it holds, up to maxH, and scrolling past that: an
+    // `overflow_y_scrollbar` area fills its max height whatever it holds and
+    // left an empty band under the buttons (the checkout dialog's fix).
+    const maxH = Math.max(3, Math.min(480, this.height - 12));
+    const card = (w, title, body, actions) => v_flex().relative().w(Math.max(1, Math.min(w, this.width - 12))).flex_none()
+      .max_h(maxH).rounded(8).overflow_hidden().bg(t.surface).border_1().border_color(t.border)
+      .child(v_flex().id("gch-ask-card").w_full().max_h(maxH - 2).overflow_y_scroll().p(16).gap(10)
+        .child(div().id("gch-ask-title").text_size(13).font_semibold().text_color(t.foreground).child(title))
+        .children(body.filter(Boolean))
+        .when(Boolean(ask.error), (e) => e.child(div().id("gch-ask-error").text_size(10.5).text_color(t.ansi1)
+          .cursor_pointer().hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => { cx.write_to_clipboard(String(ask.error)); this.lastMessage = "Copied."; cx.notify(); })
+          .child(ask.error)))
+        .child(h_flex().gap(7).items_center()
+          .when(ask.busy, (e) => e.child(div().text_size(10).text_color(t.dim).child("running…")))
+          .child(div().flex_1())
+          .children(actions.filter(Boolean))))
+      .child(Scrollbar.vertical("gch-ask-card").absolute().inset_0());
 
     if (ask.kind === "branch" || ask.kind === "tag") {
       return v_flex().id("gch-ask").absolute().inset_0().items_center().justify_center()
@@ -4690,19 +4753,55 @@ export default class Gitstave extends View {
     }
 
     if (ask.kind === "rebase") {
-      const replay = ask.replay ?? [];
+      const todo = ask.todo ?? [];
+      const step = todo[ask.picked] ?? null;
+      const problem = this.rebasePlanProblem(ask);
+      const editable = !ask.merges && todo.length > 0;
+      const actionColor = { pick: t.ansi2, squash: t.ansi3, fixup: t.ansi5, drop: t.ansi1 };
+      const todoRow = (s, i) => h_flex().id(`gch-ask-c${i}`).h(22).px(6).gap(7).items_center().rounded(4).cursor_pointer()
+        .when(editable && i === ask.picked, (e) => e.bg(t.selected))
+        .when(editable, (e) => e.child(div().w(40).flex_none().text_size(10).font_semibold()
+          .text_color(actionColor[s.action] ?? t.muted).child(s.action)))
+        .child(div().w(60).flex_none().font_family(mono).text_size(10).text_color(t.accent).child(s.commit?.short ?? shortSha(s.sha)))
+        .child(div().min_w(0).flex_1().truncate().text_size(10.5)
+          .when(s.action === "drop", (e) => e.line_through().text_color(t.dim))
+          .child(s.commit?.subject ?? ""))
+        .when(Boolean(s.commit?.merge), (e) => e.child(div().flex_none().text_size(9).text_color(t.dim).child("merge")));
+      const actions = [["pick", "Pick"], ["squash", "Squash"], ["fixup", "Fixup"], ["drop", "Drop"]];
       return v_flex().id("gch-ask").absolute().inset_0().items_center().justify_center()
         .bg(`${t.background}e6`)
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .child(card(440, `Rebase onto ${ask.short}`, [
-          div().text_size(11).text_color(t.muted).child(`Commits Git will replay on ${ask.branch ?? "detached HEAD"}:`),
+        .child(card(460, ask.rebaseMode === "onto"
+          ? `Rebase ${ask.branch ?? "HEAD"} onto ${ask.short}` : `Rewrite ${ask.branch ?? "HEAD"} after ${ask.short}`, [
+          div().text_size(11).text_color(t.muted).child(ask.rebaseMode === "onto"
+            ? `Commits of ${ask.branch ?? "detached HEAD"} Git will move onto ${ask.short}, oldest first:`
+            : `Commits Git will replay on ${ask.branch ?? "detached HEAD"}, oldest first:`),
           ask.replayLoading ? div().text_size(11).text_color(t.dim).child("reading…") : null,
           ask.replayError ? div().text_size(10.5).text_color(t.ansi1).child(ask.replayError) : null,
-          replay.length > 0 && list("gch-ask-replay", replay, 22, (c) => c.hash, commitRow),
+          !ask.replayLoading && !ask.replayError && !todo.length
+            ? div().id("gch-ask-replay-empty").text_size(10.5).text_color(t.dim)
+              .child(`Nothing to replay: ${ask.short} already holds every change of ${ask.branch ?? "HEAD"}.`) : null,
+          todo.length > 0 && list("gch-ask-replay", todo, 22, (s) => s.sha, todoRow, (key, cx) => {
+            if (this.rowAsk !== ask) return;
+            this.rebaseSelect(todo.findIndex((s) => s.sha === key), cx);
+          }),
+          editable && h_flex().id("gch-ask-plan").gap(5).items_center()
+            .children(actions.map(([action, label]) => actionButton(`gch-ask-act-${action}`, label,
+              (cx) => this.rebaseSet(action, cx), t, { compact: true, active: step?.action === action, disabled: ask.busy })))
+            .child(div().flex_1())
+            .child(actionButton("gch-ask-up", "Move up", (cx) => this.rebaseMove(-1, cx), t,
+              { compact: true, disabled: ask.busy || ask.picked <= 0 }))
+            .child(actionButton("gch-ask-down", "Move down", (cx) => this.rebaseMove(1, cx), t,
+              { compact: true, disabled: ask.busy || ask.picked >= todo.length - 1 })),
+          problem?.text ? div().id("gch-ask-plan-problem").text_size(10.5)
+            .text_color(problem.quiet ? t.dim : t.ansi1).child(problem.text) : null,
+          div().text_size(9.5).text_color(t.dim).child(ask.merges
+            ? "This range holds a merge commit, so Git replays it as it is, merges kept."
+            : "Squash and fixup fold a commit into the one above it; squash keeps both messages. "
+              + "Up and Down select a commit, Alt+Up and Alt+Down move it, P, S, F and D set its action."),
           div().text_size(9.5).text_color(t.dim)
-            .child("Opens Git's interactive editor in a new terminal tab rooted at this worktree; merge topology is preserved (--rebase-merges)."),
-        ], [cancel(), run("Open in terminal", (cx) => this.commitAskExec(cx),
-          { disabled: ask.replayLoading || Boolean(ask.replayError) })]));
+            .child("If Git stops on a conflict, Gitstave asks whether to resolve it yourself or with an agent."),
+        ], [cancel(), run("Rebase", (cx) => this.commitAskExec(cx), { disabled: Boolean(problem) })]));
     }
 
     if (ask.kind === "reset") {
@@ -6187,7 +6286,21 @@ export default class Gitstave extends View {
       return;
     }
     if (this.rowAsk) {
-      if (key === "escape") { this.dismissCommitDialog(); this.handle.focus(); cx.stop_propagation(); cx.notify(); }
+      if (key === "escape") { this.dismissCommitDialog(); this.handle.focus(); cx.stop_propagation(); cx.notify(); return; }
+      // The rebase plan's keys: select, move, set the action, run.
+      const ask = this.rowAsk;
+      if (ask.kind === "rebase" && !ask.busy && !ask.conflicted) {
+        const alt = e.modifiers?.alt;
+        const plain = !e.modifiers?.control && !e.modifiers?.platform && !alt && !e.modifiers?.shift;
+        const action = { p: "pick", s: "squash", f: "fixup", d: "drop" }[key];
+        if (key === "up" || key === "down") {
+          if (alt) this.rebaseMove(key === "up" ? -1 : 1, cx);
+          else this.rebaseSelect(ask.picked + (key === "up" ? -1 : 1), cx);
+        } else if (action && plain) this.rebaseSet(action, cx);
+        else if (key === "enter" && plain) this.commitAskExec(cx);
+        else return;
+        cx.stop_propagation();
+      }
       return;
     }
     // A dialog owns the keyboard: no shortcut of the view behind it runs, and

@@ -140,7 +140,7 @@ node --test test/runtime-render.test.mjs
   over a staged and unstaged tree, cherry-pick and revert of plain commits
   and of merges by mainline, "checkout" refused as an unknown action (the
   checkout dialog owns it), a conflicted revert reporting its resolvable
-  operation state, isCurrent cancellation, queued interactive rebase launch, same-commit branch switches, replaced worktree identities, and a linked worktree whose
+  operation state, isCurrent cancellation, the rebase plan onto a diverged commit or after an ancestor (HEAD, a commit ahead of it, an unrelated root, an unchanged plan after an ancestor, a plan missing a commit, an unknown action and a first commit folded into nothing refused; reorder, fixup, squash and drop applied; a conflict reported with the rebase in progress; a range with a merge only as it is; a rebase queued behind a moved HEAD stale), same-commit branch switches, replaced worktree identities, and a linked worktree whose
   writes leave the main checkout untouched. Also commits and commit actions
   under hooks: a slow pre-commit hook is given the host's maximum timeout,
   and a command the host rejects (a hook sleeping past a lowered exec cap)
@@ -155,8 +155,10 @@ node --test test/runtime-render.test.mjs
   divergent branches with the sides flipping on order, renames and binary
   files between arbitrary snapshots, file paging, invalid or missing commit
   refusals; compareDiff() for text, renames, binary, oversized and unchanged
-  files; commitAncestor() in both directions; and rebaseRange() replaying
-  oldest-first with merge topology marked.
+  files; commitAncestor() in both directions; rebaseTarget() telling an
+  ancestor from a diverged commit and refusing the tip, a descendant and an
+  unrelated root; and rebaseRange() replaying oldest-first with merge
+  topology marked, leaving out commits the new base already holds.
 - `history.test.js`: all-refs and current-branch snapshots, ref decorations,
   detached worktree-only commits across pages, page boundaries against a
   one-shot lane layout, and refs moving mid-scroll.
@@ -220,9 +222,13 @@ node --test test/runtime-render.test.mjs
   picker, Reset's explicit Hard confirmation, the merge mainline picker -
   the stale HEAD/worktree refusals
   before any write, the conflicted outcome keeping the dialog open pointing
-  at the operation state, the rebase preview and its terminal handoff
-  (`git rebase -i --rebase-merges` in a tab rooted at the worktree, refused
-  when HEAD moved), host command capability checks, and the post-action refreshes. Phase 3: Ctrl+click
+  at the operation state, the rebase dialog's plan (rows selected by click
+  and Up/Down, actions set from the bar and by P, S, F and D, Alt+Up/Down
+  moving a commit, an unchanged plan after an ancestor and a squashed first
+  commit refused, the written todo, HEAD moved refused, the onto mode running
+  at once, a conflict closing the dialog for the conflict prompt, a merge
+  range without the plan bar, an empty range), no terminal needed for the
+  rebase item, and the post-action refreshes. Phase 3: Ctrl+click
   building, removing and replacing the ordered pair, a normal click returning
   to a single selection, the comparison drawer with both IDs and its way
   back to the parent-based diff, files opening in the phase-1 preview keyed
@@ -339,8 +345,13 @@ Fixtures live in the system temp folder and are removed when each file ends.
   keyboard menus and drawer actions. The diff UI tests cover context,
   whitespace, find, copying selected lines and side-by-side pairing.
 
+- `app-home.mjs` gives `changes.js` a temporary app home for the files it
+  hands Git, such as the rebase plan. Import it before any module that loads
+  `changes.js` (`commit-actions.test.js` and `undo.test.mjs` do).
 - `undo.test.mjs` covers ref-only Undo for commit, amend, reset, merge,
-  rebase, branch deletion and stash drop, with real Git. It exercises
+  rebase (from the branch controls and from the History rebase dialog, after
+  an ancestor and onto a diverged commit), branch deletion and stash drop,
+  with real Git. It exercises
   stale reviews, reused branch names, changed stash stacks, active
   operations, live push destinations and unavailable remotes.
 - `ui-undo.test.js` drives the real Reflog and Undo controls against Git,

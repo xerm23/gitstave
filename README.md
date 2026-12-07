@@ -63,6 +63,20 @@ returns to the graph.
 Right-click a commit or press Shift+F10 on the selected row for its actions.
 Copy its SHA, subject or message, open its GitHub or GitLab permalink, save a
 patch to a chosen folder, or create a detached worktree at the commit.
+**Interactive rebase** opens a dialog listing the commits Git will replay,
+oldest first, and runs the rebase in Gitstave when you press **Rebase**. On an
+earlier commit of the current branch it rewrites the commits after it (**to
+here**); on a commit of a diverged branch, such as another branch's tip, it
+moves the current branch's own commits onto it (**onto here**). Click a commit,
+or move to it with Up and Down, and give it **Pick**, **Squash**, **Fixup** or
+**Drop** (or press P, S, F or D); **Move up** and **Move down** (Alt+Up and
+Alt+Down) change the order. Squash and fixup fold a commit into the one above
+it, and squash keeps both messages. After an earlier commit, Rebase stays
+unavailable until the plan changes something. A range that holds a merge
+commit is replayed as it is, merges kept. If Git stops on a conflict, the
+dialog closes and Gitstave asks whether to resolve it yourself or hand it to
+an agent. Undo restores the branch afterwards. The item is unavailable on
+HEAD, on a commit ahead of HEAD and on a commit that shares no history with it.
 The commit drawer offers these actions too, as the last row of its header.
 Choose **Restore a file** from the menu or drawer and pick a file. You can also right-click a file in the
 drawer to restore its working copy from that commit. Gitstave asks before

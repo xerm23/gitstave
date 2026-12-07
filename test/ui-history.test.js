@@ -828,13 +828,15 @@ test("a conflicted action keeps the dialog open pointing at the operation state"
   }
 });
 
-test("Interactive rebase previews the replayed commits and hands off to a terminal", async () => {
+test("Rebase dialog edits the plan after an ancestor and runs it in Gitstave", async () => {
   const { client, host, backend, bench } = newClient();
+  const key = (k, modifiers = {}) => client.keyDown({ key: k, keystroke: k, modifiers }, host.cx);
   try {
     assert.equal(await host.settle(), true);
     backend.rebaseReplay = [
       { hash: hash(8), short: "00000008", subject: "commit 8", merge: false },
-      { hash: hash(9), short: "00000009", subject: "commit 9", merge: true },
+      { hash: hash(9), short: "00000009", subject: "commit 9", merge: false },
+      { hash: hash(10), short: "00000010", subject: "commit 10", merge: false },
     ];
     secondaryClick(client, host, hash(7), menuEvent(100, 0, 200, 174));
     assert.equal(await host.settle(), true);
@@ -846,39 +848,140 @@ test("Interactive rebase previews the replayed commits and hands off to a termin
     assert.equal(await host.settle(), true);
     const root = () => client.render(host.cx);
     assert.deepEqual(backend.rebaseCalls, [{ base: hash(7), tip: hash(999) }]);
-    assert.equal(findByText(root(), "commit 9") != null, true, "the replay list is drawn");
-    assert.equal(findByText(root(), "merge") != null, true, "merge topology is shown");
-    const okDisabled = () => findById(root(), "gch-ask-ok").attrs.on_click;
+    assert.ok(findByText(root(), `Rewrite main after ${client.rowAsk.short}`));
+    assert.ok(findByText(root(), "commit 10"), "the replay list is drawn");
+    assert.equal(findByText(root(), "Open in terminal"), null, "no terminal hand-off is offered");
+    const ok = () => findById(root(), "gch-ask-ok");
+    assert.equal(ok().attrs.opacity, 0.45, "an unchanged plan after an ancestor would change nothing");
+    assert.ok(findById(root(), "gch-ask-plan-problem"));
 
-    // The handoff: a terminal tab rooted at the worktree, running Git's own
-    // editor with the topology preserved.
-    okDisabled()({}, host.cx);
+    // A click selects a row and the bar sets its action; keys do the same.
+    clickListRow(root(), "gch-ask-c1", host.cx);
+    assert.equal(client.rowAsk.picked, 1);
+    findById(root(), "gch-ask-act-fixup").attrs.on_click({}, host.cx);
+    assert.equal(client.rowAsk.todo[1].action, "fixup");
+    key("down");
+    key("d");
+    assert.equal(client.rowAsk.todo[2].action, "drop");
+    key("up", { alt: true });
+    assert.deepEqual(client.rowAsk.todo.map((s) => [s.sha, s.action]),
+      [[hash(8), "pick"], [hash(10), "drop"], [hash(9), "fixup"]]);
+    assert.equal(client.rowAsk.picked, 1, "the moved commit stays selected");
+
+    // The first kept commit cannot fold into anything.
+    key("up");
+    key("s");
+    assert.ok(findByText(root(), "The first kept commit has nothing above it to fold into."));
+    assert.equal(ok().attrs.opacity, 0.45);
+    key("enter");
     assert.equal(await host.settle(), true);
-    assert.deepEqual(bench.runs, [[
-      "terminal.open",
-      { place: "tab", folder: bench.repo, argv: ["git", "rebase", "-i", "--rebase-merges", "--no-autostash", "--no-update-refs", hash(7)] },
-    ]]);
-    assert.equal(client.rowAsk, null);
-    assert.match(client.lastMessage, /terminal/);
+    assert.equal((backend.actionWrites ?? []).length, 0, "a refused plan writes nothing");
+    key("p");
 
-    // A HEAD that moved since the menu opened is refused before the launch.
-    backend.rebaseReplay = [{ hash: hash(8), short: "00000008", subject: "commit 8", merge: false }];
+    ok().attrs.on_click({}, host.cx);
+    assert.equal(await host.settle(), true);
+    const write = backend.actionWrites.at(-1);
+    assert.equal(write.action, "rebase");
+    assert.deepEqual(write.plan.todo, [
+      { sha: hash(8), action: "pick" }, { sha: hash(10), action: "drop" }, { sha: hash(9), action: "fixup" },
+    ]);
+    assert.equal(write.plan.sha, hash(7));
+    assert.equal(client.rowAsk, null);
+    assert.match(client.lastMessage, /Rewrote main after/);
+    assert.deepEqual(bench.runs ?? [], [], "nothing opens a terminal");
+
+    // A HEAD that moved since the menu opened is refused before the write.
     secondaryClick(client, host, hash(7), menuEvent(100, 0, 200, 174));
     await host.settle();
     clickListRow(bodyOf(client, host), "gch-menu-rebase", host.cx);
     await host.settle();
+    key("d");
     client.repo.head = hash(1);
-    findById(root(), "gch-ask-ok").attrs.on_click({}, host.cx);
+    ok().attrs.on_click({}, host.cx);
     assert.equal(await host.settle(), true);
     assert.match(client.rowAsk.error, /HEAD moved/);
-    assert.equal(bench.runs.length, 1, "no second terminal was launched");
+    assert.equal(backend.actionWrites.length, 1, "no second write");
     assert.deepEqual(bench.errors, []);
   } finally {
     host.shutdown();
   }
 });
 
-// ---------------------------------------------------------------- phase 3
+test("Rebase onto a diverged commit runs at once, hands conflicts to the prompt, and keeps merges as they are", async () => {
+  const { client, host, backend, bench } = newClient();
+  const open = async () => {
+    secondaryClick(client, host, hash(7), menuEvent(100, 0, 200, 174));
+    assert.equal(await host.settle(), true);
+    clickListRow(bodyOf(client, host), "gch-menu-rebase", host.cx);
+    assert.equal(await host.settle(), true);
+  };
+  try {
+    assert.equal(await host.settle(), true);
+    backend.rebaseTargetResult = "onto";
+    backend.rebaseReplay = [{ hash: hash(8), short: "00000008", subject: "commit 8", merge: false }];
+    secondaryClick(client, host, hash(7), menuEvent(100, 0, 200, 174));
+    assert.equal(await host.settle(), true);
+    assert.equal(client.rowMenu.canRebase, true);
+    assert.equal(client.rowMenu.rebaseMode, "onto");
+    assert.ok(findByText(bodyOf(client, host), "Interactive rebase onto here…"));
+
+    clickListRow(bodyOf(client, host), "gch-menu-rebase", host.cx);
+    assert.equal(await host.settle(), true);
+    const root = () => client.render(host.cx);
+    const ok = () => findById(root(), "gch-ask-ok");
+    assert.ok(findByText(root(), `Rebase main onto ${client.rowAsk.short}`));
+    assert.ok(findByText(root(), `Commits of main Git will move onto ${client.rowAsk.short}, oldest first:`));
+    assert.ok(findByText(root(), "Rebase"), "the button says Rebase");
+    assert.notEqual(ok().attrs.opacity, 0.45, "moving the commits as they are is a change");
+    ok().attrs.on_click({}, host.cx);
+    assert.equal(await host.settle(), true);
+    assert.deepEqual(backend.actionWrites.at(-1).plan.todo, [{ sha: hash(8), action: "pick" }]);
+    assert.equal(client.rowAsk, null);
+    assert.match(client.lastMessage, /Rebased main onto/);
+
+    // A conflict closes the dialog so the conflict prompt can ask how to resolve it.
+    backend.actionResult = { ok: false, code: "conflict", message: "could not apply 00000008", changes: null };
+    await open();
+    ok().attrs.on_click({}, host.cx);
+    assert.equal(await host.settle(), true);
+    assert.equal(client.rowAsk, null, "the dialog gives way to the conflict prompt");
+    assert.match(client.lastMessage, /stopped on a conflict/);
+    backend.actionResult = null;
+
+    // A range holding a merge is replayed as it is: no plan bar.
+    backend.rebaseReplay = [
+      { hash: hash(8), short: "00000008", subject: "commit 8", merge: false },
+      { hash: hash(9), short: "00000009", subject: "commit 9", merge: true },
+    ];
+    await open();
+    assert.equal(findById(root(), "gch-ask-plan"), null);
+    assert.ok(findByText(root(), "This range holds a merge commit, so Git replays it as it is, merges kept."));
+    client.keyDown({ key: "d", keystroke: "d", modifiers: {} }, host.cx);
+    assert.equal(client.rowAsk.todo[0].action, "pick", "a merge range takes no edits");
+    findById(root(), "gch-ask-cancel").attrs.on_click({}, host.cx);
+
+    // A base that already holds every change: the dialog says so and cannot run.
+    const writes = backend.actionWrites.length;
+    backend.rebaseReplay = [];
+    await open();
+    assert.ok(findById(root(), "gch-ask-replay-empty"));
+    assert.equal(ok().attrs.opacity, 0.45);
+    ok().attrs.on_click({}, host.cx);
+    assert.equal(await host.settle(), true);
+    assert.equal(backend.actionWrites.length, writes, "nothing to replay writes nothing");
+    findById(root(), "gch-ask-cancel").attrs.on_click({}, host.cx);
+
+    // A commit ahead of HEAD (or one with no shared history) keeps the item inert.
+    backend.rebaseTargetResult = null;
+    secondaryClick(client, host, hash(7), menuEvent(100, 0, 200, 174));
+    assert.equal(await host.settle(), true);
+    assert.equal(client.rowMenu.canRebase, false);
+    assert.equal(findById(bodyOf(client, host), "gch-menu-rebase").attrs.opacity, 0.45);
+    assert.deepEqual(bench.errors, []);
+  } finally {
+    host.shutdown();
+  }
+});
 
 test("Ctrl+click builds, removes and extends the ordered selection; a normal click returns to one", async () => {
   const { client, host, bench, backend } = newClient();
@@ -1126,7 +1229,7 @@ test("zoomed divider releases anywhere and the area keeps measuring while detail
   } finally { host.shutdown(); }
 });
 
-test("the current tip and detached checkout cannot open a rebase, and the host must support its arguments", async () => {
+test("the current tip and detached checkout cannot open a rebase, and no terminal is needed for it", async () => {
   const { client, host, bench, backend } = newClient();
   try {
     await host.settle();
@@ -1140,10 +1243,11 @@ test("the current tip and detached checkout cannot open a rebase, and the host m
     assert.equal(client.rowMenu.canRebase, false);
     assert.deepEqual(backend.ancestorCalls ?? [], []);
     client.repo.branch = "main";
-    bench.commands = [{ name: "terminal.open", args: [{ name: "argv" }] }];
+    bench.commands = [];
     secondaryClick(client, host, hash(4), menuEvent(100, 0, 50, 40));
     await host.settle();
-    assert.equal(findById(bodyOf(client, host), "gch-menu-rebase").attrs.opacity, 0.45);
+    assert.notEqual(findById(bodyOf(client, host), "gch-menu-rebase").attrs.opacity, 0.45,
+      "the rebase runs in Gitstave, so a host without terminal.open still offers it");
   } finally { host.shutdown(); }
 });
 
@@ -1569,7 +1673,8 @@ test("the worktree menu, the rebase preview and the picked commits are virtual l
     client.worktreesOpen = false;
     const commits = Array.from({ length: 3000 }, (_, i) => ({ hash: hash(i), short: hash(i).slice(0, 8), subject: "c" + i }));
     const base = { hash: hash(1), short: "00000001", subject: "one", branch: "main" };
-    client.rowAsk = { ...base, kind: "rebase", replay: commits, replayLoading: false };
+    client.rowAsk = { ...base, kind: "rebase", replay: commits, replayLoading: false, picked: 0, merges: false,
+      todo: commits.map((c) => ({ sha: c.hash, action: "pick", commit: c })) };
     built(3000);
     client.rowAsk = { ...base, kind: "cherry", shas: commits.map((c) => c.hash), commits };
     built(3000);

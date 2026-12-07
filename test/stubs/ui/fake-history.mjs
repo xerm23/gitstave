@@ -161,6 +161,15 @@ export async function commitAncestor(repo, base, tip) {
   return c.ancestorResult ?? true;
 }
 
+// The row menu's rebase read: backend.rebaseTargetResult answers it
+// ("ancestor" unless set; "onto" or null for the other cases).
+export async function rebaseTarget(repo, base, tip) {
+  const c = ctl();
+  (c.ancestorCalls ??= []).push({ base, tip });
+  await sleep(c.ancestorDelay ?? 0);
+  return c.rebaseTargetResult === undefined ? "ancestor" : c.rebaseTargetResult;
+}
+
 export async function rebaseRange(repo, base, tip) {
   const c = ctl();
   (c.rebaseCalls ??= []).push({ base, tip });

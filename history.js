@@ -142,10 +142,19 @@
 //   commitAncestor(repo, base, tip) -> Promise<boolean>
 //     True when base is an ancestor of tip (`git merge-base --is-ancestor`).
 //
+//   rebaseTarget(repo, base, tip) -> Promise<"ancestor"|"onto"|null>
+//     Whether an interactive rebase of tip onto base has anything to replay:
+//     "ancestor" when base is a proper ancestor of tip (the commits after it
+//     are edited in place), "onto" when the two have diverged from a common
+//     commit (tip's own commits move onto base), and null when base is tip,
+//     a descendant of it, or shares no history with it.
+//
 //   rebaseRange(repo, base, tip) -> Promise<commit[]>
 //     The commits Git will replay when rebasing tip onto base, oldest first:
-//     `git log --reverse base..tip`. commit = { hash, short, parents,
-//     subject, merge }, so a range containing merges can be shown as such.
+//     `git log --reverse --cherry-pick --right-only base...tip`, so a commit
+//     whose change base already holds is left out, as Git leaves it out.
+//     commit = { hash, short, parents, subject, merge }, so a range containing
+//     merges can be shown as such.
 //
 //   All errors are thrown Error objects carrying Git's own message. historyPage
 //   uses snapshot.tips, not live refs; create a new snapshot to see new commits.
@@ -856,14 +865,31 @@ export async function commitAncestor(repo, base, tip) {
   return result.code === 0;
 }
 
+/** How an interactive rebase of `tip` onto `base` would go: "ancestor" when
+ *  base is a proper ancestor of tip, "onto" when they diverged from a common
+ *  commit, null when there is nothing to replay or no shared history. */
+export async function rebaseTarget(repo, base, tip) {
+  const root = repo?.root;
+  if (!root) throw new Error("rebaseTarget needs a resolved repository");
+  if (!objectId(base) || !objectId(tip) || base === tip) return null;
+  const result = await git(root, [...READ, ...FULL_IDS, "merge-base", base, tip]);
+  // Exit 1 with no output: the two share no history.
+  if (result.code === 1 && !result.stdout.trim()) return null;
+  if (result.code !== 0) throw new Error(gitError(result, "git merge-base failed"));
+  const fork = result.stdout.trim();
+  if (fork === tip) return null;
+  return fork === base ? "ancestor" : "onto";
+}
+
 /** The commits Git will replay when rebasing `tip` onto `base`, oldest first.
+ *  Commits whose change base already holds are left out, as Git drops them.
  *  Merge commits carry their parents so the range can show its topology. */
 export async function rebaseRange(repo, base, tip) {
   const root = repo?.root;
   if (!root) throw new Error("rebaseRange needs a resolved repository");
   if (!objectId(base) || !objectId(tip)) throw new Error("Invalid commit identity");
   const result = await git(root, [...READ, ...FULL_IDS, "log", "-z", "--reverse", "--date-order",
-    "--format=%H%x00%h%x00%P%x00%s", `${base}..${tip}`, "--"]);
+    "--cherry-pick", "--right-only", "--format=%H%x00%h%x00%P%x00%s", `${base}...${tip}`, "--"]);
   if (result.code !== 0) throw new Error(gitError(result, "git log failed"));
   // Like parseLog: the format's own NULs separate the fields, -z NUL-terminates
   // the record, so the stream is one flat NUL-separated field list chunked by

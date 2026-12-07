@@ -176,7 +176,7 @@
 //   bytes and line endings, skipping paths already ignored, and reporting
 //   paths a nested ignore file keeps visible after the write.
 import { git, HOOK_TIMEOUT_MS } from "./git.js";
-import { prepareInteractiveUndo, recordHeadUndo, recordInteractiveUndo, recordOperationUndo } from "./undo-record.js";
+import { recordHeadUndo, recordOperationUndo } from "./undo-record.js";
 import { appHome, readTextFile } from "herdr";
 // Hunk patches and large Commit all path lists reach Git as files since
 // Herdr's exec takes no stdin. The host grants one write root for them,
@@ -2014,25 +2014,26 @@ const RESET_MODES = new Set(["soft", "mixed", "hard"]);
 /**
  * One commit action from the History row menu, serialized with stage, unstage
  * and commit on the same queue. `plan` is the state the menu captured:
- *   { sha, head, branch?, name?, ref?, mode?, mainline?, shas? }
+ *   { sha, head, branch?, name?, ref?, mode?, mainline?, shas?, todo? }
  * `head` is the HEAD the row was right-clicked under (required for the
  * actions; a mismatch refuses as stale), `ref` the full name of the
  * merge source, `mode` the reset mode, `mainline` the
  * chosen parent of a merge cherry-pick/revert. `shas` is an ordered list of
  * full ids for a cherry-pick or a revert of several commits in one git
  * command: the caller passes cherry-picks oldest first and reverts newest
- * first, and a list holding a merge is refused as invalid.
+ * first, and a list holding a merge is refused as invalid. `todo` is the
+ * rebase plan: every commit Git would replay onto `sha`, in replay order,
+ * as `{ sha, action }` with pick, squash, fixup or drop (see runRebase).
  * @param {{root: string, gitDir: string}} repo
  * @param {"branch"|"tag"|"merge"|"reset"|"cherry-pick"|"revert"|"rebase"} action
  * @param {object} plan
  * @param {boolean|(() => boolean)} [isCurrent] false once the worktree is no longer shown
- * @param {(() => void)} [openRebase] launch the interactive Git terminal after validation inside the queue
  * @returns {Promise<object>} WriteResult, as documented above. A Git failure
  *   that left a merge/rebase/cherry-pick/revert in progress or conflicts
  *   behind reports code "conflict" with Git's own message, so the caller can
  *   point at the operation state instead of a plain error.
  */
-export async function writeCommitAction(repo, action, plan = {}, isCurrent, openRebase) {
+export async function writeCommitAction(repo, action, plan = {}, isCurrent) {
   const root = rootOf(repo);
   gitDirOf(repo);
   const act = String(action ?? "");
@@ -2128,18 +2129,7 @@ export async function writeCommitAction(repo, action, plan = {}, isCurrent, open
     if ((act === "rebase" || act === "merge") && !before.branch) {
       return writeResult(act, "invalid", "Check out a branch before running this action.", before);
     }
-    if (act === "rebase") {
-      if (typeof openRebase !== "function" || sha === before.head) {
-        return writeResult(act, "invalid", "Choose an earlier commit on the current branch.", before);
-      }
-      const ancestry = await git(root, [...READ, "merge-base", "--is-ancestor", sha, before.head]);
-      if (ancestry.code !== 0) return writeResult(act, "stale", "The rebase base is no longer an ancestor.", before);
-      const undo = await prepareInteractiveUndo(repo, before, sha);
-      if (!current()) return writeResult(act, "cancelled", "The rebase dialog is no longer current.", before);
-      await openRebase();
-      recordInteractiveUndo(repo, undo);
-      return writeResult(act, "ok", "Interactive rebase requested in a new terminal tab.", null);
-    }
+    if (act === "rebase") return runRebase(repo, sha, plan.todo, before, current);
 
     if (act === "branch" || act === "tag") {
       const name = typeof plan.name === "string" ? plan.name.trim() : "";
@@ -2237,6 +2227,101 @@ export async function writeCommitAction(repo, action, plan = {}, isCurrent, open
     }
     return writeResult(act, "git-error", message, changes, result.stderr);
   });
+}
+
+const TODO_ACTIONS = new Set(["pick", "squash", "fixup", "drop"]);
+
+// The todo reaches Git as a file in the patch grant, copied over Git's own by
+// the sequence editor; GIT_EDITOR=true keeps a squash's combined message.
+// Both are set in the alias, so the inherited environment cannot override
+// them. An empty file name keeps Git's own todo.
+const REBASE_ALIAS = "alias.gitstave-rebase=!f() { GITSTAVE_TODO=\"$1\"; export GITSTAVE_TODO; shift; "
+  + "GIT_EDITOR=true GIT_SEQUENCE_EDITOR='[ -z \"$GITSTAVE_TODO\" ] || cp \"$GITSTAVE_TODO\"' git rebase \"$@\"; }; f";
+
+// Rebase HEAD's branch on `sha` with the dialog's plan, inside the commit
+// queue. `todo` lists every commit Git would replay, in the order to replay
+// them, each with pick, squash, fixup or drop; it is checked against a fresh
+// read of that range. A range holding a merge is replayed as it is, merges
+// kept, and its todo must be the range in order with every commit picked.
+async function runRebase(repo, sha, todo, before, current) {
+  const root = repo.root, act = "rebase";
+  if (sha === before.head) return writeResult(act, "invalid", "Choose a commit other than HEAD.", before);
+  // Any commit that shares history with HEAD and is not ahead of it: an
+  // ancestor edits the commits after it, a diverged one takes HEAD's own
+  // commits onto it.
+  const fork = await git(root, [...READ, "merge-base", sha, before.head]);
+  const forkSha = fork.code === 0 ? fork.stdout.trim() : "";
+  if (!forkSha) return writeResult(act, "invalid", "That commit shares no history with HEAD.", before);
+  if (forkSha === before.head) {
+    return writeResult(act, "invalid", "HEAD is already behind that commit; there is nothing to replay.", before);
+  }
+  const range = await git(root, [...READ, "log", "-z", "--reverse", "--date-order", "--cherry-pick", "--right-only",
+    "--format=%H%x00%P", `${sha}...${before.head}`, "--"]);
+  if (range.code !== 0) return writeResult(act, "git-error", gitMessage(range), before);
+  const fields = range.stdout.split("\0");
+  const replay = [];
+  for (let i = 0; i + 1 < fields.length; i += 2) {
+    const id = fields[i].replace(/^\n/, "");
+    if (id) replay.push({ sha: id, merge: fields[i + 1].trim().split(" ").length > 1 });
+  }
+  const steps = Array.isArray(todo) ? todo.map((step) => ({ sha: String(step?.sha ?? ""), action: String(step?.action ?? "") })) : null;
+  if (!steps || steps.length !== replay.length || new Set(steps.map((s) => s.sha)).size !== steps.length
+    || !steps.every((s) => replay.some((r) => r.sha === s.sha))) {
+    return writeResult(act, "stale", "The commits to replay changed. Open the row again.", before);
+  }
+  if (!steps.every((s) => TODO_ACTIONS.has(s.action))) {
+    return writeResult(act, "invalid", "Each commit takes pick, squash, fixup or drop.", before);
+  }
+  const kept = steps.filter((s) => s.action !== "drop");
+  if (kept[0] && kept[0].action !== "pick") {
+    return writeResult(act, "invalid", "The first kept commit has nothing above it to fold into.", before);
+  }
+  const asIs = steps.every((s, i) => s.action === "pick" && s.sha === replay[i].sha);
+  const merges = replay.some((r) => r.merge);
+  if (merges && !asIs) {
+    return writeResult(act, "invalid", "This range holds a merge commit, so it can only be replayed as it is.", before);
+  }
+  if (forkSha === sha && asIs) {
+    return writeResult(act, "invalid", "Nothing to change: pick another action or order first.", before);
+  }
+
+  let file = "";
+  const args = ["-c", "rebase.updateRefs=false", "-c", REBASE_ALIAS, "gitstave-rebase"];
+  try {
+    if (!merges) {
+      if (!PATCH_DIR) return writeResult(act, "invalid", "The app home could not be resolved for the rebase plan.", before);
+      file = `${PATCH_DIR}/gitstave-todo-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      try {
+        await mkdir(PATCH_DIR, { recursive: true });
+        await writeFile(file, steps.map((s) => `${s.action} ${s.sha}\n`).join(""), "utf8");
+      } catch (error) {
+        file = "";
+        return writeResult(act, "invalid", error?.message ?? "Could not write the rebase plan.", before);
+      }
+    }
+    args.push(file.replace(/\\/g, "/"), "-i", "--no-autostash", "--no-autosquash", ...(merges ? ["--rebase-merges"] : []), "--", sha);
+    if (!current()) return writeResult(act, "cancelled", "The worktree is no longer the selected one.", before);
+    let result;
+    try {
+      // A rebase replays commits and runs post-checkout and post-rewrite
+      // hooks; the host's maximum timeout applies.
+      result = await git(root, args, { timeout: HOOK_TIMEOUT_MS });
+    } catch {
+      const changes = await refresh(repo);
+      await recordHeadUndo(repo, act, before, changes, false, sha);
+      return writeResult(act, "unknown",
+        "The rebase result is unknown. Git may still be running, so check the repository before trying again.", changes);
+    }
+    const changes = await refresh(repo);
+    await recordHeadUndo(repo, act, before, changes, result.code === 0, sha);
+    if (result.code === 0) return writeResult(act, "ok", "", changes);
+    if (changes && (changes.operation || changes.conflictCount > 0)) {
+      return writeResult(act, "conflict", gitMessage(result), changes, result.stderr);
+    }
+    return writeResult(act, "git-error", gitMessage(result), changes, result.stderr);
+  } finally {
+    if (file) { try { await unlink(file); } catch {} }
+  }
 }
 
 // ---- restore one file --------------------------------------------------------

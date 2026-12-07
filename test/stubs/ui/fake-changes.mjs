@@ -38,13 +38,9 @@ export function writeOperation() { throw new Error("Use a disposable Git reposit
 
 // The row menu's commit actions, recorded for the UI-layer tests with the
 // plan the controller captured at menu time.
-export function writeCommitAction(repo, action, plan, isCurrent, openRebase) {
+export function writeCommitAction(repo, action, plan, isCurrent) {
   const c = ctl();
-  (c.actionWrites ??= []).push({ action, plan: { ...plan } });
-  if (action === "rebase" && !c.actionResult && isCurrent()) {
-    openRebase();
-    return Promise.resolve({ ok: true, message: "Interactive rebase requested in a new terminal tab." });
-  }
+  (c.actionWrites ??= []).push({ action, plan: structuredClone(plan) });
   return Promise.resolve(c.actionResult ?? { ok: true, action, code: "ok", message: "", changes: null });
 }
 

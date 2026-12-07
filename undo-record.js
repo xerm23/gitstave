@@ -52,16 +52,6 @@ export async function recordOperationUndo(repo, before, after, action, ok) {
   if (action !== "abort" && ok) await recordHeadUndo(repo, record.action, record.before, after, true, record.action === "rebase" ? record.target : null);
 }
 
-export async function prepareInteractiveUndo(repo, before, base) {
-  const ref = branchRef(before.branch);
-  const log = await undoLog(repo.root, ref).catch(() => null);
-  return { kind: "interactive", action: "rebase", before: undoHead(before), ref, base, log };
-}
-
-export function recordInteractiveUndo(repo, record) {
-  if (record.log?.startsWith(record.before.head + "\0")) records.set(key(repo), record);
-}
-
 // The branch writer passes its reviewed full ref and the OID it removed.
 export function recordDeletedBranch(repo, before, ref, oid) {
   records.set(key(repo), { kind: "branch", action: "branch delete", before: undoHead(before), ref, oid });

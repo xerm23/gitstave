@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { chmodSync, existsSync, readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
+import "./app-home.mjs";
 import { readChanges, writeChanges, writeCommitAction, writeOperation } from "../changes.js";
 import { resolveRepo } from "../git.js";
 import { readRemotes, writeRemote } from "../remote.js";
@@ -124,28 +125,39 @@ test("Undo a rebase onto a branch started from the branch controls", async () =>
   assert.equal(ref(root, "refs/heads/upstream"), onto);
 });
 
-test("Undo uses the completed interactive rebase in the branch reflog", async () => {
+test("Undo a rebase that dropped a commit after an ancestor", async () => {
   const { root, base, repo } = await fixture();
-  commit(root, "keep", { files: { keep: "keep\n" } });
+  const keep = commit(root, "keep", { files: { keep: "keep\n" } });
   const tip = commit(root, "drop", { files: { drop: "drop\n" } });
-  const script = join(root, ".git", "sequence.cjs");
-  write(root, ".git/sequence.cjs", 'const fs = require("node:fs"); const p = process.argv[2]; fs.writeFileSync(p, fs.readFileSync(p, "utf8").replace(/^pick ([^ ]+) drop$/m, "drop $1 drop"));');
-  const plan = { sha: base, head: tip, branch: "main" };
-  const result = await writeCommitAction(repo, "rebase", plan, null, () =>
-    sh(root, ["rebase", "-i", "--rebase-merges", "--no-autostash", "--no-update-refs", base], {
-      GIT_SEQUENCE_EDITOR: `node "${script.replace(/\\/g, "/")}"`,
-    }));
+  const todo = [{ sha: keep, action: "pick" }, { sha: tip, action: "drop" }];
+  const result = await writeCommitAction(repo, "rebase", { sha: base, head: tip, branch: "main", todo });
   assert.equal(result.ok, true, result.message);
-  assert.notEqual(head(root), tip);
+  assert.equal(head(root), keep, "the kept commit is unchanged and the dropped one is gone");
   await undo(repo, "rebase");
   assert.equal(head(root), tip);
 });
 
-test("Undo refuses an unrelated reflog entry after interactive rebase was launched", async () => {
+test("Undo a rebase onto a commit of a diverged branch", async () => {
+  const { root, repo } = await fixture();
+  sh(root, ["switch", "-c", "upstream"]);
+  const onto = commit(root, "upstream", { files: { upstream: "upstream\n" } });
+  sh(root, ["switch", "main"]);
+  const tip = commit(root, "local", { files: { local: "local\n" } });
+  const result = await writeCommitAction(repo, "rebase",
+    { sha: onto, head: tip, branch: "main", todo: [{ sha: tip, action: "pick" }] });
+  assert.equal(result.ok, true, result.message);
+  assert.equal(sh(root, ["rev-parse", "HEAD~1"]).trim(), onto, "main's commit now sits on upstream");
+  await undo(repo, "rebase");
+  assert.equal(head(root), tip);
+  assert.equal(ref(root, "refs/heads/upstream"), onto);
+});
+
+test("Undo refuses an unrelated commit after a rebase", async () => {
   const { root, base, repo } = await fixture();
+  const one = commit(root, "one", { files: { one: "one\n" } });
   const tip = commit(root, "tip", { files: { file: "tip\n" } });
-  const result = await writeCommitAction(repo, "rebase", { sha: base, head: tip, branch: "main" }, null,
-    () => sh(root, ["rebase", base]));
+  const result = await writeCommitAction(repo, "rebase", { sha: base, head: tip, branch: "main",
+    todo: [{ sha: tip, action: "pick" }, { sha: one, action: "pick" }] });
   assert.equal(result.ok, true, result.message);
   const other = commit(root, "unrelated", { files: { file: "other\n" } });
   assert.equal((await writeUndo(repo, last(repo, "rebase"))).code, "stale");

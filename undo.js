@@ -86,17 +86,6 @@ async function publication(repo, from, to, base) {
   }
 }
 
-async function interactiveFinish(repo, record, live) {
-  const { before, ref, base, log } = record;
-  if (live.branch !== before.branch || !live.head || live.head === before.head) return false;
-  const latest = await undoLog(repo.root, ref);
-  if (!latest) return false;
-  const [entry, previous] = latest.split(/\r?\n/);
-  const [hash, , message] = entry.split("\0");
-  return hash === live.head && previous === log.split(/\r?\n/)[0]
-    && message === `rebase (finish): ${ref} onto ${base}`;
-}
-
 const sameHead = (state, expected) => state.head === expected.head && state.branch === expected.branch;
 const sameRepo = (repo, live) => live && samePath(repo.root, live.root) && samePath(repo.gitDir, live.gitDir);
 
@@ -118,20 +107,15 @@ export function writeUndo(repo, record, isCurrent) {
     }
     const expected = record.kind === "head" ? record.after : record.before;
     if (record.kind === "operation") return stale("Use Gitstave’s Continue or Skip to finish this action before undoing.");
-    if (record.kind === "interactive") {
-      if (!await interactiveFinish(repo, record, before)) return stale("The interactive rebase did not complete at the recorded ref.");
-    } else if (!sameHead(before, expected)) return stale();
+    if (!sameHead(before, expected)) return stale();
 
     const root = repo.root;
-    const changesHead = record.kind === "head" || record.kind === "interactive";
+    const changesHead = record.kind === "head";
     const pushVersion = undoPushVersion(repo);
     let args;
     if (changesHead) {
       const log = await undoLog(root, "HEAD");
-      if (log === null || (record.kind === "head" && log !== record.log)) return stale("The HEAD reflog changed since the action.");
-      if (record.kind === "interactive" && !log.split(/\r?\n/)[0]?.endsWith("rebase (finish): returning to " + record.ref)) {
-        return stale("The HEAD reflog changed since the rebase.");
-      }
+      if (log === null || log !== record.log) return stale("The HEAD reflog changed since the action.");
       if (undoPushPending(repo)) return pushBusy();
       const state = await publication(repo, before.head, record.before.head, record.base);
       if (state === "published") {
