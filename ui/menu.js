@@ -5,7 +5,7 @@
 // through the owning Gitstave controller, which rechecks the worktree, the
 // generation and the rows it captured when the menu opened.
 import { div, svg } from "gpui-kit";
-import { h_flex, v_flex } from "gpui-base";
+import { h_flex, v_flex, Scrollbar } from "gpui-base";
 import { closeOverlay, props, run, setShared } from "herdr";
 import { icon } from "./icons.js";
 
@@ -34,12 +34,10 @@ const GLYPHS = {
 export function renderMenu(app, t) {
   const menu = app.menuProps ?? {};
   const items = Array.isArray(menu.items) ? menu.items : [];
-  const view = v_flex().id("gc-menu").w_full().max_h(420).overflow_y_scrollbar().p(4).gap(1)
-    .rounded(7).border_1().border_color(t.border).bg(t.raised)
+  // As tall as its items, up to 420, then scrolling with a bar laid over
+  // it: an `overflow_y_scrollbar` area would fill all 420 whatever it holds.
+  const view = v_flex().id("gc-menu").w_full().max_h(418).overflow_y_scroll().p(4).gap(1)
     .text_color(t.foreground).text_size(11.5)
-    // A press inside the menu must not read as the click-away that closes it.
-    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-    .on_mouse_down("right", (_e, cx) => cx.stop_propagation())
     .when(Boolean(menu.title), (e) => e.child(h_flex().h(22).px(7).items_center()
       .child(div().min_w(0).flex_1().truncate().text_size(10).text_color(t.dim).child(menu.title))));
   const enabled = items.filter(item => !item.disabled);
@@ -72,5 +70,11 @@ export function renderMenu(app, t) {
       .child(div().min_w(0).flex_1().truncate().text_color(disabled ? t.dim : t.foreground).child(item.label))
       .when(Boolean(item.hint), (e) => e.child(div().flex_none().text_size(10).text_color(t.dim).child(item.hint))));
   });
-  return view;
+  return v_flex().relative().w_full().flex_none().max_h(420).rounded(7).overflow_hidden()
+    .border_1().border_color(t.border).bg(t.raised)
+    // A press inside the menu must not read as the click-away that closes it.
+    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+    .on_mouse_down("right", (_e, cx) => cx.stop_propagation())
+    .child(view)
+    .child(Scrollbar.vertical("gc-menu").absolute().inset_0());
 }

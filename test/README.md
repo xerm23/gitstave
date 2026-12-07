@@ -59,7 +59,9 @@ node --test test/runtime-render.test.mjs
   stub UI host with disposable repositories. It covers the bar and progress,
   disabled Continue, confirmation dialogs, empty results and Skip, stale
   refusal, edit wording, independent bisect and merge controls, and stash
-  attribution for conflicts without an operation.
+  attribution for conflicts without an operation. The abort dialog's card is
+  only as tall as what it holds, and no view in `ui/` caps an
+  `overflow_y_scrollbar` area, which fills its max height whatever it holds.
 - `remote.test.js` uses local bare remotes to verify publish and tracking,
   remote choice and stale branches, configured push targets, force-push
   review and broken leases, staging during a pre-push hook, and conflicts
@@ -307,7 +309,9 @@ Fixtures live in the system temp folder and are removed when each file ends.
 - `conflicts.test.mjs` uses real Git for all seven unmerged codes, literal-path
   side choices and Undo, branch names during merge and rebase, externally
   resolved paths, marker confirmation, CRLF block patches and stale writes,
-  submodule and queue guards, and Merge tool launch checks and queue release.
+  submodule and queue guards, and Merge tool launch checks and queue release,
+  the tool choice (merge.tool first, else VS Code's merge editor) and a VS Code
+  merge that leaves no temporary or backup file in the worktree.
   It also covers obstructed side choices and Undo, edits behind an open Undo
   confirmation, Undo's post-checkout hook, slow index hooks, changed text, binary
   and oversized previews, and replacing Git's own conflict files without asking.
@@ -318,7 +322,11 @@ Fixtures live in the system temp folder and are removed when each file ends.
   and refreshing through the watch, keyboard focus and background tabs, Leave
   (also on a bare sequencer), staged review, marker confirmation,
   edited-file overwrite confirmation and Undo. It also covers what stays drawn
-  during a reload and that held rows cannot write to a changed file or index.
+  during a reload and that held rows cannot write to a changed file or index,
+  the conflict toolbar (side-by-side rows, Previous and Next wrapping, a click
+  picking a conflict without writing, the Base toggle, resolving the picked
+  conflict and landing on the next), and the Merge tool label per tool,
+  hidden without one.
 - `ui-agent-job.test.js` uses real Git and replaces only the Herdr terminal
   calls. It covers agent discovery and selection, launch and tab fallback, an
   atomic claim across copies, live progress, all repository outcomes, status

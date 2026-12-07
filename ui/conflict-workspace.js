@@ -3,7 +3,7 @@
 import { VirtualListScrollHandle } from "gpui-base";
 import { panes, run, shared, setShared } from "herdr";
 import { changeDiff } from "../changes.js";
-import { readConflicts, conflictSideNames, readConflictDigest, readConflictPreview, startConflictPreview, writeConflict } from "../conflicts.js";
+import { readConflicts, conflictSideNames, mergeToolChoice, readConflictDigest, readConflictPreview, startConflictPreview, writeConflict } from "../conflicts.js";
 import { parseConflictSlice } from "../conflict-blocks.js";
 import { asPath } from "../git.js";
 import { parseDiffRows } from "./diff-rows.js";
@@ -68,10 +68,30 @@ function workingAgent(root, worktrees) {
   });
 }
 
+// The preview's rows: per conflict a header, then its sides side by side,
+// one line of each per row, with the base between them when it is shown and
+// the file has one (a diff3 conflict style). `heads` holds each header's row.
+export function layoutBlocks(preview, showBase) {
+  const rows = [], heights = [], heads = [];
+  for (const entry of preview.blocks) {
+    heads.push(rows.length);
+    rows.push({ head: entry.index });
+    heights.push(24);
+    const base = showBase ? entry.base : null;
+    const count = Math.max(entry.a.length, entry.b.length, base?.length ?? 0, 1);
+    for (let line = 0; line < count; line++) {
+      rows.push({ pair: entry.index, line, a: entry.a[line], b: entry.b[line], base: base ? base[line] ?? null : undefined });
+      heights.push(20);
+    }
+  }
+  Object.assign(preview, { rows, heights, heads, showBase, hasBase: preview.blocks.some((entry) => entry.base) });
+}
+
 export class ConflictWorkspace {
   constructor(app) {
     this.app = app;
     this.previewScroll = VirtualListScrollHandle.new();
+    this.showBase = false;
     this.reset();
   }
 
@@ -273,17 +293,19 @@ export class ConflictWorkspace {
     cx.spawn(async (cx) => {
       const current = () => this.manual === manual && manual.read === read && app.current(gen, root);
       try {
-        const [files, sides] = await Promise.all([
+        // The merge tool is looked up once per workspace: it names the button.
+        const [files, sides, mergeTool] = await Promise.all([
           readConflicts(repo, changes, paths),
           changes.conflictCount && (manual.namesStep !== step || !manual.sides)
             ? conflictSideNames(repo, changes) : manual.sides,
+          manual.mergeTool !== undefined ? manual.mergeTool : mergeToolChoice(repo).catch(() => null),
         ]);
         if (!current()) return;
         const staged = changes.groups.staged;
         const stagedPaths = new Set(staged.map(({ path }) => path));
         const next = {
           changes, review, files: new Map(files.map((file) => [file.path, file])),
-          sides: app.stashConflict ? [sides?.[0], "Stashed changes"] : sides, namesStep: step,
+          sides: app.stashConflict ? [sides?.[0], "Stashed changes"] : sides, namesStep: step, mergeTool,
           list: changes.conflictCount ? files : [...staged.map((entry) => ({ ...entry, resolved: true })),
             ...files.filter((file) => !stagedPaths.has(file.path))],
         };
@@ -358,12 +380,56 @@ export class ConflictWorkspace {
     });
   }
 
+  // A new file starts at its first conflict. The same file read again keeps
+  // the picked position, so resolving one conflict lands on the next.
   showPreview(preview) {
-    const { manual } = this;
+    const { manual } = this, old = manual.preview;
     manual.preview = preview ?? null;
-    if (manual.previewPath === preview?.path) return;
+    const count = preview?.blocks?.length ?? 0;
+    const samePath = manual.previewPath === preview?.path;
+    manual.block = samePath ? Math.max(0, Math.min(manual.block ?? 0, count - 1)) : 0;
+    if (preview?.blocks && preview.showBase !== this.showBase) layoutBlocks(preview, this.showBase);
+    if (samePath) {
+      if (preview && preview !== old && count && count !== (old?.blocks?.length ?? 0)) this.scrollToBlock();
+      return;
+    }
     manual.previewPath = preview?.path;
     try { this.previewScroll.scroll_to_item(0, "top"); } catch {}
+  }
+
+  scrollToBlock() {
+    const row = this.manual?.preview?.heads?.[this.manual.block];
+    if (row !== undefined) try { this.previewScroll.scroll_to_item(row, "top"); } catch {}
+  }
+
+  // Picks the conflict the toolbar acts on: by row (a click in the preview)
+  // or by step (Previous and Next).
+  pickBlock(index, cx) {
+    const manual = this.manual, count = manual?.preview?.blocks?.length ?? 0;
+    if (!count) return;
+    manual.block = Math.max(0, Math.min(index, count - 1));
+    this.scrollToBlock();
+    cx.notify();
+  }
+
+  stepBlock(delta, cx) {
+    const manual = this.manual, count = manual?.preview?.blocks?.length ?? 0;
+    if (count) this.pickBlock(((manual.block ?? 0) + delta + count) % count, cx);
+  }
+
+  // Resolves one conflict of the preview it was drawn from: a button of an
+  // older frame, or of a preview Changes has moved on from, writes nothing.
+  useBlock(preview, index, choice, cx) {
+    const manual = this.manual, entry = preview?.blocks?.[index];
+    if (!entry || manual?.preview !== preview || this.outdated() || !blockChoices.includes(choice)) return;
+    this.run("block", cx, { path: preview.path, text: preview.text, block: entry.block, choice });
+  }
+
+  toggleBase(cx) {
+    this.showBase = !this.showBase;
+    const preview = this.manual?.preview;
+    if (preview?.blocks) layoutBlocks(preview, this.showBase);
+    cx.notify();
   }
 
   // The preview of one file of a loaded state. Content that did not change
@@ -395,37 +461,36 @@ export class ConflictWorkspace {
     }
     if (parse.unsupported) return old?.unsupported && old.digest === digest ? old : { path, digest, unsupported: true };
     const incoming = operation ? null : parse.blocks[0]?.incoming?.slice(0, 64);
-    const { rows, heights } = await this.color(parse, language, current, cx);
-    return { path, digest, text: parse.text, rows, heights, incoming, operation };
+    const blocks = await this.color(parse, language, current, cx);
+    if (!blocks) return null;
+    const preview = { path, digest, text: parse.text, blocks, incoming, operation };
+    layoutBlocks(preview, this.showBase);
+    return preview;
   }
 
+  // Each conflict's sides as colored lines, A, base and B, across timer
+  // turns. The rows that draw them are laid out by `layoutBlocks`.
   async color(parse, language, current, cx) {
     const sides = ["a", "base", "b"];
-    const rows = [], heights = [];
-    const push = (row, height = 20) => { rows.push(row); heights.push(height); };
-    let index = 0, side = 0, line = -1, state = null;
+    const blocks = parse.blocks.map((block, index) => ({ index, block, a: [], base: block.base ? [] : null, b: [] }));
+    let index = 0, side = 0, line = 0, state = null;
     for (;;) {
       const deadline = Date.now() + 4;
-      for (let i = 0; index < parse.blocks.length && i < 128 && Date.now() < deadline; i++) {
-        const block = parse.blocks[index], name = sides[side], lines = block[name];
-        if (line === -1) {
-          if (side === 0) {
-            for (const choice of blockChoices) push({ block, index, choice }, 24);
-          }
-          if (lines) push({ side: name });
-          line = 0;
-        } else if (line < (lines?.length ?? 0)) {
+      for (let i = 0; index < blocks.length && i < 128 && Date.now() < deadline; i++) {
+        const entry = blocks[index], name = sides[side], lines = entry.block[name];
+        if (line < (lines?.length ?? 0)) {
           const text = lines[line++].replace(/\r?\n$/, "");
           const out = tokenizeLine(text, language, state);
           state = out.state;
-          push({ text, runs: out.runs });
+          entry[name].push({ text, runs: out.runs });
         } else {
-          line = -1;
+          line = 0;
           state = null;
           if (++side === sides.length) { side = 0; index++; }
         }
       }
-      if (index >= parse.blocks.length || !current()) return { rows, heights };
+      if (index >= blocks.length) return blocks;
+      if (!current()) return null;
       await nextTurn(cx);
     }
   }

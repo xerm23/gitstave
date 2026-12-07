@@ -2,7 +2,7 @@
 // worktree, the cached history and changes snapshots, the folder watches, and
 // the keyboard focus. Views under ui/ only draw what this object exposes.
 import { View, div, svg } from "gpui-kit";
-import { h_flex, v_flex, v_virtual_list, VirtualListScrollHandle, InputState, TextareaState, Input, Scrollbar } from "gpui-base";
+import { h_flex, v_flex, v_virtual_list, VirtualListScrollHandle, InputState, TextareaState, Input } from "gpui-base";
 import {
   checking, closeOverlay, focused, nextCommand, notify, openOverlay, shared, setShared, panes, pickFolder, props, settings, spaces, run, commands,
   window as hostWindow,
@@ -25,7 +25,7 @@ import {
   cachedChanges, cachedWorktrees, forgetRepo, hydrate, historySelection, patchChanges, patchHistorySelection,
   putChanges, putHistory, putWorktrees, rememberRepo, rememberedRepo, sharedHistory, sharedHistoryFor, sweepStorage,
 } from "./cache.js";
-import { actionButton, branchBadge, chip, emptyState, metricText, tab } from "./chrome.js";
+import { actionButton, branchBadge, chip, dialogCard, emptyState, metricText, tab } from "./chrome.js";
 import { renderReflog, undoButton, undoDialog } from "./reflog-view.js";
 import { Reflog } from "./reflog.js";
 import { undoRecord } from "../undo-record.js";
@@ -4680,13 +4680,7 @@ export default class Gitstave extends View {
       .child(div().w(60).flex_none().font_family(mono).text_size(10).text_color(t.accent).child(c.short ?? shortSha(c.hash)))
       .child(div().min_w(0).flex_1().truncate().text_size(10.5).child(c.subject ?? ""))
       .when(Boolean(c.merge), (e) => e.child(div().flex_none().text_size(9).text_color(t.dim).child("merge")));
-    // As tall as what it holds, up to maxH, and scrolling past that: an
-    // `overflow_y_scrollbar` area fills its max height whatever it holds and
-    // left an empty band under the buttons (the checkout dialog's fix).
-    const maxH = Math.max(3, Math.min(480, this.height - 12));
-    const card = (w, title, body, actions) => v_flex().relative().w(Math.max(1, Math.min(w, this.width - 12))).flex_none()
-      .max_h(maxH).rounded(8).overflow_hidden().bg(t.surface).border_1().border_color(t.border)
-      .child(v_flex().id("gch-ask-card").w_full().max_h(maxH - 2).overflow_y_scroll().p(16).gap(10)
+    const card = (w, title, body, actions) => dialogCard("gch-ask-card", t, { w, height: this.height, width: this.width }, (card) => card
         .child(div().id("gch-ask-title").text_size(13).font_semibold().text_color(t.foreground).child(title))
         .children(body.filter(Boolean))
         .when(Boolean(ask.error), (e) => e.child(div().id("gch-ask-error").text_size(10.5).text_color(t.ansi1)
@@ -4696,8 +4690,7 @@ export default class Gitstave extends View {
         .child(h_flex().gap(7).items_center()
           .when(ask.busy, (e) => e.child(div().text_size(10).text_color(t.dim).child("running…")))
           .child(div().flex_1())
-          .children(actions.filter(Boolean))))
-      .child(Scrollbar.vertical("gch-ask-card").absolute().inset_0());
+          .children(actions.filter(Boolean))));
 
     if (ask.kind === "branch" || ask.kind === "tag") {
       return v_flex().id("gch-ask").absolute().inset_0().items_center().justify_center()
@@ -5920,7 +5913,7 @@ export default class Gitstave extends View {
     return v_flex().id("gc-discard-rows-ask").absolute().inset_0().items_center().justify_center()
       .bg(`${t.background}e6`)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .child(v_flex().w(360).max_h(360).overflow_y_scrollbar().p(16).gap(10).rounded(8).bg(t.surface).border_1().border_color(t.border)
+      .child(dialogCard("gc-discard-rows-card", t, { w: 360, cap: 360, height: this.height, width: this.width }, (card) => card
         .child(div().text_size(13).font_semibold().text_color(t.ansi1)
           .child(`Discard ${total} file${total === 1 ? "" : "s"}?`))
         .when(tracked.length, (e) => e.child(v_flex().gap(4)
@@ -5934,7 +5927,7 @@ export default class Gitstave extends View {
         .child(h_flex().gap(7).items_center()
           .child(div().flex_1())
           .child(actionButton("gc-discard-rows-cancel", "Cancel", (cx) => this.cancelDiscardRows(cx), t, { compact: true }))
-          .child(actionButton("gc-discard-rows-ok", "Discard", (cx) => this.confirmDiscardRows(cx), t, { primary: true, compact: true }))));
+          .child(actionButton("gc-discard-rows-ok", "Discard", (cx) => this.confirmDiscardRows(cx), t, { primary: true, compact: true })))));
   }
 
   // The Stash form: the selected paths, the note that both Git sides of each
@@ -5948,7 +5941,7 @@ export default class Gitstave extends View {
     return v_flex().id("gc-stash-ask").absolute().inset_0().items_center().justify_center()
       .bg(`${t.background}e6`)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .child(v_flex().w(380).max_h(380).overflow_y_scrollbar().p(16).gap(10).rounded(8).bg(t.surface).border_1().border_color(t.border)
+      .child(dialogCard("gc-stash-card", t, { w: 380, cap: 380, height: this.height, width: this.width }, (card) => card
         .child(div().text_size(13).font_semibold().child(`Stash ${paths.length} path${paths.length === 1 ? "" : "s"}?`))
         .child(h_flex().flex_none().max_w(340).flex_wrap().gap(4)
           .children(paths.slice(0, 8).map((path) => div().text_size(10).font_family("Consolas").text_color(t.foreground)
@@ -5963,7 +5956,7 @@ export default class Gitstave extends View {
         .child(h_flex().gap(7).items_center()
           .child(div().flex_1())
           .child(actionButton("gc-stask-cancel", "Cancel", (cx) => this.cancelStashAsk(cx), t, { compact: true }))
-          .child(actionButton("gc-stask-ok", "Stash", (cx) => this.confirmStashAsk(cx), t, { primary: true, compact: true }))));
+          .child(actionButton("gc-stask-ok", "Stash", (cx) => this.confirmStashAsk(cx), t, { primary: true, compact: true })))));
   }
 
   // The Drop confirmation: it names the reviewed entry and its position, and
@@ -5974,14 +5967,14 @@ export default class Gitstave extends View {
     return v_flex().id("gc-drop-ask").absolute().inset_0().items_center().justify_center()
       .bg(`${t.background}e6`)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .child(v_flex().w(360).p(16).gap(10).rounded(8).bg(t.surface).border_1().border_color(t.border)
+      .child(dialogCard("gc-drop-card", t, { w: 360, height: this.height, width: this.width }, (card) => card
         .child(div().text_size(13).font_semibold().text_color(t.ansi1).child(`Drop ${ask.message ? `“${ask.message}”` : "the stash"}?`))
         .child(div().text_size(11).text_color(t.muted)
           .child(`${ask.selector ?? `stash@{${ask.index}}`} is removed from the stack. Undo in the footer restores it during this session, until another action takes its place.`))
         .child(h_flex().gap(7).items_center()
           .child(div().flex_1())
           .child(actionButton("gc-drop-cancel", "Cancel", (cx) => this.cancelDropStash(cx), t, { compact: true }))
-          .child(actionButton("gc-drop-ok", "Drop", (cx) => this.confirmDropStash(cx), t, { primary: true, compact: true }))));
+          .child(actionButton("gc-drop-ok", "Drop", (cx) => this.confirmDropStash(cx), t, { primary: true, compact: true })))));
   }
 
   // The restore dialog: one file, from the commit on screen, into the
@@ -5993,7 +5986,7 @@ export default class Gitstave extends View {
     return v_flex().id("gc-restore-ask").absolute().inset_0().items_center().justify_center()
       .bg(`${t.background}e6`)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .child(v_flex().w(400).max_h(360).overflow_y_scrollbar().p(16).gap(10).rounded(8).bg(t.surface).border_1().border_color(t.border)
+      .child(dialogCard("gc-restore-card", t, { w: 400, cap: 360, height: this.height, width: this.width }, (card) => card
         .child(div().id("gc-restore-title").text_size(13).font_semibold()
           .text_color(ask.dirty ? t.ansi1 : t.foreground)
           .child(`Restore ${ask.path} from ${ask.short}?`))
@@ -6010,7 +6003,7 @@ export default class Gitstave extends View {
           .child(div().flex_1())
           .child(actionButton("gc-restore-cancel", "Cancel", (cx) => this.cancelRestoreAsk(cx), t, { compact: true }))
           .child(actionButton("gc-restore-ok", ask.dirty ? "Restore anyway" : "Restore",
-            (cx) => this.confirmRestoreAsk(cx), t, { primary: true, compact: true, disabled: ask.status === "D" || ask.busy || !ask.state }))));
+            (cx) => this.confirmRestoreAsk(cx), t, { primary: true, compact: true, disabled: ask.status === "D" || ask.busy || !ask.state })))));
   }
 
   // The worktree dialog: a folder path, prefilled beside the checkout, for a

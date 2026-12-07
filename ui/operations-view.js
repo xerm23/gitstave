@@ -1,6 +1,6 @@
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { actionButton } from "./chrome.js";
+import { actionButton, dialogCard } from "./chrome.js";
 import { icon } from "./icons.js";
 
 const titles = {
@@ -62,8 +62,7 @@ export function operationDialog(app, t) {
   return v_flex().id("gc-operation-ask").absolute().inset_0().items_center().justify_center()
     .bg(`${t.background}e6`)
     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-    .child(v_flex().w(360).max_w_full().max_h(360).overflow_y_scrollbar().p(16).gap(10)
-      .rounded(8).bg(t.surface).border_1().border_color(t.border)
+    .child(dialogCard("gc-operation-card", t, { w: 360, cap: 360, height: app.height, width: app.width }, (card) => card
       .child(div().text_size(13).font_semibold().text_color(t.ansi1).child(title))
       .when(!ask.warnings, (e) => e.child(div().text_size(11).text_color(t.foreground).child(note)))
       .when(Boolean(ask.warnings?.markers.length), (e) => e.child(warningList("Leftover conflict markers", ask.warnings.markers)))
@@ -71,5 +70,5 @@ export function operationDialog(app, t) {
       .child(h_flex().gap(7).items_center().justify_end()
         .child(actionButton("gc-operation-cancel", "Cancel", (cx) => app.cancelOperation(cx), t, { compact: true }))
         .child(actionButton("gc-operation-confirm", { continue: "Continue", skip: "Skip", abort: "Abort" }[ask.action],
-          (cx) => app.confirmOperation(cx), t, { compact: true, primary: true }))));
+          (cx) => app.confirmOperation(cx), t, { compact: true, primary: true })))));
 }

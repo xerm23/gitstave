@@ -1,7 +1,20 @@
 // Small, shared pieces of the client that use the Gitstave palette.
 import { div, svg } from "gpui-kit";
-import { h_flex, v_flex } from "gpui-base";
+import { h_flex, v_flex, Scrollbar } from "gpui-base";
 import { icon } from "./icons.js";
+
+// A dialog card as tall as what it holds, up to `cap` and the window, and
+// scrolling past that. An `overflow_y_scrollbar` area fills its max height
+// whatever it holds, which left an empty band under the buttons, so the
+// card is a plain scroll area with a bar of its own laid over it. `fill`
+// gets the scroll area (padding and gap set) and returns it with children.
+export function dialogCard(id, t, { w, cap = 480, height = 0, width = 0, p = 16, gap = 10 }, fill) {
+  const maxH = Math.max(3, Math.min(cap, (height || cap + 12) - 12));
+  return v_flex().relative().w(Math.max(1, Math.min(w, (width || w + 12) - 12))).max_w_full().flex_none()
+    .max_h(maxH).rounded(8).overflow_hidden().bg(t.surface).border_1().border_color(t.border)
+    .child(fill(v_flex().id(id).w_full().max_h(maxH - 2).overflow_y_scroll().p(p).gap(gap)))
+    .child(Scrollbar.vertical(id).absolute().inset_0());
+}
 
 export function actionButton(id, label, onClick, t, opts = {}) {
   const { glyph = null, active = false, disabled = false, hint = null, primary = false, compact = false } = opts;

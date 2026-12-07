@@ -1,6 +1,7 @@
 import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
+import { readdirSync, readFileSync } from "node:fs";
 import { cleanup, commit, write } from "./helpers.js";
 import { divergent, runGit, startOperation } from "./operation-fixtures.js";
 import { clearStorage, Host, makeBench } from "./stubs/ui/host.mjs";
@@ -80,10 +81,38 @@ test("rebase bar shows progress, disables Continue, and asks before Skip and Abo
   assert.ok(id(ui.tree(), "gcc-operation"));
   click(ui, "gcc-operation-abort");
   assert.match(content(id(ui.tree(), "gc-operation-ask")), /Abort rebase\?.*discards/i);
+  // The card is as tall as what it holds: a capped plain scroll area with a
+  // bar laid over it, never an overflow_y_scrollbar area, which fills its
+  // whole max height and left an empty band under the buttons.
+  const ask = id(ui.tree(), "gc-operation-ask"), card = id(ask, "gc-operation-card");
+  assert.ok(card.calls.includes("overflow_y_scroll"));
+  assert.ok(card.attrs.max_h <= 360);
+  assert.equal(scrollbars(ask), 0);
+  assert.ok(bars(ask).includes("gc-operation-card"), "a bar drives the card");
   click(ui, "gc-operation-confirm");
   await settled(ui.host);
   assert.equal(id(ui.tree(), "gcc-operation"), null);
   assert.equal(runGit(fixture.dir, ["rev-parse", "HEAD"]).trim(), start);
+});
+
+function scrollbars(node) {
+  return (node?.calls?.includes("overflow_y_scrollbar") ? 1 : 0)
+    + (node?._children ?? []).reduce((sum, child) => sum + scrollbars(child), 0);
+}
+
+function bars(node) {
+  return [...(node?.tag === "scrollbar" ? [node.attrs.id] : []), ...(node?._children ?? []).flatMap(bars)];
+}
+
+test("no view caps a height on an overflow_y_scrollbar area", () => {
+  // Such an area fills its max height whatever it holds, which is how the
+  // dialogs grew an empty band under their buttons. Use dialogCard, or a
+  // capped overflow_y_scroll area with Scrollbar.vertical laid over it.
+  const dir = new URL("../ui/", import.meta.url);
+  const offenders = readdirSync(dir).filter((name) => name.endsWith(".js"))
+    .filter((name) => /overflow_y_scrollbar\(\)/.test(readFileSync(new URL(name, dir), "utf8")
+      .split("\n").filter((line) => !/^\s*\/\//.test(line)).join("\n")));
+  assert.deepEqual(offenders, []);
 });
 
 test("marker confirmation lists the files before Continue commits the resolution", async (t) => {

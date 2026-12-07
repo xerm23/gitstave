@@ -1,6 +1,8 @@
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { cleanup, temp, write } from "./helpers.js";
 import { divergent, runGit, startOperation } from "./operation-fixtures.js";
 import { clearStorage, Host, makeBench, sleep } from "./stubs/ui/host.mjs";
@@ -233,16 +235,15 @@ test("block controls, marker confirmation and Undo are connected to the real wor
   const client = await ui.open();
   click(client, ui, "gc-conflict-start");
   await ui.settled();
-  assert.ok(element(client, ui, "gc-conflict-block-0-ba"));
+  assert.ok(element(client, ui, "gc-conflict-block-ba"));
   click(client, ui, "gc-conflict-mark");
   await ui.settled();
   assert.match(content(element(client, ui, "gc-conflict-confirm")), /still contains conflict markers/);
   click(client, ui, "gc-conflict-cancel");
-  const tree = client.render(ui.host.cx);
-  clickListItem(find(tree, "gc-conflict-preview"), find(tree, "gc-conflict-block-0-b"), ui.host.cx);
+  click(client, ui, "gc-conflict-block-b");
   await ui.settled();
   assert.match(runGit(fixture.dir, ["status", "--short"]), /UU one.txt/);
-  assert.equal(element(client, ui, "gc-conflict-block-0-b"), null);
+  assert.equal(element(client, ui, "gc-conflict-block-b"), null, "the file's only conflict is resolved");
   click(client, ui, "gc-conflict-mark");
   await ui.settled();
   click(client, ui, "gc-conflict-undo");
@@ -314,7 +315,8 @@ test("Merge tool opens a Herdr terminal and its staged resolution arrives throug
   click(client, ui, "gc-conflict-tool");
   await ui.settled();
   assert.deepEqual(ui.host.bench.runs, [["terminal.open", {
-    place: "tab", folder: client.repo.root, argv: ["git", "--literal-pathspecs", "mergetool", "--no-prompt", "--", "one.txt"],
+    place: "tab", folder: client.repo.root, argv: ["git", "-c", "mergetool.keepBackup=false", "-c", "mergetool.writeToTemp=true",
+      "--literal-pathspecs", "mergetool", "--no-prompt", "--", "one.txt"],
   }]]);
   assert.equal(client.writing, false);
   assert.match(runGit(fixture.dir, ["status", "--short"]), /UU one.txt/);
@@ -430,8 +432,8 @@ test("an idle reload keeps the preview object drawn and its buttons usable", asy
   await held.reached;
   try {
     assert.equal(client.conflict.manual.preview, preview);
-    assert.ok(element(client, ui, "gc-conflict-block-0-ba"));
-    for (const id of ["side2", "side3", "mark"]) {
+    assert.ok(element(client, ui, "gc-conflict-block-ba"));
+    for (const id of ["side2", "side3", "mark", "block-a"]) {
       assert.equal(element(client, ui, `gc-conflict-${id}`).attrs.opacity, undefined, id);
     }
   } finally { held.release(); }
@@ -454,14 +456,14 @@ test("the old preview stays drawn while a changed file is read, and cannot write
   try {
     tree = client.render(ui.host.cx);
     assert.equal(client.conflict.manual.preview, preview);
-    assert.ok(find(tree, "gc-conflict-block-0-a"));
+    assert.ok(find(tree, "gc-conflict-block-a"));
     // The whole-file write carries the digest that is drawn.
     client.conflict.run("side2", ui.host.cx);
     assert.equal(client.writing, true);
   } finally { held.release(); }
   await ui.settled();
   // The block of the older frame is dropped.
-  clickListItem(find(tree, "gc-conflict-preview"), find(tree, "gc-conflict-block-0-a"), ui.host.cx);
+  find(tree, "gc-conflict-block-a").attrs.on_click({}, ui.host.cx);
   await ui.settled();
   assert.match(runGit(fixture.dir, ["status", "--short"]), /UU one.txt/);
   assert.equal(client.conflict.ask, null);
@@ -483,10 +485,10 @@ test("files, header and preview change in one step when the index moved", async 
   try {
     assert.equal(client.changes.conflictCount, 0);
     assert.match(content(element(client, ui, "gc-conflict-workspace")), /Resolving rebase/);
-    assert.ok(element(client, ui, "gc-conflict-block-0-a"));
+    assert.ok(element(client, ui, "gc-conflict-block-a"));
     assert.equal(element(client, ui, "gc-conflict-continue"), null);
     // Nothing drawn can act on the newer index.
-    for (const id of ["side2", "mark", "workspace-abort", "block-0-a"]) {
+    for (const id of ["side2", "mark", "workspace-abort", "block-a"]) {
       assert.equal(element(client, ui, `gc-conflict-${id}`)?.attrs.opacity, 0.45, id);
     }
   } finally { held.release(); }
@@ -527,4 +529,66 @@ test("closing releases the preview's scroll handle before it waits for the messa
   const closing = client.close(ui.host.cx);
   assert.equal(released, 1);
   await closing;
+});
+
+test("the conflict toolbar steps through a file's conflicts side by side and resolves the picked one", async (t) => {
+  const fixture = divergent();
+  startOperation(fixture, "merge");
+  // Two conflicts in the diff3 style: the second keeps nothing on its base
+  // and B sides.
+  write(fixture.dir, "one.txt", "<<<<<<< HEAD\nmain\n||||||| base\nbase\n=======\ntopic\n>>>>>>> topic\nmiddle\n"
+    + "<<<<<<< HEAD\nmain two\n||||||| base\n=======\n>>>>>>> topic\n");
+  const ui = await harness(t, fixture.dir);
+  const client = await ui.open();
+  click(client, ui, "gc-conflict-start");
+  await ui.settled();
+  const { manual } = client.conflict;
+  assert.equal(manual.preview.blocks.length, 2);
+  assert.match(content(element(client, ui, "gc-conflict-block-count")), /Conflict 1 of 2/);
+  // A and B share a row; the base stays hidden until asked for.
+  const pair = manual.preview.rows[1];
+  assert.deepEqual([pair.a.text, pair.b.text, pair.base], ["main", "topic", undefined]);
+  assert.equal(element(client, ui, "gc-conflict-block-0-a"), null, "no button rows inside the preview");
+
+  click(client, ui, "gc-conflict-block-next");
+  assert.equal(manual.block, 1);
+  assert.match(content(element(client, ui, "gc-conflict-block-count")), /Conflict 2 of 2/);
+  click(client, ui, "gc-conflict-block-next");
+  assert.equal(manual.block, 0, "Next wraps around");
+  click(client, ui, "gc-conflict-block-prev");
+  assert.equal(manual.block, 1);
+  let tree = client.render(ui.host.cx);
+  clickListItem(find(tree, "gc-conflict-preview"), find(tree, "gc-conflict-head-0"), ui.host.cx);
+  assert.equal(manual.block, 0, "a click in the preview picks its conflict");
+  assert.match(runGit(fixture.dir, ["status", "--short"]), /UU one.txt/, "picking writes nothing");
+
+  click(client, ui, "gc-conflict-base");
+  assert.equal(manual.preview.showBase, true);
+  assert.equal(manual.preview.rows[1].base.text, "base");
+  assert.match(content(element(client, ui, "gc-conflict-preview")), /\(nothing\)/);
+
+  tree = client.render(ui.host.cx);
+  clickListItem(find(tree, "gc-conflict-preview"), find(tree, "gc-conflict-head-1"), ui.host.cx);
+  click(client, ui, "gc-conflict-block-a");
+  await ui.settled();
+  const text = readFileSync(join(fixture.dir, "one.txt"), "utf8").replace(/\r\n/g, "\n");
+  assert.ok(text.endsWith("middle\nmain two\n"), text);
+  assert.ok(text.startsWith("<<<<<<< HEAD\nmain\n"), "the other conflict is left alone");
+  const { preview } = client.conflict.manual;
+  assert.equal(preview.blocks.length, 1);
+  assert.equal(client.conflict.manual.block, 0, "the position stays within the remaining conflicts");
+  assert.equal(preview.showBase, true, "the base stays shown");
+  assert.match(content(element(client, ui, "gc-conflict-block-count")), /Conflict 1 of 1/);
+  assert.equal(element(client, ui, "gc-conflict-block-next").attrs.opacity, 0.45);
+});
+
+test("Merge tool is named after the tool it opens and hidden without one", async (t) => {
+  const { ui, client } = await manualMode(t, divergent());
+  const manual = client.conflict.manual;
+  manual.mergeTool = { kind: "code", exe: "/bin/code" };
+  assert.equal(content(element(client, ui, "gc-conflict-tool")), "Merge in VS Code");
+  manual.mergeTool = { kind: "configured", name: "meld" };
+  assert.equal(content(element(client, ui, "gc-conflict-tool")), "Merge tool");
+  manual.mergeTool = null;
+  assert.equal(element(client, ui, "gc-conflict-tool"), null, "Git would fall back to vimdiff in a terminal");
 });

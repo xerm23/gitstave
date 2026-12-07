@@ -1,10 +1,10 @@
 // Branch popup and confirmations. The grouped list uses the same virtual
 // list as History so opening a repository with many refs stays cheap.
 import { div, svg } from "gpui-kit";
-import { h_flex, v_flex, v_virtual_list, Input, Radio, RadioGroup, Scrollbar } from "gpui-base";
+import { h_flex, v_flex, v_virtual_list, Input, Radio, RadioGroup } from "gpui-base";
 import { asPath } from "../git.js";
 import { icon } from "./icons.js";
-import { actionButton, chip } from "./chrome.js";
+import { actionButton, chip, dialogCard } from "./chrome.js";
 import { checkoutTarget, nameClash } from "./branches.js";
 
 const ROW = 24;
@@ -256,17 +256,10 @@ export function renderBranchAsk(panel, t) {
     ok.danger = true;
   }
 
-  // The card is as tall as what it holds, up to `maxH`, and scrolls past
-  // that: a plain scroll area with a bar of its own beside it, because an
-  // `overflow_y_scrollbar` area fills its max height whatever it holds,
-  // which left an empty band under the buttons.
-  const maxH = Math.max(3, Math.min(480, (app.height || 480) - 12));
   return v_flex().id("gbr-ask").absolute().inset_0().items_center().justify_center()
     .bg(`${t.background}e6`)
     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-    .child(v_flex().relative().w(Math.max(1, Math.min(440, (app.width || 440) - 12))).flex_none()
-      .max_h(maxH).rounded(8).overflow_hidden().bg(t.surface).border_1().border_color(t.border)
-      .child(v_flex().id("gbr-ask-card").w_full().max_h(maxH - 2).overflow_y_scroll().p(16).gap(10)
+    .child(dialogCard("gbr-ask-card", t, { w: 440, height: app.height, width: app.width }, (card) => card
         .child(div().id("gbr-ask-title").text_size(13).font_semibold().text_color(t.foreground).child(ok.title ?? ask.title))
         .children(body.filter(Boolean))
         .when(Boolean(ask.error), (e) => e.child(div().id("gbr-ask-error").text_size(10.5)
@@ -278,8 +271,7 @@ export function renderBranchAsk(panel, t) {
             { ...compact, disabled: ask.busy }))
           .when(!ask.finished, (e) => e.child(actionButton("gbr-ask-ok", ok.label,
             (cx) => panel.confirm(cx), t, { ...compact, primary: !ok.danger && !ok.strong,
-              danger: Boolean(ok.strong), disabled: ask.busy })))))
-      .child(Scrollbar.vertical("gbr-ask-card").absolute().inset_0()));
+              danger: Boolean(ok.strong), disabled: ask.busy }))))));
 }
 
 const CHOICES = [

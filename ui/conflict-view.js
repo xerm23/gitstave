@@ -1,18 +1,17 @@
 import { div, image, svg } from "gpui-kit";
-import { h_flex, v_flex, v_virtual_list } from "gpui-base";
-import { actionButton } from "./chrome.js";
+import { h_flex, v_flex, v_virtual_list, Scrollbar } from "gpui-base";
+import { actionButton, dialogCard } from "./chrome.js";
 import { diffText } from "./diff-chrome.js";
 import { syntaxColors } from "./syntax.js";
 
 const button = (id, label, click, t, opts) => actionButton(`gc-conflict-${id}`, label, click, t, { compact: true, ...opts });
 const note = (label, t) => div().text_size(11).text_color(t.muted).child(label);
 const header = (label, t) => div().font_semibold().text_color(t.foreground).child(label);
-const blockLabels = { a: "Use A", b: "Use B", ab: "Both (A then B)", ba: "Both (B then A)" };
 
 function dialog(id, child, t, app) {
   return v_flex().id(`gc-conflict-${id}`).absolute().inset_0().items_center().justify_center().bg(`${t.background}e6`)
     .on_mouse_down("left", (_e, cx) => { app.handle.focus(); cx.stop_propagation(); })
-    .child(v_flex().w(400).max_w_full().gap(9).p(14).rounded(8).bg(t.surface).border_1().border_color(t.border).children(child));
+    .child(dialogCard(`gc-conflict-${id}-card`, t, { w: 400, height: app.height, width: app.width, p: 14, gap: 9 }, (card) => card.children(child)));
 }
 
 function agentPicker(app, prompt, t) {
@@ -30,9 +29,13 @@ function agentPicker(app, prompt, t) {
       prompt.agentMenu = !prompt.agentMenu;
       cx.notify();
     }, t))
-    .when(Boolean(prompt.agentMenu), (e) => e.child(v_flex().max_h(180).overflow_y_scrollbar().gap(3)
-      .children(catalog.options.map((agent, i) => button(`agent-${i}`, label(agent),
-        (cx) => job.pick(agent, prompt, cx), t, { active: catalog.selected === agent })))));
+    // As tall as the agents it lists, up to 180: an `overflow_y_scrollbar`
+    // area would fill all 180 whatever it holds.
+    .when(Boolean(prompt.agentMenu), (e) => e.child(v_flex().relative().flex_none().max_h(180)
+      .child(v_flex().id("gc-conflict-agent-list").max_h(180).overflow_y_scroll().gap(3)
+        .children(catalog.options.map((agent, i) => button(`agent-${i}`, label(agent),
+          (cx) => job.pick(agent, prompt, cx), t, { active: catalog.selected === agent }))))
+      .child(Scrollbar.vertical("gc-conflict-agent-list").absolute().inset_0())));
 }
 
 export function conflictPrompt(app, t) {
@@ -79,32 +82,83 @@ export function conflictConfirmation(app, t) {
   ], t, app);
 }
 
+// One conflict at a time is acted on: the toolbar names it and resolves it,
+// a click in the preview picks another. Its sides sit side by side.
+function blockToolbar(app, preview, t) {
+  const workspace = app.conflict, manual = workspace.manual, count = preview.blocks.length;
+  const index = Math.min(manual.block ?? 0, count - 1);
+  const off = app.writing || workspace.outdated();
+  const use = (choice, label, primary) => button(`block-${choice}`, label,
+    (cx) => workspace.useBlock(preview, index, choice, cx), t, { disabled: off, primary });
+  return h_flex().id("gc-conflict-blocks").flex_none().px(6).py(4).gap(4).items_center().flex_wrap()
+    .border_t(1).border_color(t.border)
+    .child(div().id("gc-conflict-block-count").text_size(11).font_semibold().text_color(t.foreground)
+      .child(`Conflict ${index + 1} of ${count}`))
+    .child(button("block-prev", "\u2039", (cx) => workspace.stepBlock(-1, cx), t, { disabled: count < 2 }))
+    .child(button("block-next", "\u203a", (cx) => workspace.stepBlock(1, cx), t, { disabled: count < 2 }))
+    .child(div().w(6))
+    .child(use("a", "Use A"))
+    .child(use("b", "Use B"))
+    .child(use("ab", "A then B"))
+    .child(use("ba", "B then A"))
+    .child(div().flex_1())
+    .when(Boolean(preview.hasBase), (e) => e.child(button("base", "Base", (cx) => workspace.toggleBase(cx), t,
+      { active: Boolean(preview.showBase) })));
+}
+
 function codePreview(app, t, mono) {
   const workspace = app.conflict, preview = workspace.manual.preview;
   if (!preview) return null;
   if (preview.unsupported) return note("Use a whole-file action or open the file to edit it.", t);
   const rows = preview.rows, syntax = syntaxColors(t), sides = workspace.sideNames();
   if (!rows.length) return note(preview.note ?? "No staged differences.", t);
+  if (!preview.blocks) {
+    // The staged result: a plain diff.
+    return v_virtual_list("gc-conflict-preview", rows.length, preview.heights, (i) => String(i),
+      ({ start, end }) => rows.slice(start, end).map((row) => line(row, t, mono, syntax)))
+      .track_scroll(workspace.previewScroll).flex_1().min_h(0);
+  }
+  const picked = Math.min(workspace.manual.block ?? 0, preview.blocks.length - 1);
+  const showBase = Boolean(preview.showBase && preview.hasBase);
+  const cell = (text, kind, first, empty) => h_flex().flex_1().min_w(0).h_full().px(7).items_center().overflow_hidden()
+    .when(Boolean(kind), (e) => e.bg(kind))
+    .when(!first, (e) => e.border_l(1).border_color(t.border))
+    .child(text ? diffText({ text: text.text, kind: " " }, { runs: text.runs }, t, mono, syntax)
+      : div().text_size(10).text_color(t.dim).child(empty ? "(nothing)" : " "));
+  const title = (label, first) => div().flex_1().min_w(0).px(7).truncate().text_size(10).text_color(t.muted)
+    .when(!first, (e) => e.border_l(1).border_color(t.border)).child(label);
   const renderRow = (row) => {
-    if (row.block) {
-      return h_flex().h(24).items_center().px(5).bg(t.raised)
-        .child(button(`block-${row.index}-${row.choice}`, blockLabels[row.choice], null, t, { disabled: app.writing || workspace.outdated() }));
+    const selected = (row.head ?? row.pair) === picked;
+    if (row.head !== undefined) {
+      return h_flex().id(`gc-conflict-head-${row.head}`).h(24).items_center().bg(selected ? t.selected : t.raised)
+        .border_t(1).border_color(t.border)
+        .child(div().w(3).h_full().flex_none().when(selected, (e) => e.bg(t.accent)))
+        .child(title(`${row.head + 1} \u00b7 A \u00b7 ${sides[0]}`, true))
+        .when(showBase, (e) => e.child(title("Base", false)))
+        .child(title(`B \u00b7 ${sides[1]}`, false));
     }
-    if (row.side) {
-      const title = row.side === "base" ? "Base" : row.side === "a" ? `A · ${sides[0]}` : `B · ${sides[1]}`;
-      return div().h(20).px(7).bg(t.raised).text_color(t.muted).child(title);
-    }
-    return h_flex().h(20).px(7).items_center().overflow_hidden()
-      .when(row.kind === "+" || row.kind === "-", (e) => e.bg(row.kind === "+" ? t.diffAdded : t.diffRemoved))
-      .child(diffText(row.kind === undefined ? { ...row, kind: " " } : row, row.runs ? { runs: row.runs } : null, t, mono, syntax));
+    const entry = preview.blocks[row.pair], first = row.line === 0;
+    return h_flex().h(20).items_center()
+      .child(div().w(3).h_full().flex_none().when(selected, (e) => e.bg(t.accent)))
+      .child(cell(row.a, row.a ? t.diffRemoved : null, true, first && !entry.a.length))
+      .when(showBase, (e) => e.child(cell(row.base, null, false, first && !entry.base?.length)))
+      .child(cell(row.b, row.b ? t.diffAdded : null, false, first && !entry.b.length));
   };
-  return v_virtual_list("gc-conflict-preview", rows.length, preview.heights, (i) => String(i),
-    ({ start, end }) => rows.slice(start, end).map(renderRow))
-    .on_item_click((key, cx) => {
-      const row = rows[Number(key)];
-      if (!row?.block || workspace.manual?.preview !== preview || workspace.outdated()) return;
-      workspace.run("block", cx, { path: preview.path, text: preview.text, block: row.block, choice: row.choice });
-    }).track_scroll(workspace.previewScroll).flex_1().min_h(0);
+  return v_flex().flex_1().min_h(0)
+    .child(blockToolbar(app, preview, t))
+    .child(v_virtual_list("gc-conflict-preview", rows.length, preview.heights, (i) => String(i),
+      ({ start, end }) => rows.slice(start, end).map(renderRow))
+      .on_item_click((key, cx) => {
+        const row = rows[Number(key)];
+        if (!row || workspace.manual?.preview !== preview) return;
+        workspace.pickBlock(row.head ?? row.pair, cx);
+      }).track_scroll(workspace.previewScroll).flex_1().min_h(0));
+}
+
+function line(row, t, mono, syntax) {
+  return h_flex().h(20).px(7).items_center().overflow_hidden()
+    .when(row.kind === "+" || row.kind === "-", (e) => e.bg(row.kind === "+" ? t.diffAdded : t.diffRemoved))
+    .child(diffText(row.kind === undefined ? { ...row, kind: " " } : row, row.runs ? { runs: row.runs } : null, t, mono, syntax));
 }
 
 export function conflictView(app, t, mono) {
@@ -168,7 +222,8 @@ export function conflictView(app, t, mono) {
             .when(side2 !== side3, (b) => b.child(run("keep", "Keep file", file.fileMode === "000000" ? overwrites : undefined)))
             .when(!(side2 && side3), (b) => b.child(run("delete", "Delete file", overwrites)))
             .when(Boolean(file.fileMode && file.fileMode !== "000000"), (b) => b.child(run("open", "Open")))
-            .child(run("tool", "Merge tool", { disabled: blocked || !app.canLaunchTerminal() }))
+            .when(Boolean(manual.mergeTool), (b) => b.child(run("tool", manual.mergeTool.kind === "code" ? "Merge in VS Code" : "Merge tool",
+              { disabled: blocked || !app.canLaunchTerminal() })))
             .child(run("mark", "Mark resolved", { primary: true })))
           .when(!remaining && !isStaged && !file?.undo, (e) => e.child(note("No staged differences for this file.", t))))
         .when(Boolean(manual.preview), (e) => e.child(codePreview(app, t, mono)))));
