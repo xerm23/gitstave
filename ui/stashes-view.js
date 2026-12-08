@@ -11,6 +11,8 @@ import { decorateDiffRows, diffWidth, wordBand } from "./diff-rows.js";
 import { syntaxColors } from "./syntax.js";
 import { fileIcon, isLight } from "./file-icons.js";
 import { DIFF_ROW } from "./changes-view.js";
+import { imagePane } from "./image-view.js";
+import { imageToggle } from "./diff-chrome.js";
 
 const STASH_ROW = 34, FILE_ROW = 24;
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -115,6 +117,9 @@ function diffPane(app, t, mono) {
           .track_scroll(app.stashDiffScroll)
           .size_full()))
     : null;
+  // An image file draws its two versions in the rows' place (image-view.js).
+  const picture = imagePane(app, t, "stashes", d, "gcs-diff");
+  const toggle = imageToggle(app, t, "gcs-diffopt", d);
   return v_flex().flex_1().min_h(0)
     .child(files)
     .child(v_flex().flex_1().min_h(0).border_t(1).border_color(t.border).relative()
@@ -122,10 +127,12 @@ function diffPane(app, t, mono) {
         .child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(10.5).text_color(t.foreground).child(d.path))
         .when(Boolean(d.untracked), (e) => e.child(div().h(17).px(5).rounded(4).bg(t.raised).text_size(9).text_color(t.muted).child("saved untracked")))
         .when(d.added > 0, (e) => e.child(div().text_size(10).text_color(t.ansi2).child(`+${d.added}`)))
-        .when(d.removed > 0, (e) => e.child(div().text_size(10).text_color(t.ansi1).child(`\u2212${d.removed}`))))
-      .when(Boolean(d.note), (e) => e.child(div().px(10).py(5).text_size(10.5).bg(t.raised).text_color(t.blocked).child(d.note)))
-      .when(d.loading && rows.length === 0, (e) => e.child(div().p(10).text_size(10.5).text_color(t.dim).child("Reading diff\u2026")))
-      .when(Boolean(diffList), (e) => e.child(diffList)));
+        .when(d.removed > 0, (e) => e.child(div().text_size(10).text_color(t.ansi1).child(`\u2212${d.removed}`)))
+        .when(Boolean(toggle), (e) => e.child(toggle)))
+      .when(Boolean(picture), (e) => e.child(picture))
+      .when(Boolean(d.note) && !picture, (e) => e.child(div().px(10).py(5).text_size(10.5).bg(t.raised).text_color(t.blocked).child(d.note)))
+      .when(d.loading && rows.length === 0 && !picture, (e) => e.child(div().p(10).text_size(10.5).text_color(t.dim).child("Reading diff\u2026")))
+      .when(Boolean(diffList) && !picture, (e) => e.child(diffList)));
 }
 
 function detail(app, t, mono, cx) {

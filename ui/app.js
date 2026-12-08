@@ -18,6 +18,9 @@ import { commitForPush, commitPushBlock, readCommitPush, retryCommitPush, writeR
 import { searchCommits } from "../search.js";
 import { remoteCommitUrl, saveCommitPatch, createWorktreeAt } from "../commit-extras.js";
 import { openWithDefault, openWebUrl, revealPaths, externalDiff } from "./outside.js";
+import { readImages } from "../images.js";
+import { changeImageSides, imageExtension, imageRequestKey, isVectorImage, snapshotImageSides, stashImageSides } from "../image-info.js";
+import { ImagePreviews } from "./image-preview.js";
 import { icon } from "./icons.js";
 import { WatchManager } from "../watch.js";
 import { renderMenu } from "./menu.js";
@@ -278,9 +281,13 @@ function changesFingerprint(raw) {
 function sameChangeDiff(old, next) {
   if (!old || old.loading || typeof old.text !== "string" || typeof next.text !== "string") return false;
   const keys = new Set([...Object.keys(old), ...Object.keys(next)]);
-  for (const k of keys) if (k !== "rows" && k !== "width" && old[k] !== next[k]) return false;
+  // `image` is the stamp attachImage puts on a diff already on screen.
+  for (const k of keys) if (k !== "rows" && k !== "width" && k !== "image" && old[k] !== next[k]) return false;
   return true;
 }
+
+// The diff panes that can draw an image file as pictures.
+const IMAGE_SLOTS = ["changes", "history", "fileHistory", "stashes"];
 
 function normalizeChangeDiff(raw, entry) {
   const rows = Array.isArray(raw?.rows) ? raw.rows : parseDiffRows(raw?.text ?? "");
@@ -516,9 +523,12 @@ export default class Gitstave extends View {
     this.commitSearchFocused = false;
     this.diffFindFocused = false;
     this.searchBranchFocused = false;
-    // The open diff's shared reading options: -w, -U<n> and the side-by-side
-    // layout. Whitespace and context re-read the open diff; side re-lays it.
-    this.diffOptions = { whitespace: false, context: 3, side: false };
+    // The open diff's shared reading options: -w, -U<n>, the side-by-side
+    // layout and whether an image file with a text diff (an SVG) shows its
+    // picture. Whitespace and context re-read the open diff; side re-lays it.
+    this.diffOptions = { whitespace: false, context: 3, side: false, image: false };
+    // The image diffs' pictures, one slot per diff pane (image-preview.js).
+    this.images = new ImagePreviews(readImages);
     this.diffFind = null;
     for (const field of [this.commitSubject, this.commitBody]) {
       field.on("focus", (_e, cx) => {
@@ -657,7 +667,7 @@ export default class Gitstave extends View {
     this.diffFind = null;
     this.diffFindField.set_value("");
     this.diffFindFocused = false;
-    this.diffOptions = { whitespace: false, context: 3, side: false };
+    this.diffOptions = { whitespace: false, context: 3, side: false, image: false };
     this.fileHistory = null;
     this.stashes = freshStashes();
     this.stashesStale = false;
@@ -2039,6 +2049,7 @@ export default class Gitstave extends View {
           { ignoreWhitespace: this.diffOptions.whitespace, context: this.diffOptions.context });
         if (!this.current(gen, root) || this.commitDiffSeq !== seq || this.history.diffKey !== key) return;
         this.history.diff = { ...diff, width: diffWidth(diff.rows ?? []) };
+        this.attachImage("history", this.history.diff, snapshotImageSides(pair.from, pair.to, diff), cx);
         this.history.diffLoading = false;
         this.metrics.diffRead = Date.now() - started;
         try { this.commitDiffScroll.scroll_to_item(0); } catch {}
@@ -2233,6 +2244,8 @@ export default class Gitstave extends View {
         });
         if (!this.current(gen, root) || this.commitDiffSeq !== seq || this.history.diffKey !== key) return;
         this.history.diff = { ...diff, width: diffWidth(diff.rows ?? []) };
+        // The parent the read compared with: a root commit has none.
+        this.attachImage("history", this.history.diff, snapshotImageSides(diff.parent ?? parent ?? null, sha, diff), cx);
         this.history.diffLoading = false;
         this.metrics.diffRead = Date.now() - started;
         try { this.commitDiffScroll.scroll_to_item(0); } catch {}
@@ -3623,15 +3636,19 @@ export default class Gitstave extends View {
         if (!this.current(gen, root) || this.changeDiffSeq !== seq || this.changes.diffKey !== key) return;
         const diff = normalizeChangeDiff(raw, entry);
         this.changes.diffLoading = false;
+        const pictures = changeImageSides(entry, this.changes.review?.head ?? this.changes.head);
         if (samePreview && this.changes.diff === old && sameChangeDiff(old, diff)) {
           // Nothing changed: keep the rows (and their colours), the hover
-          // and the selection, and draw nothing.
+          // and the selection, and draw nothing. A binary image's diff reads
+          // the same after any edit, so its pictures are read again.
           if (this.changeDiffBusy?.seq === seq) this.changeDiffBusy = null;
           this.metrics.diffRead = Date.now() - started;
+          this.attachImage("changes", old, pictures, cx);
           this.rerunChangeDiff(cx, key, gen, root);
           return;
         }
         this.changes.diff = diff;
+        this.attachImage("changes", diff, pictures, cx);
         // The rows are new: a hover or a selection pointing into the old ones
         // would mark lines that are no longer there.
         this.diffSelect = null; this.diffHover = null; this.diffDrag = null;
@@ -4273,6 +4290,65 @@ export default class Gitstave extends View {
     return this.view === "changes" ? this.changeDiffScroll : this.commitDiffScroll;
   }
 
+  // The diff each picture slot belongs to (image-preview.js).
+  slotDiff(slot) {
+    if (slot === "changes") return this.changes.diff;
+    if (slot === "history") return this.history.diff;
+    if (slot === "fileHistory") return this.fileHistory?.diff ?? null;
+    if (slot === "stashes") return this.stashes?.diff ?? null;
+    return null;
+  }
+
+  // Stamps the versions a freshly read diff of an image file compares on it
+  // (`image`: { key, sides, ext }; a loading copy of the diff keeps it, so
+  // the pictures stay drawn while it reads again) and asks for the pictures
+  // when the pane draws them. Any other diff carries nothing.
+  attachImage(slot, d, sides, cx) {
+    const ext = imageExtension(d?.path);
+    if (!d || !ext || !sides || !this.repo) return;
+    d.image = { key: imageRequestKey(this.repo.root, ext, sides), sides, ext };
+    this.syncImage(slot, cx);
+  }
+
+  syncImage(slot, cx, opts) {
+    const d = this.slotDiff(slot);
+    if (!this.repo || !this.wantsImage(d)) return;
+    this.images.want(slot, { key: d.image.key, repo: this.repo, sides: d.image.sides, ext: d.image.ext,
+      gen: this.gen, root: this.repo.root }, this, cx, opts);
+  }
+
+  // Whether a pane draws the diff as pictures: always for a raster image,
+  // whose rows can only be a Git LFS pointer, and for an SVG when Git
+  // calls it binary (or too large to show) or while the header's image
+  // toggle is on.
+  wantsImage(d) {
+    if (!d?.image) return false;
+    if (!isVectorImage(d.image.ext)) return true;
+    if (d.rows?.length) return Boolean(this.diffOptions.image);
+    return d.kind === "binary" || d.kind === "oversized" || Boolean(d.binary || d.oversized);
+  }
+
+  // Whether the header offers the image toggle for `d`: an SVG with rows.
+  canToggleImage(d) {
+    return Boolean(d?.image && isVectorImage(d.image.ext) && d.rows?.length);
+  }
+
+  // What a pane draws in place of its rows: null for the text diff, else
+  // the slot's pictures (a loading state until the first answer).
+  imageState(slot, d) {
+    if (!this.wantsImage(d)) return null;
+    return this.images.get(slot, d.image.key) ?? { key: d.image.key, loading: true };
+  }
+
+  // A picture's Open button: the copy in the default program, to zoom.
+  openImageCopy(file, cx) {
+    if (!file) return;
+    cx.spawn(async (cx) => {
+      const error = await openWithDefault(file);
+      if (error) { this.lastMessage = error; cx.notify(); }
+    });
+  }
+
   // The header's toggles. Whitespace and context re-read the open diff with
   // the new options; side re-lays it; find opens the strip and takes focus.
   diffToggle(kind, cx) {
@@ -4284,6 +4360,15 @@ export default class Gitstave extends View {
         this.diffFind = { query: String(this.diffFindField.value() ?? ""), at: 0 };
         try { this.diffFindField.focus(); } catch {}
       }
+      cx.notify();
+      return;
+    }
+    if (kind === "image") {
+      // The picture of an image file that has a text diff too (an SVG). The
+      // rows go out of sight, so a selection and a hover drop with them.
+      this.diffOptions.image = !this.diffOptions.image;
+      this.diffSelect = null; this.diffHover = null; this.diffDrag = null;
+      for (const slot of IMAGE_SLOTS) this.syncImage(slot, cx, { refresh: false });
       cx.notify();
       return;
     }
@@ -5347,6 +5432,7 @@ export default class Gitstave extends View {
             rows, width: diffWidth(rows), added: raw.added, removed: raw.removed, truncated: raw.truncated, loading: false },
           diffLoading: false,
         };
+        this.attachImage("stashes", this.stashes.diff, stashImageSides(oid, file), cx);
         try { this.stashDiffScroll.scroll_to_item(0); } catch {}
         cx.notify();
       } catch (e) {
@@ -5562,6 +5648,7 @@ export default class Gitstave extends View {
           diff: { ...diff, width: diffWidth(diff.rows ?? []) },
           diffLoading: false,
         };
+        this.attachImage("fileHistory", this.fileHistory.diff, snapshotImageSides(diff.parent ?? null, hash, diff), cx);
         cx.notify();
       } catch (e) {
         if (this.current(gen, root) && this.fileHistory?.diffKey === key) {

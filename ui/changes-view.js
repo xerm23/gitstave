@@ -12,6 +12,7 @@ import { actionButton, iconButton, emptyState, groupHeader, GROUP_HEADER_HEIGHT,
 import { decorateDiffRows, diffWidth, wordBand, sidePairs } from "./diff-rows.js";
 import { DIFF_ROW, diffText, diffToggles, findStrip, sideRow } from "./diff-chrome.js";
 import { syntaxColors } from "./syntax.js";
+import { imagePane } from "./image-view.js";
 import { operationBar } from "./operations-view.js";
 import { amendWarning, commitControls, COMMIT_FORM_PAD } from "./commit-menu.js";
 
@@ -303,12 +304,15 @@ function diffPane(app, t, mono, cx) {
   const actionable = !pairs && Boolean(target && entry && !entry.unmerged && !d.truncated && d.kind === "text");
   const mark = actionable ? diffMark(t, app, target) : null;
   const matches = app.diffFind ? new Set(app.diffFindMatches()) : null;
+  // An image file draws its two versions in the rows' place (image-view.js).
+  const picture = imagePane(app, t, "changes", d, "gcc-diff");
   header.child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(10.5).text_color(t.foreground).child(d.path))
     .child(div().h(17).px(5).rounded(4).bg(t.raised).text_size(9).text_color(t.muted).child(side))
     .when(d.added > 0, (e) => e.child(div().text_size(10).text_color(t.ansi2).child(`+${d.added}`)))
     .when(d.removed > 0, (e) => e.child(div().text_size(10).text_color(t.ansi1).child(`\u2212${d.removed}`)))
     .when(d.whitespace, (e) => e.child(div().h(17).px(5).rounded(4).bg(t.raised).text_size(9).text_color(t.muted).child("-w")))
     .child(diffToggles(app, t, "gcc-diffopt"));
+  if (picture) return pane.child(header).child(picture);
   return pane.child(header)
     .when(Boolean(app.diffFind), (e) => e.child(findStrip(app, t, "gcc-diffopt")))
     .when(Boolean(d.note), (e) => e.child(div().px(10).py(6).text_size(10.5).bg(t.raised).text_color(t.blocked).child(d.note)))

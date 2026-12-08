@@ -8,6 +8,8 @@ import { icon } from "./icons.js";
 import { iconButton, emptyState, chip, metricText } from "./chrome.js";
 import { decorateDiffRows, diffWidth, wordBand } from "./diff-rows.js";
 import { syntaxColors } from "./syntax.js";
+import { imagePane } from "./image-view.js";
+import { imageToggle } from "./diff-chrome.js";
 import { DIFF_ROW } from "./changes-view.js";
 
 const COMMIT_ROW = 26;
@@ -76,12 +78,18 @@ function diffPane(app, fh, t, mono) {
           .track_scroll(app.changeDiffScroll)
           .size_full()))
     : null;
-  return v_flex().flex_1().min_h(0)
+  // An image file draws its two versions in the rows' place (image-view.js).
+  const picture = imagePane(app, t, "fileHistory", d, "gcfh-diff");
+  const toggle = imageToggle(app, t, "gcfh-diffopt", d);
+  const pane = v_flex().flex_1().min_h(0)
     .child(h_flex().h(30).flex_none().px(8).gap(6).items_center().border_b(1).border_color(t.border)
       .child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(10.5).text_color(t.foreground).child(d.path))
       .when(d.add > 0, (e) => e.child(div().text_size(10).text_color(t.ansi2).child(`+${d.add}`)))
       .when(d.del > 0, (e) => e.child(div().text_size(10).text_color(t.ansi1).child(`\u2212${d.del}`)))
-      .child(div().w(14).flex_none()))
+      .when(Boolean(toggle), (e) => e.child(toggle))
+      .child(div().w(14).flex_none()));
+  if (picture) return pane.child(picture);
+  return pane
     .when(Boolean(d.note), (e) => e.child(div().px(10).py(6).text_size(10.5).bg(t.raised).text_color(d.binary || d.oversized ? t.blocked : t.dim).child(d.note)))
     .child(v_flex().relative().flex_1().min_h(0)
       .when(fh.diffLoading && rows.length === 0, (e) => e.child(div().p(12).text_size(11).text_color(t.dim).child("Reading the diff\u2026")))

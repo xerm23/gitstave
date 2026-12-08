@@ -11,6 +11,7 @@ import { actionButton, iconButton, emptyState, chip, metricText, segmentTabs, se
 import { decorateDiffRows, wordBand, sidePairs } from "./diff-rows.js";
 import { DIFF_ROW, diffText, diffToggles, findStrip, sideRow } from "./diff-chrome.js";
 import { syntaxColors } from "./syntax.js";
+import { imagePane } from "./image-view.js";
 
 const ROW = 26;
 export { ROW };
@@ -581,7 +582,9 @@ function diffPane(app, t, mono) {
   const SYNTAX = syntaxColors(t);
   const band = wordBand(t);
   const matches = app.diffFind ? new Set(app.diffFindMatches()) : null;
-  return v_flex().flex_1().min_h(0)
+  // An image file draws its two versions in the rows' place (image-view.js).
+  const picture = imagePane(app, t, "history", d, "gch-diff");
+  const pane = v_flex().flex_1().min_h(0)
     .child(h_flex().h(30).flex_none().px(8).gap(6).items_center().border_b(1).border_color(t.border)
       .child(iconButton("gch-diff-back", "back", "Files", (_cx) => app.closeCommitDiff(), t, { compact: true }))
       .child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(10.5).text_color(t.foreground).child(d.path))
@@ -589,7 +592,9 @@ function diffPane(app, t, mono) {
       .when(d.del > 0, (e) => e.child(div().text_size(10).text_color(t.ansi1).child(`\u2212${d.del}`)))
       .when(d.whitespace, (e) => e.child(div().h(17).px(5).rounded(4).bg(t.raised).text_size(9).text_color(t.muted).child("-w")))
       .when(Boolean(app.diffSelect), (e) => e.child(iconButton("gch-diff-copy", "copy", "Copy lines", (cx) => app.copyDiffSelection(cx), t, { compact: true })))
-      .child(diffToggles(app, t, "gch-diffopt")))
+      .child(diffToggles(app, t, "gch-diffopt")));
+  if (picture) return pane.child(picture);
+  return pane
     .when(Boolean(app.diffFind), (e) => e.child(findStrip(app, t, "gch-diffopt")))
     .when(Boolean(d.note), (e) => e.child(div().px(10).py(6).text_size(10.5).bg(t.raised).text_color(d.binary || d.oversized ? t.blocked : t.dim).child(d.note)))
     .when(Boolean(d.loading) && rows.length === 0, (e) => e.child(div().p(12).text_size(11).text_color(t.dim).child("Reading diff\u2026")))

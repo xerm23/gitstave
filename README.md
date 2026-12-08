@@ -152,6 +152,8 @@ lines side by side. Drag over lines in the unified view and use Copy to
 copy their text. Line staging requires a unified diff with whitespace
 comparison enabled.
 
+An image file (PNG, JPEG, GIF, WebP, BMP, ICO, TIFF or SVG) shows its two versions side by side instead of a diff, in Changes, the History file diff, stashes and file history: Before and After, each fit to its half (a small picture keeps its own size) over a checkerboard that shows transparency, with its pixel size and file size underneath. An added or deleted image shows its one version, and two panes stack when the area is narrow. **Open** opens that version in your default image viewer. An SVG keeps its text diff; the **image** button in the diff toolbar switches it to the pictures. Images stored in Git LFS show the real picture, not the pointer file. Pictures over 32 MB or 50 megapixels are not drawn.
+
 Both diffs - a file's local changes and a commit's - colour each line by the file's format, the way lazygit pipes its diffs through delta: keywords, strings, comments and the rest are tinted on top of the added/removed backgrounds, and a paired removed/added line marks just the words that changed. The colours come from the active Gitstave palette, so light and dark themes both read well. A format the built-in lexer doesn't know, and a diff too large to colour, stays plain.
 
 ## Large repositories

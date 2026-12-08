@@ -16,11 +16,8 @@ export function diffText(row, deco, t, mono, SYNTAX, band) {
       .child(run.text || " ")));
 }
 
-// The header's diff options - ignore whitespace, more context, find, side by
-// side - shared with the History drawer's diff, ids apart by `prefix`.
-export function diffToggles(app, t, prefix) {
-  const opts = app.diffOptions;
-  const button = (kind, label, active) => h_flex().id(`${prefix}-${kind}`).h(20).px(6).flex_none().items_center().rounded(5)
+function toggleButton(app, t, prefix, kind, label, active) {
+  return h_flex().id(`${prefix}-${kind}`).h(20).px(6).flex_none().items_center().rounded(5)
     .text_size(10).cursor_pointer()
     .bg(active ? t.selected : t.raised)
     .when(active, (e) => e.border_1().border_color(t.border))
@@ -29,7 +26,23 @@ export function diffToggles(app, t, prefix) {
     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
     .on_click((_e, cx) => app.diffToggle(kind, cx))
     .child(label);
+}
+
+// The switch between an image file's text diff (an SVG's) and its picture;
+// null for a diff that has only one of them.
+export function imageToggle(app, t, prefix, d) {
+  return app.canToggleImage(d) ? toggleButton(app, t, prefix, "image", "image", app.diffOptions.image) : null;
+}
+
+// The header's diff options - the picture of an SVG, ignore whitespace, more
+// context, find, side by side - shared with the History drawer's diff, ids
+// apart by `prefix`.
+export function diffToggles(app, t, prefix) {
+  const opts = app.diffOptions;
+  const button = (kind, label, active) => toggleButton(app, t, prefix, kind, label, active);
+  const picture = imageToggle(app, t, prefix, app.activeDiff());
   return h_flex().id(`${prefix}-toggles`).gap(4).flex_none().items_center()
+    .when(Boolean(picture), (e) => e.child(picture))
     .child(button("whitespace", "w", opts.whitespace))
     .child(button("context", `U${opts.context}`, opts.context !== 3))
     .child(button("find", "find", Boolean(app.diffFind)))

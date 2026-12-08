@@ -99,6 +99,7 @@ class PathBuilderImpl {
   move_to(x, y) { this.ops.push(["m", x, y]); return this; }
   line_to(x, y) { this.ops.push(["l", x, y]); return this; }
   cubic_bezier_to(x, y, a, b, c, d) { this.ops.push(["c", x, y, a, b, c, d]); return this; }
+  add_polygon(points, closed) { this.ops.push(["p", points, closed]); return this; }
   dash_array(a) { this.dash = a; return this; }
   build() { return this; }
 }

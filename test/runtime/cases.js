@@ -533,6 +533,57 @@ cases["Commit message agent failed"] = view(["gcc-commit-form", "gcc-commit-erro
   changes(app); app.commitError = "The agent did not return a commit message.";
 });
 
+// Image diffs: the slot state a read would deliver (image-preview.js) and a
+// measured box, so the panels are sized and the checkerboard path is built.
+const picture = (name, extra = {}) => ({ asset: `mods/gitstave/.patches/images/${name}.png`, file: `/fixture/home/${name}.png`,
+  size: 2048, width: 64, height: 32, ...extra });
+const imageDiff = (app, slot, d, state, box) => {
+  d.image = { key: "fixture-image", sides: {}, ext: d.path.split(".").pop() };
+  app.images.slots.set(slot, { key: "fixture-image", loading: false, loaded: true, error: null, before: null, after: null, ...state });
+  if (box) app.images.boxes.set(slot, box);
+  return d;
+};
+const binaryImage = (extra = {}) => ({ path: "img/logo.png", kind: "binary", binary: true, rows: [], added: 0, removed: 0,
+  note: "Binary file: no text preview.", ...extra });
+cases["Changes image diff side by side"] = view(["gcc-diff-image-before-picture", "gcc-diff-image-after-picture",
+  "gcc-diff-image-after-open", "Before", "After"], (app) => {
+  changes(app); app.pane = "detail";
+  const key = "unstaged:img/logo.png";
+  Object.assign(app.changes, { diff: binaryImage({ key, side: "unstaged" }), diffKey: key, primary: key });
+  imageDiff(app, "changes", app.changes.diff,
+    { before: picture("before"), after: picture("after", { width: 4000, height: 2000, size: 900_000 }) }, { width: 700, height: 500 });
+});
+cases["Narrow stacked image diff after a failed read"] = view(["gcc-diff-image-before-picture", "gcc-diff-image-after",
+  "simulated read failure", "Too large to preview"], (app) => {
+  changes(app); app.pane = "detail";
+  const key = "unstaged:img/logo.png";
+  Object.assign(app.changes, { diff: binaryImage({ key, side: "unstaged" }), diffKey: key, primary: key });
+  imageDiff(app, "changes", app.changes.diff,
+    { before: picture("before"), after: { large: true, size: 60_000_000, width: 9000, height: 9000 }, error: "simulated read failure" },
+    { width: 340, height: 600 });
+}, { narrow: true });
+cases["History image diff of an added file"] = view(["gch-diff-image-after-picture", "Added"], (app) => {
+  drawer(app);
+  app.history.diff = imageDiff(app, "history", binaryImage({ status: "A", parent }), { after: picture("added") }, { width: 900, height: 400 });
+});
+cases["Image diff still reading"] = view(["gch-diff-image", "Reading image"], (app) => {
+  drawer(app);
+  app.history.diff = binaryImage({ status: "M", parent, image: { key: "pending", sides: {}, ext: "png" } });
+});
+cases["Stash image diff"] = view(["gcs-diff-image-before-picture", "gcs-diff-image-after-picture"], (app) => {
+  app.view = "stashes";
+  const diff = imageDiff(app, "stashes", binaryImage({ key: `${parent}:img/logo.png`, loading: false }),
+    { before: picture("before"), after: picture("after") }, { width: 600, height: 300 });
+  Object.assign(app.stashes, { loaded: true, list: [entry], selected: entry.oid, files: [{ path: "img/logo.png", binary: true }], diff });
+});
+cases["File history SVG with its image toggle"] = view(["gcfh-diffopt-image", "gcfh-diff-image-before-picture"], (app, _cx, h) => {
+  changes(app); app.diffOptions.image = true;
+  const svgText = text.replaceAll(path, "icon.svg");
+  const diff = imageDiff(app, "fileHistory", { path: "icon.svg", status: "M", kind: "text", text: svgText, rows: h.parseDiffRows(svgText), width: 280 },
+    { before: picture("svg-before", { width: 24, height: 24 }), after: picture("svg-after", { width: 24, height: 24 }) }, { width: 600, height: 300 });
+  app.fileHistory = { path: "icon.svg", display: "icon.svg", commits, selected: head, details, diff };
+});
+
 const stashSetup = cases["Stash list, files and diff"].setup;
 cases["Narrow stash list"] = view(["runtime-rows-gc-stashes-"], stashSetup, { narrow: true });
 cases["Narrow stash diff"] = view(["gcs-back", "runtime-rows-gc-stash-diff-"], (app, cx, h) => {

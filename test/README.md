@@ -6,9 +6,9 @@ mod's `herdr` import to a small host that runs `git` with `execFile`.
 From the repository root:
 
 ```sh
-node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs test/search.test.mjs test/commit-extras.test.js test/operations.test.js test/conflicts.test.mjs test/unreviewed.test.mjs test/remote.test.js test/branches.test.mjs test/undo.test.mjs test/hostile-config.test.mjs test/reftable.test.mjs
-node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-refresh.test.js test/ui-cache.test.js test/ui-held.test.js test/ui-search.test.js test/ui-operations.test.js test/ui-commit.test.js test/ui-conflicts.test.js test/ui-remote.test.js test/ui-branches.test.js test/ui-agent-job.test.js test/ui-undo.test.js test/ui-sections.test.js test/ui-checkout.test.js
-node --test test/diff-rows.test.mjs test/cache.test.mjs test/conflict-blocks.test.mjs test/merge-model.test.mjs
+node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs test/search.test.mjs test/commit-extras.test.js test/operations.test.js test/conflicts.test.mjs test/unreviewed.test.mjs test/remote.test.js test/branches.test.mjs test/undo.test.mjs test/hostile-config.test.mjs test/reftable.test.mjs test/images.test.mjs
+node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-refresh.test.js test/ui-cache.test.js test/ui-held.test.js test/ui-search.test.js test/ui-operations.test.js test/ui-commit.test.js test/ui-conflicts.test.js test/ui-remote.test.js test/ui-branches.test.js test/ui-agent-job.test.js test/ui-undo.test.js test/ui-sections.test.js test/ui-checkout.test.js test/ui-images.test.js
+node --test test/diff-rows.test.mjs test/cache.test.mjs test/conflict-blocks.test.mjs test/merge-model.test.mjs test/image-info.test.mjs
 node --test test/runtime-render.test.mjs
 ```
 
@@ -284,6 +284,24 @@ node --test test/runtime-render.test.mjs
   a stuck chain), an unchanged re-read keeping the rows, hover and selection
   without a redraw while a changed file, note or kind refreshes, and
   `diffRowAt` under zoom 1, 1.1 and 1.5 with and without scroll.
+- `image-info.test.mjs`: which files draw as images, the versions each diff
+  pane compares (Changes rows by group and status, commits, comparisons and
+  file histories, stashes with saved untracked files), request keys, and
+  pixel sizes read from PNG, GIF, BMP, WebP (lossy, lossless, extended),
+  JPEG past long metadata, ICO, TIFF in both byte orders and SVG headers.
+  Pure module: no stubs, no Git.
+- `images.test.mjs`: image versions copied by real Git into the app home's
+  image folder - index, disk, HEAD, commits and stashes - named by content,
+  in checkout form through the repository's filters, with paths a shell or
+  MSYS would misread, missing files, folders and pictures over the pixel
+  cap, and the first read's sweep of day-old copies and all but the newest 300.
+- `ui-images.test.js`: the four diff panes drawing an image file's versions
+  in place of its rows, with the sides each pane asks for; a re-read keeping
+  the pictures drawn, swapping a changed copy and keeping them on a failure;
+  a late answer for a file left behind dropped; an SVG's text diff until the
+  image toggle, and a raster image's LFS pointer rows drawn as pictures
+  without one; the panels fitting their box under zoom, stacking when
+  narrow, never enlarging a raster and scaling an SVG up.
 - `ui-cache.test.js`: the phase 2 render and cache work on the stub host. The
   Changes row tree built once per entries, search query and collapsed folders
   and never for a selection (the group headers' selected state is computed on
