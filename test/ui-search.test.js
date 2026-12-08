@@ -336,6 +336,22 @@ test("the branch scope picker passes the picked branches to the read", async () 
   }
 });
 
+test("the search field has a width of its own that fits its placeholder", async () => {
+  const { client, host } = newClient({ searchTotal: 4 });
+  try {
+    assert.equal(await host.settle(), true);
+    const box = findById(bodyOf(client, host), "gch-search-box");
+    // Content sizing collapsed the box to its minimum and cut off
+    // "Search commits...", so it needs a set width that shrinks only when
+    // the pane is narrow.
+    assert.equal(box.attrs.w, 260);
+    assert.ok(box.attrs.min_w >= 150);
+    assert.ok(box.calls.includes("flex_shrink_1"));
+  } finally {
+    host.shutdown();
+  }
+});
+
 test("an empty or cleared query deactivates the search", async () => {
   const { client, host, backend } = newClient({ searchTotal: 4 });
   try {

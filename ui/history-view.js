@@ -161,8 +161,10 @@ function searchControls(app, t) {
     .on_click((_e, cx) => app.toggleSearchBranchPanel(cx))
     .child(div().min_w(0).truncate().child(`in ${scopeLabel}`))
     .child(div().text_size(8).child("\u25BE"));
-  return h_flex().flex_none().gap(5).items_center()
-    .child(h_flex().id("gch-search-box").h(24).min_w(110).max_w(210).px(6).gap(5).items_center()
+  // The field has a width of its own (content sizing collapsed it to its
+  // minimum, cutting off the placeholder) and gives way only on a narrow pane.
+  return h_flex().flex_shrink_1().min_w(0).gap(5).items_center()
+    .child(h_flex().id("gch-search-box").h(24).w(260).flex_shrink_1().min_w(150).px(6).gap(5).items_center()
       .rounded(5).bg(t.input).border_1().border_color(t.border)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .child(svg(icon("search")).size(11).flex_none().text_color(t.dim))
