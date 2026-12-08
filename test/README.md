@@ -327,7 +327,8 @@ Fixtures live in the system temp folder and are removed when each file ends.
   incoming (deleting a file the taken side deleted), Merge tool only for text
   files with both sides, a resolved row trading its buttons for the check and
   Undo with its confirmation, an edited file replaced without asking, a
-  write holding only its own row while another row writes after it, the fixed
+  write holding only its own row (its button outlined, a spinner for its check,
+  a confirmed Undo too) while another row writes after it, the fixed
   button positions with Open in one place, an unchanged list kept across a
   reload, rows refusing while Changes has moved on and a click on an older
   list dropped.

@@ -254,8 +254,10 @@ export class ConflictWorkspace {
   }
 
   enterManual(record, cx) {
-    // `pending` holds the paths a write is running for ("writing") or whose
-    // write landed while the list still shows them before it ("landed").
+    // `pending` maps a path to its write, `{ state, button }`: running
+    // ("writing") or landed while the list still shows the file before it
+    // ("landed"), and the row's button that started it, if any. The row draws
+    // a spinner for it and outlines that button.
     this.manual = { ...record, key: this.key(), files: new Map(), sides: null, loading: true, pending: new Map() };
     const app = this.app;
     app.fileHistory = app.commitMenu = app.recentCommitAsk = null;
@@ -300,8 +302,8 @@ export class ConflictWorkspace {
     manual.read = read;
     manual.loadedStaged = review.staged;
     manual.loadedStep = step;
-    const landed = [...manual.pending].filter(([, state]) => state === "landed").map(([path]) => path);
-    const settle = () => { for (const path of landed) if (manual.pending.get(path) === "landed") manual.pending.delete(path); };
+    const landed = [...manual.pending].filter(([, write]) => write.state === "landed");
+    const settle = () => { for (const [path, write] of landed) if (manual.pending.get(path) === write) manual.pending.delete(path); };
     cx.spawn(async (cx) => {
       const current = () => this.manual === manual && manual.read === read && app.current(gen, root);
       try {
@@ -361,6 +363,11 @@ export class ConflictWorkspace {
     return this.stepMoved() || (this.outdated() && !this.busy());
   }
 
+  // The row button whose write `path` is waiting for, or null.
+  pressed(path) {
+    return this.manual?.pending?.get(path)?.button ?? null;
+  }
+
   // Whether a row's write is still running or has not reached the list yet.
   busy(path) {
     const pending = this.manual?.pending;
@@ -396,12 +403,12 @@ export class ConflictWorkspace {
     if (!file || app.writing || this.rowsOutdated() || this.busy(path)) return;
     if (!fileActions(file)[button]) return;
     if (button === "merge") return this.openMerge(file, cx);
-    this.run(button === "head" || button === "incoming" ? sideAction(file, button) : button, file, cx);
+    this.run(button === "head" || button === "incoming" ? sideAction(file, button) : button, file, cx, undefined, { button });
   }
 
   // `done`, when given, hears how the write ended, a refusal before it
   // started included, and takes the place of the marker confirmation.
-  run(action, file, cx, options, { review: given, done } = {}) {
+  run(action, file, cx, options, { review: given, done, button = null } = {}) {
     const { app, manual } = this;
     const refuse = () => done?.({ ok: false, code: "busy", message: "Gitstave is busy or locked. Try again." });
     if (!manual || !file || file.submodule || app.writing || this.busy(file.path) || app.branches.locked()
@@ -425,7 +432,7 @@ export class ConflictWorkspace {
         try {
           const confirmed = await readConflictDigest(repo, file);
           if (!current()) return;
-          this.ask = { action, review, file, confirmed };
+          this.ask = { action, review, file, confirmed, button: "undo" };
           if (keyboardHere(app)) app.handle.focus();
         } catch (error) {
           if (!current()) return;
@@ -437,7 +444,7 @@ export class ConflictWorkspace {
     }
     // Only this row waits: the other rows, and the merge tool over another
     // file, write on the same queue after it.
-    manual.pending.set(file.path, "writing");
+    manual.pending.set(file.path, { state: "writing", button });
     manual.message = null;
     const current = () => app.current(gen, root) && this.manual === manual && this.locked()
       && !app.agentJob.locked() && !app.branches.locked();
@@ -451,7 +458,7 @@ export class ConflictWorkspace {
         result = await writeConflict(repo, review, file.path, action, options, current);
       } catch (error) { result = { message: String(error?.message ?? error) }; }
       // A write that changed Git keeps the row waiting until the list shows it.
-      if (result.ok && result.changes && current()) manual.pending.set(file.path, "landed");
+      if (result.ok && result.changes && current()) manual.pending.set(file.path, { state: "landed", button });
       else manual.pending.delete(file.path);
       done?.(current() ? result : { ok: false, code: "stale", message: "The conflict workspace changed before the write." });
       if (!current()) { cx.notify(); return; }
@@ -547,7 +554,7 @@ export class ConflictWorkspace {
   confirm(yes, cx) {
     const ask = this.ask;
     this.ask = null;
-    if (yes && ask) this.run(ask.action, ask.file, cx, { confirmed: ask.confirmed }, { review: ask.review });
+    if (yes && ask) this.run(ask.action, ask.file, cx, { confirmed: ask.confirmed }, { review: ask.review, button: ask.button ?? null });
     cx.notify();
   }
 }

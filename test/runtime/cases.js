@@ -96,7 +96,7 @@ const manual = (app, resolved = false) => {
   const list = resolved ? [{ ...conflictFile, resolved, undo: true }, resolvedFile]
     : [conflictFile, resolvedFile, deletedFile];
   app.conflict.manual = { key: app.conflict.key(), paths: list.map((file) => file.path), list,
-    files: new Map(list.map((file) => [file.path, file])), sides: ["main", "feature/a-rather-long-branch-name"] };
+    files: new Map(list.map((file) => [file.path, file])), sides: ["main", "feature/a-rather-long-branch-name"], pending: new Map() };
 };
 const agentJob = (app, { setShared, packPaths }, fields) => {
   conflicted(app);
@@ -582,6 +582,13 @@ cases["Conflict file list while a newer index is read"] = view(["gc-conflict-hea
   cases["Conflict file list"].setup(app, cx, h);
   Object.assign(app.conflict.manual, { changes: app.changes, review: { staged: "older" }, loading: true });
   app.changes = { ...app.changes, conflictCount: 0 };
+});
+cases["Conflict file list with rows waiting on their writes"] = view(["gc-conflict-wait-0", "gc-conflict-wait-1",
+  "gc-conflict-head-0", "gc-conflict-undo-1", "gc-conflict-check-2"], (app, cx, h) => {
+  cases["Conflict file list"].setup(app, cx, h);
+  const { list, pending } = app.conflict.manual;
+  pending.set(list[0].path, { state: "writing", button: "head" });
+  pending.set(list[1].path, { state: "landed", button: "undo" });
 });
 cases["Reflog rows after a failed refresh"] = view(["gc-reflog-error", "gc-reflog-row-0"], (app, cx, h) => {
   cases["Reflog refs and rows"].setup(app, cx, h);

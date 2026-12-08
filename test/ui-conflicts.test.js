@@ -705,11 +705,22 @@ test("a row's write holds only that row: the others act and write after it", asy
   try {
     assert.equal(client.writing, false);
     assert.equal(client.conflict.busy("one.txt"), true);
-    for (const id of ["head-0", "incoming-0", "open-0"]) assert.equal(disabled(client, ui, id), true, id);
+    // The pressed button stays at full strength with an outline, and a
+    // spinner takes the check's place until the list shows the result.
+    assert.equal(disabled(client, ui, "head-0"), false);
+    assert.ok(element(client, ui, "gc-conflict-head-0").attrs.borderColor);
+    assert.equal(element(client, ui, "gc-conflict-incoming-0").attrs.borderColor, undefined);
+    assert.ok(element(client, ui, "gc-conflict-wait-0"));
+    assert.equal(element(client, ui, "gc-conflict-check-0"), null);
+    assert.equal(element(client, ui, "gc-conflict-wait-1"), null);
+    for (const id of ["incoming-0", "merge-0", "open-0"]) assert.equal(disabled(client, ui, id), true, id);
     for (const id of ["head-1", "incoming-1", "merge-1", "open-1"]) assert.equal(disabled(client, ui, id), false, id);
     assert.equal(disabled(client, ui, "workspace-abort"), true, "the operation waits for every row");
     pressRow(client, ui, "two.txt", "incoming");
     assert.equal(client.conflict.busy("two.txt"), true);
+    assert.ok(element(client, ui, "gc-conflict-wait-1"));
+    pressRow(client, ui, "one.txt", "incoming");
+    assert.equal(client.conflict.pressed("one.txt"), "head", "a waiting row ignores its other buttons");
   } finally { held.release(); }
   await ui.settled();
   assert.equal(runGit(fixture.dir, ["show", ":one.txt"]), "main\n");
@@ -717,6 +728,24 @@ test("a row's write holds only that row: the others act and write after it", asy
   assert.equal(content(element(client, ui, "gc-conflict-count")), "2/2 resolved");
   assert.equal(client.conflict.busy(), false);
   assert.equal(client.conflict.manual.message ?? null, null);
+  assert.equal(element(client, ui, "gc-conflict-wait-0"), null);
+  assert.equal(content(element(client, ui, "gc-conflict-check-0")), CHECK);
+  // A confirmed Undo waits the same way, on its own button.
+  const undoHeld = hold(ui.host.bench, (args) => args.includes("gitstave-undo"));
+  pressRow(client, ui, "one.txt", "undo");
+  await ui.settled();
+  click(client, ui, "gc-conflict-confirm-write");
+  await undoHeld.reached;
+  try {
+    assert.equal(client.conflict.pressed("one.txt"), "undo");
+    assert.ok(element(client, ui, "gc-conflict-undo-0").attrs.borderColor);
+    assert.ok(element(client, ui, "gc-conflict-wait-0"));
+    assert.equal(disabled(client, ui, "undo-1"), false);
+  } finally { undoHeld.release(); }
+  await ui.settled();
+  assert.equal(element(client, ui, "gc-conflict-wait-0"), null);
+  assert.ok(element(client, ui, "gc-conflict-head-0"));
+  assert.equal(content(element(client, ui, "gc-conflict-count")), "1/2 resolved");
 });
 
 test("a merge tool head row puts each side's Use this next to the result pane", () => {

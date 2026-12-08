@@ -171,11 +171,17 @@ export function stageNote(file) {
   return head && incoming ? "Added on both" : head ? "Added on HEAD" : incoming ? "Added on incoming" : null;
 }
 
+// A row whose write is waiting shows a spinner in place of its check, and
+// outlines the button that started the write, drawn at full strength.
 function fileRow(app, file, i, blocked, t) {
-  const can = app.conflict.actions(file);
+  const workspace = app.conflict, can = workspace.actions(file);
+  const waiting = workspace.busy(file.path), pressed = workspace.pressed(file.path);
   const picture = fileIcon(app.fileIcons, file.path, { light: isLight(t.background) });
-  const pill = (id, label, width, enabled) => actionButton(`gc-conflict-${id}-${i}`, label, null, t,
-    { compact: true, disabled: blocked || !enabled }).w(width).justify_center();
+  const pill = (id, label, width, enabled) => id === pressed
+    ? actionButton(`gc-conflict-${id}-${i}`, label, null, t, { compact: true, active: true })
+      .w(width).justify_center().border_color(t.accent)
+    : actionButton(`gc-conflict-${id}-${i}`, label, null, t,
+      { compact: true, disabled: blocked || !enabled }).w(width).justify_center();
   const gap = (w) => div().w(w).flex_none();
   const note = stageNote(file);
   return h_flex().id(`gc-conflict-row-${i}`).h(CONFLICT_ROW).pl(10).pr(ROW_PAD_R).items_center()
@@ -198,8 +204,11 @@ function fileRow(app, file, i, blocked, t) {
     .child(gap(OPEN_GAP))
     .child(pill("open", "Open", OPEN_W, can.open))
     .child(gap(CHECK_GAP))
-    .child(div().id(`gc-conflict-check-${i}`).w(CHECK_W).flex_none().text_size(13).text_color(t.ansi2)
-      .child(file.resolved ? "\u2713" : ""));
+    .child(waiting
+      ? h_flex().id(`gc-conflict-wait-${i}`).w(CHECK_W).flex_none().justify_center()
+        .child(svg(icon("loader")).size(12).spin(900).text_color(t.accent))
+      : div().id(`gc-conflict-check-${i}`).w(CHECK_W).flex_none().text_size(13).text_color(t.ansi2)
+        .child(file.resolved ? "\u2713" : ""));
 }
 
 const badge = (label, t) => div().flex_none().px(6).py(1).rounded(4).bg(t.raised).border_1().border_color(t.border)
