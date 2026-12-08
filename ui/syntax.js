@@ -127,7 +127,7 @@ const KEY_LINE = /^(\s*(?:-\s+)?)(["']?[\w.@/-]+["']?)(?=\s*[:=](?:\s|$))/;
 const ENV_KEY = /^(\s*(?:export\s+)?)([A-Za-z_][\w.]*)(?=\s*=)/;
 
 // The kind of language a path is written in, by extension or by a well-known name. `.env`
-// and `.env.local`, `.env.test`, …, are env files whatever follows the dot.
+// and `.env.local`, `.env.test`, ..., are env files whatever follows the dot.
 export function languageOf(path) {
   const name = String(path ?? "").split("/").pop();
   if (SPECIAL_NAMES[name]) return SPECIAL_NAMES[name];
@@ -265,7 +265,7 @@ class Lexer {
     this.emit(this.at + match[2].length, "property");
   }
 
-  // Inside a tag, `{ … }` is code (a JSX or Svelte expression), so its `=>` doesn't close the tag.
+  // Inside a tag, `{ ... }` is code (a JSX or Svelte expression), so its `=>` doesn't close the tag.
   insideTag() {
     const { line, at } = this;
     if (line[at] === "{") {

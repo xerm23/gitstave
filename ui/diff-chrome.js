@@ -16,8 +16,8 @@ export function diffText(row, deco, t, mono, SYNTAX, band) {
       .child(run.text || " ")));
 }
 
-// The header's diff options — ignore whitespace, more context, find, side by
-// side — shared with the History drawer's diff, ids apart by `prefix`.
+// The header's diff options - ignore whitespace, more context, find, side by
+// side - shared with the History drawer's diff, ids apart by `prefix`.
 export function diffToggles(app, t, prefix) {
   const opts = app.diffOptions;
   const button = (kind, label, active) => h_flex().id(`${prefix}-${kind}`).h(20).px(6).flex_none().items_center().rounded(5)
@@ -53,15 +53,15 @@ export function findStrip(app, t, prefix) {
     .child(div().id(`${prefix}-find-prev`).h(20).px(6).flex_none().items_center().rounded(5).text_size(10)
       .cursor_pointer().text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click((_e, cx) => app.diffFindJump(-1, cx)).child("↑"))
+      .on_click((_e, cx) => app.diffFindJump(-1, cx)).child("\u2191"))
     .child(div().id(`${prefix}-find-next`).h(20).px(6).flex_none().items_center().rounded(5).text_size(10)
       .cursor_pointer().text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click((_e, cx) => app.diffFindJump(1, cx)).child("↓"))
+      .on_click((_e, cx) => app.diffFindJump(1, cx)).child("\u2193"))
     .child(div().id(`${prefix}-find-close`).h(20).px(6).flex_none().items_center().rounded(5).text_size(11)
       .cursor_pointer().text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click((_e, cx) => app.diffToggle("find", cx)).child("×"));
+      .on_click((_e, cx) => app.diffToggle("find", cx)).child("\u00D7"));
 }
 
 // One visual row of the side-by-side layout: the paired old and new sides,

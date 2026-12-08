@@ -4,7 +4,7 @@ import { chmodSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { resolveRepo } from "../git.js";
 import { enqueueGit, gitQueueKey, readChanges, writeChanges } from "../changes.js";
-import { commitForPush, fetchRemote, readCommitPush, resolvePushTarget, retryCommitPush, writeCommitAndPush, writeRemote } from "../remote.js";
+import { commitForPush, fetchRemote, readCommitPush, readRemotes, resolvePushTarget, retryCommitPush, writeCommitAndPush, writeRemote } from "../remote.js";
 import { undoPushPending, undoRecord } from "../undo-record.js";
 import { writeUndo } from "../undo.js";
 import { cleanup, commit, initRepo, sh, temp, write } from "./helpers.js";
@@ -498,4 +498,85 @@ test("fetch reports the commits origin moved ahead as behind", async () => {
   assert.equal(result.changes.upstreamKnown, true);
   assert.equal(result.changes.behind, 5);
   assert.equal(result.changes.ahead, 0);
+});
+
+test("readRemotes reads the fetch URL of a partial clone", async () => {
+  const origin = temp("gitstave-remote-bare-");
+  sh(origin, ["init", "-qb", "main", "--bare"]);
+  const source = initRepo(temp("gitstave-remote-source-"));
+  commit(source, "base", { files: { "a.txt": "a\n" } });
+  sh(source, ["push", "-q", origin, "main"]);
+  sh(origin, ["config", "uploadpack.allowFilter", "true"]);
+  const root = temp("gitstave-remote-partial-");
+  sh(root, ["clone", "-q", "--filter=blob:none", "file://" + origin.replace(/\\/g, "/"), "."]);
+  assert.match(sh(root, ["remote", "-v"]), /\(fetch\) \[blob:none\]/, "Git decorates the fetch line");
+  const [remote] = await readRemotes(await resolveRepo(root));
+  assert.equal(remote.name, "origin");
+  assert.match(remote.url, /^file:\/\//);
+  assert.deepEqual(remote.urls, [remote.url]);
+  assert.equal(remote.pushUrl, null, "the push URL equals the fetch URL");
+});
+
+test("the header Fetch fetches every remote and reports a failing one", async () => {
+  const { root, source } = fixture();
+  const other = temp("gitstave-remote-other-");
+  sh(other, ["init", "-qb", "main", "--bare"]);
+  const tip = commit(source, "other only", { files: { "o.txt": "o\n" } });
+  sh(source, ["push", "-q", other, "main"]);
+  sh(root, ["remote", "add", "upstream", other]);
+  const repo = await resolveRepo(root);
+  const result = await writeRemote(repo, "fetch");
+  assert.equal(result.code, "ok", result.message);
+  assert.equal(result.message, "Fetched all remotes.");
+  assert.equal(ref(root, "refs/remotes/upstream/main"), tip);
+
+  sh(root, ["remote", "add", "broken", join(temp(), "missing")]);
+  const failed = await writeRemote(repo, "fetch");
+  assert.equal(failed.code, "git-error");
+  assert.match(failed.message, /broken/);
+});
+
+test("a pull that merges names the remote-tracking branch", async () => {
+  const { root, source } = fixture();
+  commit(root, "local", { files: { "local.txt": "local\n" } });
+  commit(source, "incoming", { files: { "incoming.txt": "remote\n" } });
+  sh(source, ["push", "-q", "origin", "main"]);
+  const repo = await resolveRepo(root);
+  const ask = await writeRemote(repo, "pull");
+  assert.equal(ask.code, "choose-pull", ask.message);
+  const result = await writeRemote(repo, "pull", { ...ask, strategy: "merge" });
+  assert.equal(result.code, "ok", result.message);
+  assert.equal(sh(root, ["log", "-1", "--format=%s"]).trim(), "Merge remote-tracking branch 'origin/main'");
+  sh(root, ["checkout", "-q", "-b", "work", "--track", "origin/main"]);
+  commit(root, "work", { files: { "work.txt": "work\n" } });
+  commit(source, "more", { files: { "more.txt": "more\n" } });
+  sh(source, ["push", "-q", "origin", "main"]);
+  const work = await resolveRepo(root);
+  const again = await writeRemote(work, "pull");
+  assert.equal(again.code, "choose-pull", again.message);
+  const merged = await writeRemote(work, "pull", { ...again, strategy: "merge" });
+  assert.equal(merged.code, "ok", merged.message);
+  assert.equal(sh(root, ["log", "-1", "--format=%s"]).trim(), "Merge remote-tracking branch 'origin/main' into work");
+});
+
+test("a pull that merges checks isCurrent after its last Git read, right before the merge", async () => {
+  const { root, source } = fixture();
+  commit(root, "local", { files: { "local.txt": "local\n" } });
+  commit(source, "incoming", { files: { "incoming.txt": "remote\n" } });
+  sh(source, ["push", "-q", "origin", "main"]);
+  const repo = await resolveRepo(root);
+  const ask = await writeRemote(repo, "pull");
+  assert.equal(ask.code, "choose-pull", ask.message);
+  const log = [];
+  globalThis.__gcExecLog = log;
+  let result;
+  try {
+    result = await writeRemote(repo, "pull", { ...ask, strategy: "merge" }, () => { log.push(["isCurrent"]); return true; });
+  } finally {
+    globalThis.__gcExecLog = null;
+  }
+  assert.equal(result.code, "ok", result.message);
+  const merge = log.findIndex((entry) => entry.includes("merge") && entry.includes("--no-edit"));
+  assert.ok(merge > 0, "the merge ran");
+  assert.deepEqual(log[merge - 1], ["isCurrent"], "nothing ran between the last check and the merge");
 });

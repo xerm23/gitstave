@@ -108,7 +108,7 @@ Click the branch badge to open Branches. Search local branches, remote-tracking 
 
 ## Undo and Reflog
 
-Use **Undo…** in the footer to review the latest recoverable Gitstave action
+Use **Undo...** in the footer to review the latest recoverable Gitstave action
 in this worktree during the current session. You can undo a commit, amend,
 merge, reset, rebase, local branch deletion, or stash drop. Undo restores
 commit and branch refs while preserving the current index and working files. Uncommitted changes lost to a hard reset
@@ -152,25 +152,25 @@ lines side by side. Drag over lines in the unified view and use Copy to
 copy their text. Line staging requires a unified diff with whitespace
 comparison enabled.
 
-Both diffs — a file's local changes and a commit's — colour each line by the file's format, the way lazygit pipes its diffs through delta: keywords, strings, comments and the rest are tinted on top of the added/removed backgrounds, and a paired removed/added line marks just the words that changed. The colours come from the active Gitstave palette, so light and dark themes both read well. A format the built-in lexer doesn't know, and a diff too large to colour, stays plain.
+Both diffs - a file's local changes and a commit's - colour each line by the file's format, the way lazygit pipes its diffs through delta: keywords, strings, comments and the rest are tinted on top of the added/removed backgrounds, and a paired removed/added line marks just the words that changed. The colours come from the active Gitstave palette, so light and dark themes both read well. A format the built-in lexer doesn't know, and a diff too large to colour, stays plain.
 
 ## Large repositories
 
-Each row's graph is as wide as the lanes that row draws, so the description starts right after them, as in `git log --graph`, and a quiet stretch below a busy one is not indented by it. A row's graph is at most 240 pixels wide, about 18 lanes. A commit on a lane beyond that still shows its dot at the graph's right edge, with a small `›` on its row marking that more lanes exist; the lane layout itself stays complete, so nothing is forgotten, only kept off screen.
+Each row's graph is as wide as the lanes that row draws, so the description starts right after them, as in `git log --graph`, and a quiet stretch below a busy one is not indented by it. A row's graph is at most 240 pixels wide, about 18 lanes. A commit on a lane beyond that still shows its dot at the graph's right edge, with a small single right-pointing angle quotation mark (U+203A, shaped like `>`) on its row marking that more lanes exist; the lane layout itself stays complete, so nothing is forgotten, only kept off screen.
 
-A repository with linked worktrees watches each checkout's administrative folder for what matters to the whole repository — a checkout appearing, disappearing or switching branches. A sibling worktree staging its own files no longer wakes a refresh here.
+A repository with linked worktrees watches each checkout's administrative folder for what matters to the whole repository - a checkout appearing, disappearing or switching branches. A sibling worktree staging its own files no longer wakes a refresh here.
 
 Snapshots cached between sessions remember the last history table and the last Changes list. History uses a short hash of the ref, HEAD and worktree snapshot. A repository with more than a couple of thousand changed files keeps its Changes cache in memory for the session.
 
 ## Keyboard
 
-Every tab takes the keyboard once something inside Gitstave has focus (a click anywhere in the view is enough). In the file list, `↑`/`↓` move file by file and `PageUp`/`PageDown` by ten, stepping over the group headers and folder rows; `Home`/`End` jump to the first and last file. `Enter` opens the selected file's diff, `Space` adds it to (or removes it from) the selection, `s` stages and `u` unstages the selected files, `c` focuses the commit form, and `Escape` backs out of the diff, the selection, or an input field in turn. In History, the same arrows move through commits and `Enter` opens the commit's details. `Ctrl+1` opens History at its last section, `Ctrl+2` Changes, `Ctrl+3` History > Stashes and `Ctrl+4` History > Reflog, and `Ctrl+R` refreshes. While a dialog is open, the keys go to it alone and `Escape` cancels it.
+Every tab takes the keyboard once something inside Gitstave has focus (a click anywhere in the view is enough). In the file list, `Up`/`Down` move file by file and `PageUp`/`PageDown` by ten, stepping over the group headers and folder rows; `Home`/`End` jump to the first and last file. `Enter` opens the selected file's diff, `Space` adds it to (or removes it from) the selection, `s` stages and `u` unstages the selected files, `c` focuses the commit form, and `Escape` backs out of the diff, the selection, or an input field in turn. In History, the same arrows move through commits and `Enter` opens the commit's details. `Ctrl+1` opens History at its last section, `Ctrl+2` Changes, `Ctrl+3` History > Stashes and `Ctrl+4` History > Reflog, and `Ctrl+R` refreshes. While a dialog is open, the keys go to it alone and `Escape` cancels it.
 
 ## Hunk actions
 
-Hover a block of the diff and it lights up — a rounded border around the hunk's rows with a faint fill of the same accent over them, the rows' own added and removed colors shading through — and the floating buttons sit in the border's top-right corner, never closer than one row to the header above. The buttons are drawn in a high-contrast style that stays readable over any row. For an unstaged file they are **Stage**, which stages exactly that hunk, and **Discard…**, which asks first — the dialog says how many changed lines it would revert — before reverting them in the working tree. For a staged file the button is **Unstage**, which removes exactly that hunk from the index. A new (untracked) file offers only a whole-file **Stage**, since its content has no line form in Git's index yet. A refused or failed write says why in red above the Commit button; **clicking that line — or any footer message — copies the text to the clipboard**.
+Hover a block of the diff and it lights up - a rounded border around the hunk's rows with a faint fill of the same accent over them, the rows' own added and removed colors shading through - and the floating buttons sit in the border's top-right corner, never closer than one row to the header above. The buttons are drawn in a high-contrast style that stays readable over any row. For an unstaged file they are **Stage**, which stages exactly that hunk, and **Discard...**, which asks first - the dialog says how many changed lines it would revert - before reverting them in the working tree. For a staged file the button is **Unstage**, which removes exactly that hunk from the index. A new (untracked) file offers only a whole-file **Stage**, since its content has no line form in Git's index yet. A refused or failed write says why in red above the Commit button; **clicking that line - or any footer message - copies the text to the clipboard**.
 
-The line writes rebuild a patch and run `git apply` on it, which reads the patch from a file; Herdr's exec takes no stdin and its filesystem sandbox grants the mod exactly one write root for it. `gpui-shell.json` declares that root — the mod's own `.patches` directory — plus clipboard write for the copyable errors. The patch file is unlinked immediately after the apply.
+The line writes rebuild a patch and run `git apply` on it, which reads the patch from a file; Herdr's exec takes no stdin and its filesystem sandbox grants the mod exactly one write root for it. `gpui-shell.json` declares that root - the mod's own `.patches` directory - plus clipboard write for the copyable errors. The patch file is unlinked immediately after the apply.
 
 Press and drag over the rows to select a range instead: the buttons then act on exactly the dragged lines. A click on a changed line selects it alone, a click anywhere else clears the selection, and Escape drops it. Every action rides the same serialized, review-guarded write path as the toolbar's Stage and Unstage: a line write is refused if the file changed since the diff was shown, and the diff re-reads clean afterwards.
 
@@ -180,7 +180,7 @@ The arrow beside **Commit** opens commit options, even when the main button is d
 
 When a reviewed row is a rename, Stage and **Commit all changes** stage both the destination and the source deletion.
 
-Choosing a mode updates the main button. Press it to commit, or use the chip's **×** to clear that mode. **Skip hooks** uses Git's `--no-verify` for the commit. Modes and Skip hooks reset after a successful commit or a worktree switch. **Sign off** adds Git's `Signed-off-by` trailer and is remembered across the repository's worktrees. **Recent messages** shows up to eight messages from the current branch's first-parent history and asks before replacing a draft.
+Choosing a mode updates the main button. Press it to commit, or use the chip's **x** to clear that mode. **Skip hooks** uses Git's `--no-verify` for the commit. Modes and Skip hooks reset after a successful commit or a worktree switch. **Sign off** adds Git's `Signed-off-by` trailer and is remembered across the repository's worktrees. **Recent messages** shows up to eight messages from the current branch's first-parent history and asks before replacing a draft.
 
 Hold **Shift** to change the main button to **Commit & push**, or arm it from the menu. While editing a field, Shift changes the button only while the pointer is over it. The form shows the destination, any earlier commits included, or the reason pushing is unavailable. Commit & push sends the commit it just created to the branch's same-named upstream when that matches Git's configured push destination. If the push fails, the commit stays local and **Retry push** retries the same commit. Submitting from the description field pushes only when the menu mode is armed.
 
@@ -192,7 +192,7 @@ Use **Commit & publish** for a branch without an upstream and choose a remote if
 
 Push checks that required submodule commits are available on a submodule remote when Git config requests `check`, `on-demand` or `only`, or sets `submodule.recurse=true`. Gitstave pushes the reviewed ref only, so it does not apply `push.followTags` or push submodules automatically.
 
-If a push is rejected because the remote has commits the local branch lacks, or if the branch and upstream have diverged, **Force push…** opens a review showing the remote tip and the commits that would leave the destination branch. Git verifies that exact tip before accepting the force push.
+If a push is rejected because the remote has commits the local branch lacks, or if the branch and upstream have diverged, **Force push...** opens a review showing the remote tip and the commits that would leave the destination branch. Git verifies that exact tip before accepting the force push.
 
 **Pull** and **Push** show how many commits they would bring in or send, counted against the upstream as last fetched. They follow every fetch, from Gitstave or a terminal. Push shows a count only when it sends to the same-named upstream that Git's push configuration names; Publish, Force push and other destinations show none. In the narrow layout the **Remote** toggle shows the Pull count.
 

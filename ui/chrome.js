@@ -74,8 +74,8 @@ export function branchBadge(label, t, opts = {}) {
     .when(Boolean(maxWidth), (e) => e.max_w(maxWidth))
     .child(svg(icon(detached ? "commit" : "branch")).size(11).flex_none())
     .child(div().min_w(0).truncate().text_size(11).font_semibold().child(label))
-    .when(ahead > 0, (e) => e.child(div().text_size(10).text_color(t.ansi2).child(`↑${ahead}`)))
-    .when(behind > 0, (e) => e.child(div().text_size(10).text_color(t.ansi1).child(`↓${behind}`)));
+    .when(ahead > 0, (e) => e.child(div().text_size(10).text_color(t.ansi2).child(`\u2191${ahead}`)))
+    .when(behind > 0, (e) => e.child(div().text_size(10).text_color(t.ansi1).child(`\u2193${behind}`)));
 }
 
 export function chip(text, color, t, opts = {}) {
@@ -116,7 +116,7 @@ export function groupHeader(group, count, t, selected, background, matchCount = 
   const number = matchCount !== null && matchCount !== count ? `${matchCount}/${count}` : String(count);
   return h_flex().h(GROUP_HEADER_HEIGHT).w_full().px(8).gap(6).items_center()
     .rounded_t(GROUP_CORNER_RADIUS).bg(background).text_size(10.5).cursor_pointer()
-    .when(selected || group === "conflicts", (e) => e.child(div().w(12).flex_none().text_color(selected ? t.accent : t.dim).child(selected ? "✓" : "!")))
+    .when(selected || group === "conflicts", (e) => e.child(div().w(12).flex_none().text_color(selected ? t.accent : t.dim).child(selected ? "\u2713" : "!")))
     .child(div().text_size(14).font_bold().text_color(color).child(label))
     .child(div().text_color(t.dim).child(number))
     .child(div().flex_1())

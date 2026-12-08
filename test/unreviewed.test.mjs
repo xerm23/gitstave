@@ -585,6 +585,13 @@ test("a selection of 1,200 paths stashes, and one no command line can hold is re
   assert.equal(status(dir), "");
 });
 
+test("the path check refuses a name with a line break and says which", async () => {
+  const { dir } = base();
+  const problem = await worktreePathProblem(await resolveRepo(dir), ["plain.txt", "two\nlines.txt"]);
+  assert.match(problem, /^"two\\nlines\.txt" has a line break in its name/);
+  assert.match(await worktreePathProblem(await resolveRepo(dir), ["../out"]), /Invalid working-copy path/);
+});
+
 test("the path check lists each folder once, however many paths it holds", async () => {
   const { dir } = base();
   const paths = many(6000);
@@ -601,11 +608,11 @@ test("the path check lists each folder once, however many paths it holds", async
 });
 
 test("working-copy digests keep missing files and odd names apart, without a process per file", async () => {
-  const { dir } = base({ "-f": "dash\n", "é x": "k\n" });
+  const { dir } = base({ "-f": "dash\n", "\u00E9 x": "k\n" });
   const repo = await resolveRepo(dir);
-  const state = await worktreeState(repo, ["keep", "gone", "-f", "z", "é x"]);
+  const state = await worktreeState(repo, ["keep", "gone", "-f", "z", "\u00E9 x"]);
   const id = (path) => sh(dir, ["hash-object", "--no-filters", "--", path]).trim();
-  assert.deepEqual({ ...state }, { keep: id("keep"), gone: null, "-f": id("-f"), z: id("z"), "é x": id("keep") });
+  assert.deepEqual({ ...state }, { keep: id("keep"), gone: null, "-f": id("-f"), z: id("z"), "\u00E9 x": id("keep") });
   await assert.rejects(worktreeState(repo, ["keep", "a"]));
 });
 
@@ -654,17 +661,17 @@ test("the external diff reads the versions of a name that MSYS would rewrite", a
 // Stands in for an ls that goes by whether the variables are there. The shell
 // of Git for Windows takes it from the environment.
 test("the folder listing is read the same under settings that color or quote it", async () => {
-  const { dir } = base({ "s p/é x": "k\n" });
+  const { dir } = base({ "s p/\u00E9 x": "k\n" });
   const repo = await resolveRepo(dir);
-  remove(dir, "s p/é x");
-  write(dir, "s p/é x/inside", "i\n");
+  remove(dir, "s p/\u00E9 x");
+  write(dir, "s p/\u00E9 x/inside", "i\n");
   const env = { CLICOLOR: "1", CLICOLOR_FORCE: "1", COLORTERM: "truecolor", LS_COLORS: "di=1", QUOTING_STYLE: "shell",
     "BASH_FUNC_ls%%": '() { if test -n "${CLICOLOR+x}${CLICOLOR_FORCE+x}${COLORTERM+x}${LS_COLORS+x}" || test "$LC_ALL" != C; '
       + 'then echo colored; else command ls "$@"; fi; }' };
   const saved = { ...process.env };
   Object.assign(process.env, env);
   try {
-    assert.match(await worktreePathProblem(repo, ["s p/é x"]), /now a folder/);
+    assert.match(await worktreePathProblem(repo, ["s p/\u00E9 x"]), /now a folder/);
   } finally {
     for (const key of Object.keys(env)) {
       if (key in saved) process.env[key] = saved[key];

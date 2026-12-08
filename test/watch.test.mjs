@@ -3,10 +3,10 @@
 // slash-normalized to //?/C:/... and //?/UNC/server/..., while the watched
 // root may sit in either spelling. Every event must still fold onto its root
 // so refs and stash updates land; unrelated roots stay silent, and POSIX and
-// plain paths keep their exact bytes. The recorded real Windows sequences —
+// plain paths keep their exact bytes. The recorded real Windows sequences -
 // a sibling's add, commit, switch and rebase; a worktree's add, lock, unlock,
 // move, remove and prune; the main's own add; a linked checkout's own add
-// and commit — are dispatched whole and one path per batch, and must wake
+// and commit - are dispatched whole and one path per batch, and must wake
 // exactly what the operation changed. One live check runs real Git under a
 // real recursive fs.watch (Windows and macOS, the platforms that report
 // file names) and counts what a sibling's `git add` wakes: nothing.
@@ -66,12 +66,12 @@ test("dispatch folds verbatim Windows names onto the watched root, and only that
   assert.deepEqual(unc, { changes: 0, refs: 1, meta: 0, stash: 1 });
 
   // Root overflow reports the watched root itself; verbatim on either side,
-  // everything fires — pre-fix this is the form that went wholly silent.
+  // everything fires - pre-fix this is the form that went wholly silent.
   const overflow = probe({ path: "C:/Users/t/repo/.git", scope: "git" },
     ["//?/C:/Users/t/repo/.git"]);
   assert.deepEqual(overflow, { changes: 1, refs: 1, meta: 1, stash: 1 });
 
-  // Events under another root — or another server — are not this root's, in
+  // Events under another root - or another server - are not this root's, in
   // either spelling: nothing fires.
   assert.deepEqual(probe({ path: "C:/Users/t/repo/.git", scope: "git" },
     ["//?/C:/Users/other/repo/.git/refs/heads/main"]), none);
@@ -104,6 +104,29 @@ test("dispatch folds verbatim Windows names onto the watched root, and only that
     ["C:/Users/t/repo/.git/refs/heads/feature.lock"]), { changes: 0, refs: 1, meta: 0, stash: 0 });
 });
 
+test("HEAD.lock wakes refs and meta like HEAD, index.lock wakes changes, reftable files wake refs, meta and stash", () => {
+  const git = { path: "C:/Users/t/repo/.git", scope: "git" };
+  const at = (rel) => probe(git, [`C:/Users/t/repo/.git/${rel}`]);
+  const refsMeta = { changes: 0, refs: 1, meta: 1, stash: 0 };
+  assert.deepEqual(at("HEAD"), refsMeta);
+  assert.deepEqual(at("HEAD.lock"), refsMeta);
+  assert.deepEqual(at("packed-refs.lock"), refsMeta);
+  assert.deepEqual(at("index.lock"), { changes: 1, refs: 0, meta: 0, stash: 0 });
+  // refs/stash and its reflog live in the reftable, so a stash push or drop
+  // from a terminal reports only reftable files.
+  const refsMetaStash = { changes: 0, refs: 1, meta: 1, stash: 1 };
+  assert.deepEqual(at("reftable/tables.list"), refsMetaStash);
+  assert.deepEqual(at("reftable/tables.list.lock"), refsMetaStash);
+  assert.deepEqual(at("reftable/0x000000000001-0x000000000002-1a2b3c4d.ref"), refsMetaStash);
+  // The bare folder is a directory report.
+  assert.deepEqual(at("reftable"), none);
+  assert.deepEqual(at("worktrees/wt2/reftable/tables.list"), refsMeta);
+  assert.deepEqual(at("worktrees/wt2/reftable"), none);
+  // Through a worktree watch too.
+  assert.deepEqual(probe({ path: "C:/Users/t/repo", scope: "worktree" },
+    ["C:/Users/t/repo/.git/reftable/tables.list"]), { changes: 0, refs: 1, meta: 1, stash: 1 });
+});
+
 test("worktrees/ events: a sibling's index, logs and operation files wake nothing; its HEAD wakes refs and meta", () => {
   const refsMeta = { changes: 0, refs: 1, meta: 1, stash: 0 };
   // The main checkout's worktree watch: events below its own .git/worktrees
@@ -118,7 +141,7 @@ test("worktrees/ events: a sibling's index, logs and operation files wake nothin
   assert.deepEqual(mainRoot, none);
 
   // The same events through a linked checkout's shared-common-directory watch
-  // (the main .git, watched as `shared`) — the spelling a sibling worktree's
+  // (the main .git, watched as `shared`) - the spelling a sibling worktree's
   // writes arrive in from any checkout of the repository.
   const shared = probe({ path: "C:/Users/t/repo/.git", scope: "shared" }, [
     "C:/Users/t/repo/.git/worktrees/wt2/index",
@@ -137,9 +160,9 @@ test("worktrees/ events: a sibling's index, logs and operation files wake nothin
   assert.deepEqual(probe({ path: "C:/Users/t/repo", scope: "worktree" },
     ["C:/Users/t/repo/.git/worktrees/wt2/HEAD"]), refsMeta);
 
-  // The entry's identity files. The bare entry name is a directory report —
+  // The entry's identity files. The bare entry name is a directory report -
   // a sibling's index or operation write moves the same directory mtime, and
-  // Windows flushes directory mtimes late — so it wakes nothing; an entry
+  // Windows flushes directory mtimes late - so it wakes nothing; an entry
   // appearing or going reports these files, and the `worktrees` folder above.
   assert.deepEqual(probe({ path: "C:/Users/t/repo/.git", scope: "shared" },
     ["C:/Users/t/repo/.git/worktrees/wt2/gitdir"]), refsMeta);
@@ -174,15 +197,15 @@ test("recorded sequences: what each real operation wakes, whole and split", () =
   const kinds = (fired) => Object.keys(fired).filter((k) => fired[k]).sort();
   const recordings = [
     // The first add in the entry also carried two late directory-mtime
-    // flushes from the worktree's creation — the bare entry name and a bare
-    // refs/heads — which must not turn the sibling's staging into a read.
+    // flushes from the worktree's creation - the bare entry name and a bare
+    // refs/heads - which must not turn the sibling's staging into a read.
     { name: "a sibling's git add", dir: SHARED, fires: none, paths: [
       "worktrees/wt", "worktrees/wt/index.lock", "refs/heads",
       "objects/56/a6051ca2b02b04ef92d5150c9ef600403cb1de", "worktrees/wt/index",
     ] },
     // Its commit moves the branch (the ref file, and the lock a replace
     // writes first) and replaces the entry's HEAD: refs and meta. The final
-    // HEAD name never arrived — only HEAD.lock did — so the lock must wake.
+    // HEAD name never arrived - only HEAD.lock did - so the lock must wake.
     { name: "a sibling's git commit", dir: SHARED, fires: refsMeta, paths: [
       "worktrees/wt/index.lock", "worktrees/wt", "worktrees/wt/index",
       "worktrees/wt/COMMIT_EDITMSG", "objects", "worktrees/wt/HEAD.lock",
@@ -240,7 +263,7 @@ test("recorded sequences: what each real operation wakes, whole and split", () =
     { name: "a linked checkout's own git add", dir: GITDIR,
       fires: { changes: 1, refs: 0, meta: 0, stash: 0 }, paths: ["index.lock", "index"] },
     { name: "a linked checkout's own git commit", dir: GITDIR,
-      fires: { changes: 1, refs: 1, meta: 0, stash: 0 },
+      fires: { changes: 1, refs: 1, meta: 1, stash: 0 },
       paths: ["index.lock", "index", "COMMIT_EDITMSG", "HEAD.lock", "logs/HEAD", "AUTO_MERGE"] },
   ];
   for (const r of recordings) {
@@ -259,7 +282,7 @@ test("recorded sequences: what each real operation wakes, whole and split", () =
 });
 
 // One real end-to-end count: real Git, a real recursive fs.watch, real event
-// names — Windows and macOS report them; the test is skipped elsewhere. A
+// names - Windows and macOS report them; the test is skipped elsewhere. A
 // first sibling `git add` warms the watch and absorbs the late NTFS
 // directory-mtime flushes of the worktree's creation; each add must wake
 // nothing, whichever batch the host hands its events over in.

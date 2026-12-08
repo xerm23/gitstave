@@ -3,7 +3,7 @@
 // queue, then release it before running Git. Pushes send the reviewed OID to
 // one ref. Publish sets tracking separately after rechecking the worktree.
 import { git, gitError, gitInC, HOOK_TIMEOUT_MS, READ, resolveRepo, samePath } from "./git.js";
-import { enqueueGit, gitQueueKey, readChanges, staleReason, writeChanges } from "./changes.js";
+import { enqueueGit, gitQueueKey, mergeMessage, readChanges, staleReason, writeChanges } from "./changes.js";
 import { beginUndoPush, observeUndoPush, recordHeadUndo, uncertainUndoPushes } from "./undo-record.js";
 
 const HEADS = "refs/heads/";
@@ -24,7 +24,8 @@ export async function readRemotes(repo) {
   const stdout = await read(repo, ["remote", "-v"]);
   const remotes = new Map();
   for (const line of stdout.split(/\r?\n/)) {
-    const match = /^(.+?)\t(.*?) \((fetch|push)\)$/.exec(line);
+    // A partial clone appends its filter: "origin\t<url> (fetch) [blob:none]".
+    const match = /^(.+?)\t(.*?) \((fetch|push)\)(?: \[[^\]]*\])?$/.exec(line);
     if (!match) continue;
     const [, name, url, kind] = match;
     if (!remotes.has(name)) remotes.set(name, { name, url: null, pushUrl: null, urls: [], pushUrls: [] });
@@ -161,7 +162,7 @@ export async function readCommitPush(repo, config) {
 
 export function commitPushBlock(changes, info, { publish, amend, force } = {}) {
   if (!changes.branch) return "Checkout a branch before pushing.";
-  if (!info || info.branch !== changes.branch) return "Checking the push destination…";
+  if (!info || info.branch !== changes.branch) return "Checking the push destination\u2026";
   const { upstream: track, push, remotes } = info;
   if (publish) {
     if (track || changes.upstream) return "This branch already has an upstream.";
@@ -385,18 +386,19 @@ async function reviewForce(repo, target, plan) {
 const freshChanges = (repo) => repo.bare ? null : readChanges(repo).catch(() => null);
 const unknown = (action, changes) => reply("unknown", `Git may still be running. The ${action} result is unknown.`, changes);
 
+// Without a remote name every configured remote is fetched (--all).
 export async function fetchRemote(repo, current, { remote, prune } = {}) {
   if (!current()) return cancelled();
   let result;
   try {
-    const args = ["fetch", ...(prune ? ["--prune"] : []), ...(remote ? ["--", remote] : [])];
+    const args = ["fetch", ...(prune ? ["--prune"] : []), ...(remote ? ["--", remote] : ["--all"])];
     result = await git(repo.root, args, { timeout: HOOK_TIMEOUT_MS });
   } catch {
     return unknown(remote ? `fetch from ${remote}` : "fetch", await freshChanges(repo));
   }
   if (result.code === 0) await settleUndoPushes(repo);
   const changes = await freshChanges(repo);
-  return result.code === 0 ? reply("ok", remote ? `Fetched ${remote}.` : "Fetch complete.", changes)
+  return result.code === 0 ? reply("ok", remote ? `Fetched ${remote}.` : "Fetched all remotes.", changes)
     : reply("git-error", gitError(result, "Fetch failed"), changes);
 }
 
@@ -476,6 +478,13 @@ async function executePush(repo, action, plan, prepared, current) {
     rejected && !force ? { target, upstream: action === "push-upstream", publish, remote: target.remote } : {});
 }
 
+// The remote-tracking ref the upstream maps to, e.g. refs/remotes/origin/x.
+async function upstreamRef(repo, track) {
+  const result = await git(repo.root, [...READ, "rev-parse", "--symbolic-full-name", "@{upstream}"]);
+  const ref = result.code === 0 ? result.stdout.trim() : "";
+  return ref.startsWith("refs/remotes/") ? ref : "refs/remotes/" + label(track);
+}
+
 async function trackedTip(repo, track) {
   const rev = track.remote === "." ? track.ref : "@{upstream}";
   const result = await git(repo.root, [...READ, "rev-parse", "--verify", rev + "^{commit}"]);
@@ -516,6 +525,13 @@ async function pull(repo, plan, config, current) {
   if (!tip) return reply("invalid", "The upstream commit could not be resolved.", await freshChanges(repo));
   if (plan.strategy && tip !== plan.tip) return stale();
   const [fastForward, upToDate] = await Promise.all([ancestor(repo, repo.head, tip), ancestor(repo, tip, repo.head)]);
+  const rebase = plan.strategy === "rebase";
+  const undoAction = rebase ? "rebase" : "merge";
+  // Merge the reviewed commit, worded as a merge of the upstream ref. The
+  // wording takes Git reads of its own, so it comes before the last check:
+  // nothing is awaited between that check and the merge.
+  const message = rebase || fastForward || upToDate || !plan.strategy ? null : await mergeMessage(repo.root,
+    track.remote === "." ? track.ref : await upstreamRef(repo, track), repo.branch);
   const [fresh, latestConfig] = await Promise.all([readChanges(repo), remoteConfig(repo)]);
   const reason = staleReason(repo, before.review, fresh, []);
   if (reason || fresh.branch !== repo.branch || fresh.operation || fresh.conflictCount
@@ -525,11 +541,10 @@ async function pull(repo, plan, config, current) {
   if (!fastForward && !plan.strategy) {
     return reply("choose-pull", "", fresh, { track, tip, review: fresh.review });
   }
-  const rebase = plan.strategy === "rebase";
-  const undoAction = rebase ? "rebase" : "merge";
   const args = rebase
     ? ["rebase", "--no-autostash", "--no-autosquash", "--no-update-refs", "--no-fork-point", tip]
-    : ["merge", "--no-edit", "--no-autostash", "--no-squash", fastForward ? "--ff-only" : "--no-ff", tip];
+    : ["merge", "--no-edit", "--no-autostash", "--no-squash", fastForward ? "--ff-only" : "--no-ff",
+      ...(message ? ["-m", message] : []), tip];
   let result;
   try {
     result = await git(repo.root, args, { timeout: HOOK_TIMEOUT_MS });

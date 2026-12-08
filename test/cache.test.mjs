@@ -1,7 +1,7 @@
 // The snapshot cache as a pure module: short history keys with the full
 // signature compared before a hit is trusted (a hash collision reads as a
 // miss), the v3 storage prefix ignoring everything v2 saved, and the changes
-// blob's entry-count cap. No hooks, no host — a Map stands in for
+// blob's entry-count cap. No hooks, no host - a Map stands in for
 // localStorage.
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -106,7 +106,7 @@ test("a key collision is not trusted: the full signature must match the entry", 
   // The matching signature is trusted, and the latest (B) is too.
   assert.equal(cache.sharedHistory("D:/x/.git", "all", SIG_B)?.snapshot.signature, SIG_B);
   assert.equal(cache.sharedHistory("D:/x/.git", "all")?.snapshot.signature, SIG_B);
-  // A stored with A first is replaced by B — one entry per short key — and B
+  // A stored with A first is replaced by B - one entry per short key - and B
   // then reads as a miss as well.
   const stateA = historyState(SIG_A);
   cache.putHistory("D:/x/.git", "D:/x", "all", stateA);
@@ -185,4 +185,66 @@ test("putChanges skips the blob past the entry cap, keeps the selection, and dro
   assert.deepEqual(cache.cachedChanges("D:/x").entries.length, 2001, "the memory copy is kept");
   assert.equal(lsKeys("gitstave.v3.changes.").length, 0, "no blob is left behind");
   assert.equal(lsKeys("gitstave.v3.changes-sel.").length, 1);
+});
+
+// A new run: the in-memory store is gone, localStorage stays.
+function restart() {
+  delete globalThis.__herdrGitstaveCacheV2;
+  return cache.hydrate();
+}
+const repoAt = (root) => ({ root, gitDir: `${root}/.git` });
+
+test("roots of an earlier run count toward the root limit and are evicted by newer ones", () => {
+  fresh();
+  cache.rememberRepo("D:/old", repoAt("D:/old"));
+  cache.putChanges("D:/old", { entries: [{ path: "a" }], selected: [], primary: null });
+  cache.putWorktrees("D:/old", []);
+  restart();
+  assert.ok(cache.cachedChanges("D:/old"), "the earlier run's root hydrates");
+  for (let i = 0; i < 12; i++) cache.putChanges(`D:/r${i}`, { entries: [], selected: [], primary: null });
+  assert.equal(cache.cachedChanges("D:/old"), null);
+  const h = hash("d:/old");
+  for (const prefix of ["changes.", "changes-sel.", "worktrees."]) {
+    assert.equal(LS.has(`gitstave.v3.${prefix}${h}`), false, `${prefix} of the evicted root is removed`);
+  }
+});
+
+test("sweepStorage drops per-root keys of roots not among the newest twelve", () => {
+  fresh();
+  cache.putChanges("D:/kept", { entries: [], selected: [], primary: null });
+  // Left behind by an earlier version that never evicted across runs.
+  LS.set(`gitstave.v3.changes.${hash("d:/gone")}`, "{}");
+  LS.set(`gitstave.v3.changes-sel.${hash("d:/gone")}`, "{}");
+  LS.set(`gitstave.v3.worktrees.${hash("d:/gone")}`, "{}");
+  restart();
+  cache.sweepStorage();
+  assert.equal(lsKeys("gitstave.v3.changes.").length, 1);
+  assert.equal(lsKeys("gitstave.v3.changes-sel.").length, 1);
+  assert.equal(lsKeys("gitstave.v3.worktrees.").length, 0);
+  assert.ok(LS.has(`gitstave.v3.changes.${hash("d:/kept")}`));
+});
+
+test("without a saved root order, hydrate rebuilds it from the remembered repos", () => {
+  fresh();
+  cache.rememberRepo("D:/a", repoAt("D:/a"));
+  cache.putChanges("D:/a", { entries: [], selected: [], primary: null });
+  LS.delete("gitstave.v3.roots");
+  const s = restart();
+  assert.deepEqual(s.roots, ["d:/a"]);
+});
+
+test("repository records and history selections keep only the newest entries", () => {
+  fresh();
+  for (let i = 0; i < 100; i++) {
+    cache.rememberRepo(`D:/r${i}`, repoAt(`D:/r${i}`));
+    cache.patchHistorySelection(`D:/r${i}`, "all", { selected: "x" });
+  }
+  const repos = JSON.parse(LS.get("gitstave.v3.repos"));
+  assert.equal(Object.keys(repos.byRoot).length, 64);
+  assert.ok(Object.keys(repos.byCwd).length <= 64);
+  assert.ok(repos.byRoot["d:/r99"] && !repos.byRoot["d:/r0"]);
+  const selections = JSON.parse(LS.get("gitstave.v3.selections"));
+  assert.equal(Object.keys(selections).length, 64);
+  assert.ok(selections["d:/r99|all"] && !selections["d:/r0|all"]);
+  assert.equal(cache.lastRepo().root, "D:/r99");
 });

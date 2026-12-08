@@ -29,7 +29,7 @@
 //   its hints.
 // ---------------------------------------------------------------------------
 
-import { READ, HOOK_TIMEOUT_MS, git, gitError, listWorktrees } from "./git.js";
+import { READ, WRITE, HOOK_TIMEOUT_MS, git, gitError, listWorktrees } from "./git.js";
 import { commonQueueKey, enqueueGit } from "./changes.js";
 
 const firstLine = (text) => {
@@ -146,7 +146,7 @@ export async function createWorktreeAt(repo, sha, folder, isCurrent) {
     // takes the host's maximum timeout instead of the 30 s default.
     let result;
     try {
-      result = await git(root, [...READ, "worktree", "add", "--detach", target, sha], { timeout: HOOK_TIMEOUT_MS });
+      result = await git(root, [...WRITE, "worktree", "add", "--detach", target, sha], { timeout: HOOK_TIMEOUT_MS });
     } catch {
       const worktrees = await listWorktrees(root).catch(() => null);
       return { ok: false, code: "unknown", worktrees,

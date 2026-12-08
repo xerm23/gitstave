@@ -19,7 +19,7 @@ function undoHead(state) {
 }
 
 export async function undoLog(root, ref) {
-  const result = await git(root, ["--no-optional-locks", "--no-pager", "reflog", "show", "-2",
+  const result = await git(root, ["--no-optional-locks", "--no-pager", "-c", "log.showSignature=false", "reflog", "show", "-2",
     "--date=raw", "--format=%H%x00%gD%x00%gs", ref, "--"]);
   return result.code === 0 ? result.stdout : null;
 }

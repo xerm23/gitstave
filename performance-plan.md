@@ -42,7 +42,7 @@ Baseline on a Ryzen 9 5900X, Windows 11, Git 2.42, real-time virus scanning on. 
 | F3 | Coloring a diff overruns render | One 400-row slice: 34 to 64 ms at about 70 characters a line (interrupted in some runs), 83 to 106 ms at 200 (always interrupted) |
 | F4 | File events have no rate limit | 30 to 44 Git processes a second for as long as a build writes files |
 | F5 | `readChanges` starts 7 processes; 5 only look for a merge or rebase | 94 to 227 ms, against 34 to 75 ms for its `git status` alone. Staging one file takes 17 processes |
-| F6 | Git looks every 40-hex argument up as a possible ref name | First log page 143 → 70 ms (medium) and 420 → 275 ms (large) without it; one `merge-base` chunk 252 → 104 ms |
+| F6 | Git looks every 40-hex argument up as a possible ref name | First log page 143 -> 70 ms (medium) and 420 -> 275 ms (large) without it; one `merge-base` chunk 252 -> 104 ms |
 | F7 | `resolveRepo` runs 4 processes in 3 rounds | 129 to 198 ms, against 43 to 52 ms for one `rev-parse` |
 | F8 | The staged fingerprint is hashed with BigInt | 1,000 staged files: 80 to 99 ms. 3,000: 175 to 305 ms. 6,000: interrupted |
 | F9 | Changes rebuilds its file tree on every render | 2,500 files: 25 to 43 ms, most of the render budget |
@@ -89,7 +89,7 @@ Target: every "decorate" and "first render of a diff" case reads `ok` in a real 
 
 1. **Stop when the signature matches (F1).** `historySnapshot` (`history.js:291`) already has everything the signature needs after reading refs and HEAD. Accept `options.known`, and return `{ unchanged: true, head, branch, signature }` when it matches, before reducing tips or reading the log. `refreshHistory` already discards an unchanged snapshot, so only the wasted work goes.
 2. **HEAD in one process.** `symbolic-ref` and `rev-parse HEAD` become one command. An unborn or detached HEAD must give the same answers as today.
-3. **Choose tips with one command (F1).** Replace the chunked `merge-base --independent` in `independentTips` (`history.js:198`) with `for-each-ref --no-merged=HEAD`, plus HEAD itself. Measured with item 4: large 3.0 to 3.1 s → 0.5 s and 14 → 4 processes, medium about 200 → 140 to 170 ms, small no gain, and a byte-identical first page in all three. It leaves a tip that is an ancestor of another unmerged tip in the list, which `git log` handles, but the argument list can be longer. Keep `independentTips` as the fallback when it would pass `MAX_TIP_ARG_BYTES`.
+3. **Choose tips with one command (F1).** Replace the chunked `merge-base --independent` in `independentTips` (`history.js:198`) with `for-each-ref --no-merged=HEAD`, plus HEAD itself. Measured with item 4: large 3.0 to 3.1 s -> 0.5 s and 14 -> 4 processes, medium about 200 -> 140 to 170 ms, small no gain, and a byte-identical first page in all three. It leaves a tip that is an ancestor of another unmerged tip in the list, which `git log` handles, but the argument list can be longer. Keep `independentTips` as the fallback when it would pass `MAX_TIP_ARG_BYTES`.
 4. **`-c core.warnAmbiguousRefs=false` (F6)** on every command that is given full object ids: `log`, `merge-base`, `diff`, `show`, `rev-parse --verify`. It skips a lookup and a warning; a full id resolves to the same object either way. Do not put it into `READ` until short names have been checked too.
 5. **Keep the loaded pages (B2).** On a ref change, read as many commits as were loaded, up to 2,000, in the one log call. Reading 2,001 costs what 101 does (large 240 against 229 ms). Parsing them is about 11 ms per 1,000 in QuickJS, which a task can afford. Selection and scroll position then survive.
 
@@ -112,7 +112,7 @@ Target: an unchanged refresh under 80 ms with 2 processes at any size. A changed
    - Leave out worktree columns: an unstaged edit must not make a review stale.
    - Keep the token out of the persisted cache. It would roughly double the JSON, and a cached review is replaced before any write is allowed.
    - **This is the guard every write relies on.** Keep the old fingerprint in the test suite and assert that both agree on whether anything changed, over every case below.
-3. **One process for a read.** With 1 and 2, `readChanges` is `git status` alone: 7 processes in 2 rounds → 1. Staging a file goes from 17 to 5.
+3. **One process for a read.** With 1 and 2, `readChanges` is `git status` alone: 7 processes in 2 rounds -> 1. Staging a file goes from 17 to 5.
 
 Coordinate with `PLAN.md` phase 1, which adds continue, skip and abort and reads more of the same state files.
 
@@ -148,10 +148,10 @@ Target: under 4 Git processes a second during a build. No idle Git processes in 
 
 ## Phase 4: opening and previews
 
-1. **`resolveRepo` in one process (F7).** One `rev-parse` for the bare flag, root, Git directories, HEAD and branch, with today's sequence as the fallback for bare and unborn repositories, where that command fails. 4 processes in 3 rounds → 1.
-2. **`changeDiff` in one (F10).** `diff --numstat --patch` instead of one after the other: 93 → 32 ms. The numstat exists to avoid reading a huge patch, so do this only when the file's size is known to be small, or keep both and run them together.
-3. **`commitDiff` (F10).** The parent check repeats what `commitDetails` just read. Pass the known parents and skip that round. 5 processes in 3 rounds → 4 in 2.
-4. **`commitDetails`.** One `diff --raw --numstat` instead of name-status and numstat. 5 → 4 processes.
+1. **`resolveRepo` in one process (F7).** One `rev-parse` for the bare flag, root, Git directories, HEAD and branch, with today's sequence as the fallback for bare and unborn repositories, where that command fails. 4 processes in 3 rounds -> 1.
+2. **`changeDiff` in one (F10).** `diff --numstat --patch` instead of one after the other: 93 -> 32 ms. The numstat exists to avoid reading a huge patch, so do this only when the file's size is known to be small, or keep both and run them together.
+3. **`commitDiff` (F10).** The parent check repeats what `commitDetails` just read. Pass the known parents and skip that round. 5 processes in 3 rounds -> 4 in 2.
+4. **`commitDetails`.** One `diff --raw --numstat` instead of name-status and numstat. 5 -> 4 processes.
 
 Keep the literal pathspecs, the rename sides, and the preflight that never fetches a patch for a multi-megabyte blob.
 
@@ -174,8 +174,8 @@ Target: rendering 2,500 changed files under 15 ms; no `putChanges` on an unchang
 
 ## Not planned
 
-- **Writing a commit-graph.** It halves the large log (360 → 172 ms), but reads must not write under `.git`. The README could suggest `git commit-graph write --reachable` for very large repositories.
-- **Dropping `--date-order`.** Faster (large 420 → 219 ms), but it changes the order of the rows.
+- **Writing a commit-graph.** It halves the large log (360 -> 172 ms), but reads must not write under `.git`. The README could suggest `git commit-graph write --reachable` for very large repositories.
+- **Dropping `--date-order`.** Faster (large 420 -> 219 ms), but it changes the order of the rows.
 - **Buffering log pages.** Reading 2,000 commits at once and laying out 100 at a time would make every later page free. Worth doing only if paging still feels slow after phase 1.
 
 ---

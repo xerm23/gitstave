@@ -36,43 +36,87 @@ export async function readReflog(repo, ref = "HEAD", offset = 0) {
   return { entries: records.slice(0, 100), more: records.length > 100 };
 }
 
+// Remote lookups run before Undo takes the write queues. Every URL is asked
+// at once; the tips of those that answered are kept, and the remotes that
+// could not be reached are named in `failed`. The caller may then ask the
+// user to undo anyway (options.skipRemote), which skips only those remotes.
 async function remoteTips(root) {
   const names = (await read(root, ["remote"])).split(/\r?\n/).filter(Boolean);
-  const urls = new Set();
+  const urls = new Map();
   for (const name of names) {
     for (const options of [[], ["--push"]]) {
       const text = await read(root, ["remote", "get-url", ...options, "--all", "--", name]);
-      for (const url of text.split(/\r?\n/).filter(Boolean)) urls.add(url);
+      for (const url of text.split(/\r?\n/).filter(Boolean)) if (!urls.has(url)) urls.set(url, name);
     }
   }
+  const answers = await Promise.all([...urls].map(([url, name]) =>
+    read(root, ["ls-remote", "--", url, "refs/heads/*", "refs/tags/*"]).then((text) => ({ name, text }), () => ({ name }))));
   const tips = new Set();
-  for (const url of urls) {
+  const failed = [];
+  for (const { name, text } of answers) {
+    if (text === undefined) {
+      if (!failed.includes(name)) failed.push(name);
+      continue;
+    }
     // Ignore the tag object's ID when Git advertises a peeled target.
-    const refs = new Map((await read(root, ["ls-remote", "--", url, "refs/heads/*", "refs/tags/*"]))
-      .split(/\r?\n/).filter(Boolean).map((line) => line.split("\t")).map(([hash, ref]) => [ref, hash]));
+    const refs = new Map(text.split(/\r?\n/).filter(Boolean).map((line) => line.split("\t")).map(([hash, ref]) => [ref, hash]));
     for (const [ref, hash] of refs) {
       if (!oid(hash)) throw new Error("Invalid remote reference.");
       if (!refs.has(ref + "^{}")) tips.add(hash);
     }
   }
-  return [...tips];
+  return { tips: [...tips], failed };
 }
 
-async function publication(repo, from, to, base) {
-  const root = repo.root;
+// The commits Undo would drop from the ref: from (HEAD) minus to. Returns the
+// range and its count, or null when nothing would be dropped.
+async function droppedRange(root, from, to, base) {
   const range = [from, ...(to ? ["^" + to] : [])];
+  const retained = await read(root, ["rev-list", "--max-count=1", ...range, "--"]);
+  if (!retained.trim()) return null;
+  // The rebase's upstream history existed before the replay. Check the
+  // rewritten commits; if the result is the base itself, check that tip.
+  if (base && from !== base) range.push("^" + base);
+  if (from === base) range.push("--max-count=1");
+  const count = await read(root, ["rev-list", "--count", ...range, "--"]);
+  if (!Number(count)) throw new Error("Could not identify the rewritten history.");
+  const unpublished = await read(root, ["rev-list", "--count", ...range, "--not", "--remotes", "--"]);
+  return { range, count, published: unpublished !== count };
+}
+
+// Outside the queues: read the remote tips only when the local check leaves
+// the answer to them. `remote` stays undefined when no lookup ran.
+async function lookupRemote(repo, record) {
+  if (record?.kind !== "head") return { remote: undefined };
   try {
-    const retained = await read(root, ["rev-list", "--max-count=1", ...range, "--"]);
-    if (!retained.trim()) return null;
-    // The rebase's upstream history existed before the replay. Check the
-    // rewritten commits; if the result is the base itself, check that tip.
-    if (base && from !== base) range.push("^" + base);
-    if (from === base) range.push("--max-count=1");
-    const count = await read(root, ["rev-list", "--count", ...range, "--"]);
-    if (!Number(count)) throw new Error("Could not identify the rewritten history.");
-    const unpublished = await read(root, ["rev-list", "--count", ...range, "--not", "--remotes", "--"]);
-    if (unpublished !== count) return "published";
-    const tips = [...new Set([...undoPublishedTips(repo), ...await remoteTips(root)])];
+    const live = await resolveRepo(repo.root);
+    if (!live?.head) return { remote: undefined };
+    const dropped = await droppedRange(repo.root, live.head, record.before.head, record.base);
+    if (!dropped || dropped.published) return { remote: undefined };
+    const remote = await remoteTips(repo.root);
+    // A reachable remote that already holds the commits settles it: Undo
+    // refuses them as published instead of asking about the others.
+    if (remote.failed.length) {
+      remote.published = await publication(repo, live.head, record.before.head, record.base, remote) === "published";
+    }
+    return { remote };
+  } catch {
+    return { remote: { tips: [], broken: true } };
+  }
+}
+
+// lookup: the { tips } read before the queues (from the remotes that
+// answered), undefined when no lookup ran.
+async function publication(repo, from, to, base, lookup) {
+  const root = repo.root;
+  try {
+    const dropped = await droppedRange(root, from, to, base);
+    if (!dropped) return null;
+    if (dropped.published) return "published";
+    const { range, count } = dropped;
+    if (lookup === undefined) return "recheck";
+    if (lookup?.broken) return "remote";
+    const tips = [...new Set([...undoPublishedTips(repo), ...(lookup?.tips ?? [])])];
     if (tips.length && (await read(root, ["rev-parse", "--is-shallow-repository"])).trim() === "true") return "remote";
     // Bound each argv. An unavailable object makes the check inconclusive.
     for (let i = 0; i < tips.length; i += 75) {
@@ -89,7 +133,22 @@ async function publication(repo, from, to, base) {
 const sameHead = (state, expected) => state.head === expected.head && state.branch === expected.branch;
 const sameRepo = (repo, live) => live && samePath(repo.root, live.root) && samePath(repo.gitDir, live.gitDir);
 
-export function writeUndo(repo, record, isCurrent) {
+// The remotes are asked before the queues are taken. Unreachable ones answer
+// `unverified`, naming each; options.skipRemote, after the user confirmed,
+// skips only the remotes that cannot be reached: the tips of those that
+// answered still decide whether the commits are published.
+export async function writeUndo(repo, record, isCurrent, options = {}) {
+  const lookup = await lookupRemote(repo, record);
+  const failed = lookup.remote?.failed ?? [];
+  if (failed.length && !options.skipRemote && !lookup.remote.published) {
+    const list = failed.length === 1 ? failed[0]
+      : failed.slice(0, -1).join(", ") + " and " + failed.at(-1);
+    return reply("unverified", `Could not reach ${list} to check whether these commits are published. Undo anyway?`);
+  }
+  return queuedUndo(repo, record, isCurrent, lookup.remote);
+}
+
+function queuedUndo(repo, record, isCurrent, lookup) {
   const current = currentCheck(isCurrent);
   const key = gitQueueKey(repo), common = commonQueueKey(repo);
   const cancelled = () => reply("cancelled", "The worktree is no longer selected.");
@@ -106,7 +165,7 @@ export function writeUndo(repo, record, isCurrent) {
       return reply("operation", "Finish the current Git operation or conflicts before undoing.");
     }
     const expected = record.kind === "head" ? record.after : record.before;
-    if (record.kind === "operation") return stale("Use Gitstave’s Continue or Skip to finish this action before undoing.");
+    if (record.kind === "operation") return stale("Use Gitstave\u2019s Continue or Skip to finish this action before undoing.");
     if (!sameHead(before, expected)) return stale();
 
     const root = repo.root;
@@ -117,7 +176,8 @@ export function writeUndo(repo, record, isCurrent) {
       const log = await undoLog(root, "HEAD");
       if (log === null || log !== record.log) return stale("The HEAD reflog changed since the action.");
       if (undoPushPending(repo)) return pushBusy();
-      const state = await publication(repo, before.head, record.before.head, record.base);
+      const state = await publication(repo, before.head, record.before.head, record.base, lookup);
+      if (state === "recheck") return stale("The commits to undo changed while checking the remotes. Review Undo again.");
       if (state === "published") {
         return reply("published", "Undo would remove published commits from this ref. Changing the remote requires the Force push dialog.");
       }

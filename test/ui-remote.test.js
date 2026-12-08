@@ -190,9 +190,9 @@ test("narrow Remote menu fetches and shows the refreshed upstream counts", async
   assert.equal(find("gc-push"), null);
   click("gc-remote-menu");
   click("gc-fetch");
-  assert.match(words(find("gc-remote-progress")), /Fetching · 0s/);
+  assert.match(words(find("gc-remote-progress")), /Fetching \u00B7 0s/);
   await settle();
-  assert.match(words(render()), /↓1/);
+  assert.match(words(render()), /\u21931/);
   assert.equal(find("gc-remote-progress"), null);
   assert.equal(find("gc-push"), null);
 });

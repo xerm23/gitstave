@@ -122,8 +122,8 @@ const SEARCH_MODES = [
   ["author", "Author"],
   ["sha", "Commit id"],
   ["path", "Path"],
-  ["content:s", "Content — text whose occurrences changed (-S)"],
-  ["content:g", "Content — added or removed lines matching (-G)"],
+  ["content:s", "Content - text whose occurrences changed (-S)"],
+  ["content:g", "Content - added or removed lines matching (-G)"],
 ];
 
 const MODE_LABEL = { message: "msg", author: "author", sha: "sha", path: "path", content: "content" };
@@ -152,7 +152,7 @@ function searchControls(app, t) {
     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
     .on_click((_e, cx) => app.toggleSearchModePanel(cx))
     .child(MODE_LABEL[s.mode] ?? "msg")
-    .child(div().text_size(8).child("▾"));
+    .child(div().text_size(8).child("\u25BE"));
   const branchButton = h_flex().id("gch-search-branches").h(22).px(6).flex_none().items_center().gap(4).rounded(5)
     .max_w(140)
     .bg(s.branchesOpen ? t.selected : t.raised).text_size(10).text_color(t.muted).cursor_pointer()
@@ -160,7 +160,7 @@ function searchControls(app, t) {
     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
     .on_click((_e, cx) => app.toggleSearchBranchPanel(cx))
     .child(div().min_w(0).truncate().child(`in ${scopeLabel}`))
-    .child(div().text_size(8).child("▾"));
+    .child(div().text_size(8).child("\u25BE"));
   return h_flex().flex_none().gap(5).items_center()
     .child(h_flex().id("gch-search-box").h(24).min_w(110).max_w(210).px(6).gap(5).items_center()
       .rounded(5).bg(t.input).border_1().border_color(t.border)
@@ -171,7 +171,7 @@ function searchControls(app, t) {
       .when(Boolean(s.text), (e) => e.child(div().flex_none().text_size(12).text_color(t.dim).cursor_pointer()
         .hover((h) => h.text_color(t.foreground))
         .on_click((_e, cx) => app.clearSearch(cx))
-        .child("×"))))
+        .child("\u00D7"))))
     .child(Popup.new("gch-search-mode-popup", modeButton).flex_none().anchor("top_left")
       .when(Boolean(s.modeOpen), (el) => el.content(modePanel(app, t))))
     .child(Popup.new("gch-search-branches-popup", branchButton).flex_none().min_w(0).anchor("top_left")
@@ -185,7 +185,7 @@ function panelRow(id, text, active, onPick, t) {
     .bg(active ? t.selected : t.raised)
     .hover((h) => h.bg(t.hover))
     .when(Boolean(onPick), (e) => e.on_click((_e, cx) => onPick(cx)))
-    .child(div().w(10).flex_none().text_color(active ? t.accent : t.dim).child(active ? "✓" : ""))
+    .child(div().w(10).flex_none().text_color(active ? t.accent : t.dim).child(active ? "\u2713" : ""))
     .child(div().min_w(0).flex_1().truncate().text_color(t.foreground).child(text));
 }
 
@@ -255,7 +255,7 @@ function toolbar(app, t) {
     .child(searchControls(app, t))
     .child(div().flex_1())
     .when(waiting, (e) => e.child(div().flex_none().text_size(10).text_color(s.queued ? t.dim : t.accent)
-      .child(s.queued ? "searching…" : "Enter to search")))
+      .child(s.queued ? "searching\u2026" : "Enter to search")))
     .when(s.active && !waiting, (e) => e
       .when(s.timedOut, (e2) => e2.child(div().max_w(260).truncate().text_size(10).text_color(t.ansi1)
         .child("The search reached Gitstave's 30 s limit. Narrow it: fewer branches, or a shorter path.")))
@@ -264,7 +264,7 @@ function toolbar(app, t) {
       .when(Boolean(s.error), (e2) => e2.child(div().max_w(240).truncate().text_size(10).text_color(t.ansi1).child(s.error))))
     .when(!s.active && !waiting && Boolean(h.snapshot) && !app.noCommit, (e) => e.child(div().text_size(10).text_color(t.dim)
       .child(`${h.commits.length}${h.hasMore ? "+" : ""} commit${h.commits.length === 1 ? "" : "s"}`)))
-    .when(app.loading.history, (e) => e.child(div().text_size(10).text_color(t.dim).child("reading…")))
+    .when(app.loading.history, (e) => e.child(div().text_size(10).text_color(t.dim).child("reading\u2026")))
     .when(Boolean(h.error), (e) => e.child(div().max_w(240).truncate().text_size(10).text_color(t.ansi1).child(h.error)));
 }
 
@@ -287,7 +287,7 @@ function searchRow(app, commit, t, mono) {
 
 function searchMoreRow(app, t) {
   return h_flex().id("gch-search-more").w_full().h(ROW).flex_none().px(12).items_center().text_size(11).text_color(t.accent).hover((s) => s.bg(t.hover))
-    .child(app.loadingMore ? "Loading more results…" : "Load more results");
+    .child(app.loadingMore ? "Loading more results\u2026" : "Load more results");
 }
 
 function searchList(app, t, mono, cx) {
@@ -326,7 +326,7 @@ function searchBody(app, t, mono, cx) {
   if (!(s.results ?? []).length) {
     const { text, branches } = s.shown ?? s;
     return emptyState("No commits match",
-      `Nothing in ${!branches?.length ? "HEAD" : branches.slice(0, 8).join(", ") + (branches.length > 8 ? ", …" : "")} matches “${text.trim()}”.`,
+      `Nothing in ${!branches?.length ? "HEAD" : branches.slice(0, 8).join(", ") + (branches.length > 8 ? ", \u2026" : "")} matches \u201C${text.trim()}\u201D.`,
       t, { glyph: "search" });
   }
   return searchList(app, t, mono, cx);
@@ -334,7 +334,7 @@ function searchBody(app, t, mono, cx) {
 
 function moreRow(app, t) {
   return h_flex().id("gch-more").w_full().h(ROW).flex_none().px(12).items_center().text_size(11).text_color(t.accent).hover((s) => s.bg(t.hover))
-    .child(app.loadingMore ? "Loading more commits…" : "Load more commits");
+    .child(app.loadingMore ? "Loading more commits\u2026" : "Load more commits");
 }
 
 function commitList(app, t, mono, cx) {
@@ -428,7 +428,7 @@ function fileRow(app, file, i, t, mono) {
       .child(div().min_w(0).truncate().text_size(11).text_color(t.foreground).child(name)))
     .when(file.binary, (e) => e.child(div().text_size(9.5).text_color(t.dim).child("bin")))
     .when(file.add > 0, (e) => e.child(div().flex_none().text_size(10).text_color(t.ansi2).child(`+${file.add}`)))
-    .when(file.del > 0, (e) => e.child(div().flex_none().text_size(10).text_color(t.ansi1).child(`−${file.del}`)));
+    .when(file.del > 0, (e) => e.child(div().flex_none().text_size(10).text_color(t.ansi1).child(`\u2212${file.del}`)));
 }
 
 // The drawer header's rows, which the message's cap subtracts.
@@ -470,11 +470,11 @@ function detailMeta(app, t) {
   const count = stats ? stats.files ?? d.files?.length ?? 0 : 0;
   return h_flex().id("gch-detail-meta").h(DETAIL_META_H).flex_none().pl(12).pr(FILE_PAD_R).pb(4).gap(7).items_center().text_size(10.5)
     .child(div().min_w(0).truncate().text_size(11).text_color(t.foreground).child(author))
-    .child(div().flex_none().text_color(t.dim).child(time ? `${stamp(time)} · ${ago(time)}` : ""))
+    .child(div().flex_none().text_color(t.dim).child(time ? `${stamp(time)} \u00B7 ${ago(time)}` : ""))
     .child(div().flex_1())
     .when(Boolean(stats), (e) => e.child(div().flex_none().text_color(t.muted).child(`${count} file${count === 1 ? "" : "s"}`)))
     .when(stats?.add > 0, (e) => e.child(div().flex_none().text_color(t.ansi2).child(`+${stats.add}`)))
-    .when(stats?.del > 0, (e) => e.child(div().flex_none().text_color(t.ansi1).child(`−${stats.del}`)))
+    .when(stats?.del > 0, (e) => e.child(div().flex_none().text_color(t.ansi1).child(`\u2212${stats.del}`)))
     .when(Boolean(d?.filesTruncated), (e) => e.child(div().flex_none().text_color(t.dim).child("file list capped")));
 }
 
@@ -488,7 +488,7 @@ export function reflowMessage(text) {
   for (const raw of String(text ?? "").split("\n")) {
     const line = raw.trimEnd(), word = line.trim().split(/\s+/)[0];
     const fence = /^\s*(```|~~~)/.test(line);
-    const item = /^\s*([-*+•]|\d+[.)])\s/.test(line);
+    const item = /^\s*([-*+\u2022]|\d+[.)])\s/.test(line);
     const block = /^([#>|]|[A-Z]\w*(-\w+)+: )/.test(line) || (/^\s/.test(line) && !list);
     if (!fenced && !fence && line && !item && !block && prev && prev.length + 1 + word.length > 60) {
       out[out.length - 1] += ` ${line.trim()}`;
@@ -527,7 +527,7 @@ function detailsBody(app, t, mono) {
   if (d && d.sha !== h.selected && !h.detailsLoading) return emptyState("Commit not found", "The selected commit is no longer in this page.", t, { glyph: "commit", error: true });
   if (!d) {
     return v_flex().flex_1().min_h(0)
-      .child(div().px(12).py(6).text_size(11).text_color(h.detailsError ? t.ansi1 : t.dim).child(h.detailsError ?? "Reading commit…"));
+      .child(div().px(12).py(6).text_size(11).text_color(h.detailsError ? t.ansi1 : t.dim).child(h.detailsError ?? "Reading commit\u2026"));
   }
   const files = v_flex().flex_1().min_h(0).relative()
     .when((d.files?.length ?? 0) === 0, (e) => e.child(div().px(10).py(6).text_size(10.5).text_color(t.dim).child("No files changed in this comparison.")))
@@ -584,13 +584,13 @@ function diffPane(app, t, mono) {
       .child(iconButton("gch-diff-back", "back", "Files", (_cx) => app.closeCommitDiff(), t, { compact: true }))
       .child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(10.5).text_color(t.foreground).child(d.path))
       .when(d.add > 0, (e) => e.child(div().text_size(10).text_color(t.ansi2).child(`+${d.add}`)))
-      .when(d.del > 0, (e) => e.child(div().text_size(10).text_color(t.ansi1).child(`−${d.del}`)))
+      .when(d.del > 0, (e) => e.child(div().text_size(10).text_color(t.ansi1).child(`\u2212${d.del}`)))
       .when(d.whitespace, (e) => e.child(div().h(17).px(5).rounded(4).bg(t.raised).text_size(9).text_color(t.muted).child("-w")))
       .when(Boolean(app.diffSelect), (e) => e.child(iconButton("gch-diff-copy", "copy", "Copy lines", (cx) => app.copyDiffSelection(cx), t, { compact: true })))
       .child(diffToggles(app, t, "gch-diffopt")))
     .when(Boolean(app.diffFind), (e) => e.child(findStrip(app, t, "gch-diffopt")))
     .when(Boolean(d.note), (e) => e.child(div().px(10).py(6).text_size(10.5).bg(t.raised).text_color(d.binary || d.oversized ? t.blocked : t.dim).child(d.note)))
-    .when(Boolean(d.loading) && rows.length === 0, (e) => e.child(div().p(12).text_size(11).text_color(t.dim).child("Reading diff…")))
+    .when(Boolean(d.loading) && rows.length === 0, (e) => e.child(div().p(12).text_size(11).text_color(t.dim).child("Reading diff\u2026")))
     .child(v_flex().id("gch-diff-selection").relative().flex_1().min_h(0)
       .on_mouse_down("left", (e, cx) => app.diffPressed(e, cx))
       .on_window_mouse_move((e, cx) => app.diffWindowMoved(e, cx))
@@ -624,10 +624,10 @@ function renderCompare(app, t, mono, cx) {
     .child(h_flex().h(30).flex_none().px(8).gap(6).items_center().border_b(1).border_color(t.border)
       .child(div().flex_none().text_size(11).font_semibold().text_color(t.muted).child("Compare"))
       .child(chip(`From ${shortOf(pair.from)}`, t.ansi3, t, { colored: true, glyph: "commit" }))
-      .child(div().text_size(10).text_color(t.dim).child("→"))
+      .child(div().text_size(10).text_color(t.dim).child("\u2192"))
       .child(chip(`To ${shortOf(pair.to)}`, t.accent, t, { colored: true, glyph: "commit" }))
       .child(div().flex_1())
-      .child(div().text_size(9.5).text_color(t.dim).child(h.compareLoading ? "reading…" : ""))
+      .child(div().text_size(9.5).text_color(t.dim).child(h.compareLoading ? "reading\u2026" : ""))
       .child(div().id("gch-compare-single").h(20).px(5).rounded(4).text_size(10).text_color(t.muted).cursor_pointer()
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
@@ -635,17 +635,17 @@ function renderCompare(app, t, mono, cx) {
       .child(div().id("gch-compare-close").h(20).px(5).rounded(4).text_size(13).text_color(t.muted).cursor_pointer()
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .on_click((_e, cx) => { app.closeDetails(); cx.notify(); }).child("×")))
+        .on_click((_e, cx) => { app.closeDetails(); cx.notify(); }).child("\u00D7")))
     .when(h.compareError, (e) => e.child(div().px(10).py(6).text_size(10.5).text_color(t.ansi1).child(h.compareError)))
     .when(h.compareLoading && !cmp, (e) => e.child(v_flex().flex_1().min_h(0).px(12).py(8).gap(5)
-      .child(div().text_size(12).font_semibold().child("Reading comparison…"))
+      .child(div().text_size(12).font_semibold().child("Reading comparison\u2026"))
       .child(div().text_size(11).text_color(t.dim)
-        .child(`git diff ${shortOf(pair.from)} ${shortOf(pair.to)} — the file list appears as soon as it arrives.`))))
+        .child(`git diff ${shortOf(pair.from)} ${shortOf(pair.to)} - the file list appears as soon as it arrives.`))))
     .when(cmp, (e) => e.child(v_flex().flex_1().min_h(0)
       .child(h_flex().px(12).py(6).gap(7).items_center().text_size(10.5)
         .child(div().text_color(t.muted).child(`${cmp.stats?.files ?? files.length} file${(cmp.stats?.files ?? files.length) === 1 ? "" : "s"}`))
         .when((cmp.stats?.add ?? 0) > 0, (e2) => e2.child(div().text_color(t.ansi2).child(`+${cmp.stats.add}`)))
-        .when((cmp.stats?.del ?? 0) > 0, (e2) => e2.child(div().text_color(t.ansi1).child(`−${cmp.stats.del}`)))
+        .when((cmp.stats?.del ?? 0) > 0, (e2) => e2.child(div().text_color(t.ansi1).child(`\u2212${cmp.stats.del}`)))
         .when(cmp.filesTruncated, (e2) => e2.child(div().text_color(t.dim).child("file list capped")))
         .child(div().flex_1())
         .child(metricText("click a file for its diff", t)))
@@ -682,8 +682,8 @@ function detailWorktrees(worktrees, root, t) {
       .child(svg(icon("folder")).size(10).flex_none())
       .child(div().flex_none().whitespace_nowrap().child(ref.path))
       .when(samePath(ref.path, root), (e) => e.child(div().flex_none().text_color(t.accent).child("Current")))
-      .when(ref.locked !== null, (e) => e.child(div().flex_none().text_color(t.blocked).child(ref.locked ? `Locked · ${ref.locked}` : "Locked")))
-      .when(ref.prunable !== null, (e) => e.child(div().flex_none().text_color(t.ansi1).child(ref.prunable ? `Missing · ${ref.prunable}` : "Missing")))
+      .when(ref.locked !== null, (e) => e.child(div().flex_none().text_color(t.blocked).child(ref.locked ? `Locked \u00B7 ${ref.locked}` : "Locked")))
+      .when(ref.prunable !== null, (e) => e.child(div().flex_none().text_color(t.ansi1).child(ref.prunable ? `Missing \u00B7 ${ref.prunable}` : "Missing")))
       .when(!worktreeUnavailable(ref) && !samePath(ref.path, root), (e) => e.child(div().flex_none().child(ref.branch ?? "Detached")))))
     .when(worktrees.length > DETAIL_WORKTREES, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.dim)
       .child(`+${worktrees.length - DETAIL_WORKTREES} more worktrees`)));
@@ -712,11 +712,11 @@ export function renderDetail(app, t, mono, cx) {
               (cx) => app.copyCommitField(cx, "sha"), t, { size: 10.5, glyph: 10, color: t.accent, mono, fixed: true }))
             .when(refs.length > 0, (e2) => e2.child(h_flex().flex_1().min_w(0).overflow_hidden()
               .child(refsCell(refs, root, t, h.rows[app.historyIndex()]?.lane, 4)))))))
-        .child(div().flex_none().text_size(9.5).text_color(t.dim).child(h.detailsLoading ? "reading…" : ""))
+        .child(div().flex_none().text_size(9.5).text_color(t.dim).child(h.detailsLoading ? "reading\u2026" : ""))
         .child(h_flex().id("gch-detail-close").size(36).flex_none().items_center().justify_center().rounded(6).text_size(28).text_color(t.muted).cursor_pointer()
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click((_e, cx) => { app.closeDetails(); cx.notify(); }).child("×")))
+          .on_click((_e, cx) => { app.closeDetails(); cx.notify(); }).child("\u00D7")))
       .when(shown, (e) => e.child(detailMeta(app, t)))
       .when(shown && worktrees.length > 0, (e) => e.child(detailWorktrees(worktrees, root, t)))
       .when(Boolean(commit), (e) => e.child(detailActions(app, t, locked))))
@@ -730,7 +730,7 @@ export function renderDetail(app, t, mono, cx) {
 
 // The draggable edge between the commit graph and the details drawer: six
 // pixels tall with a visible grip, a row-resize cursor, and the same one-press
-// gesture as the Changes files divider — the window observer owns the whole
+// gesture as the Changes files divider - the window observer owns the whole
 // drag, and the first move without the button ends it. A double-click
 // collapses the graph, the drawer taking all of the split, and another one
 // brings the graph back at the split it had.
@@ -759,7 +759,7 @@ export const HISTORY_CHROME_H = 32 + GRAPH_PAD_TOP;
 
 export function renderHistory(app, t, mono, cx) {
   const h = app.history;
-  // A file's preview takes the whole content area — while it loads and after
+  // A file's preview takes the whole content area - while it loads and after
   // it arrives. The diff header's Files control and Escape restore the
   // previous view; the tabs stay in the app header above.
   const area = v_flex().id("gch-area").relative().flex_1().min_h(0)
@@ -783,7 +783,7 @@ export function renderHistory(app, t, mono, cx) {
   }
   if (!h.commits.length) {
     if (h.error) return emptyState("Can't read history", h.error, t, { glyph: "graph", error: true });
-    if (app.loading.history || app.resolving) return emptyState("Reading history…", "The commit table appears as soon as the first page arrives.", t, { glyph: "graph" });
+    if (app.loading.history || app.resolving) return emptyState("Reading history\u2026", "The commit table appears as soon as the first page arrives.", t, { glyph: "graph" });
     if (h.snapshot?.empty) return emptyState("No commits yet", "This repository has an unborn branch. The first commit will appear here.", t, { glyph: "commit" });
     return emptyState("Nothing to show", "This scope has no commits.", t, { glyph: "commit" });
   }

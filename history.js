@@ -125,8 +125,8 @@
 //     truncated. Binary bytes are never decoded into the UI.
 //
 //   compareDetails(repo, from, to, options?) -> Promise<comparison>
-//     The changed files between any two commits — a parent, an ancestor, or a
-//     commit on a divergent branch — with the same files[]/stats/paging shape
+//     The changed files between any two commits - a parent, an ancestor, or a
+//     commit on a divergent branch - with the same files[]/stats/paging shape
 //     commitDetails uses, via `git diff from to`. Both ids are full commit
 //     object ids; anything else is refused. options.fileOffset/fileLimit page
 //     the list exactly as commitDetails does.
@@ -160,7 +160,7 @@
 //   uses snapshot.tips, not live refs; create a new snapshot to see new commits.
 // ---------------------------------------------------------------------------
 
-import { READ, git, gitError, asPath, resolveRepo, listWorktrees } from "./git.js";
+import { READ, DIFF_CONFIG, DIFF_SAFE, git, gitError, asPath, resolveRepo, listWorktrees } from "./git.js";
 
 export { resolveRepo, listWorktrees };
 
@@ -690,7 +690,7 @@ function diffRows(text) {
   if (first < 0) return { rows: [], truncated: clipped.length < text.length };
   let oldLine = 0, newLine = 0;
   const rows = all.slice(first, first + MAX_ROWS).map((raw) => {
-    const line = raw.length > MAX_LINE ? raw.slice(0, MAX_LINE) + "…" : raw;
+    const line = raw.length > MAX_LINE ? raw.slice(0, MAX_LINE) + "\u2026" : raw;
     const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)?/.exec(line);
     if (hunk) {
       oldLine = Number(hunk[1]);
@@ -838,9 +838,9 @@ async function snapshotFileDiff(root, base, sha, file, tweaks = { args: [], cont
   }
 
   const patch = base
-    ? ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", ...tweaks.args, `--unified=${tweaks.context}`, base, sha, "--", ...paths]
-    : ["diff-tree", "--root", "--no-commit-id", "-r", "-p", "--no-color", "--no-ext-diff", "--no-textconv", "-M", ...tweaks.args, `--unified=${tweaks.context}`, sha, "--", ...paths];
-  const result = await git(root, [...READ, ...FULL_IDS, ...patch]);
+    ? ["diff", ...DIFF_SAFE, "-M", ...tweaks.args, `--unified=${tweaks.context}`, base, sha, "--", ...paths]
+    : ["diff-tree", "--root", "--no-commit-id", "-r", "-p", ...DIFF_SAFE, "-M", ...tweaks.args, `--unified=${tweaks.context}`, sha, "--", ...paths];
+  const result = await git(root, [...READ, ...DIFF_CONFIG, ...FULL_IDS, ...patch]);
   if (result.code !== 0) throw new Error(gitError(result, "git diff failed"));
   const parsed = diffRows(result.stdout);
   let note = null, reason = null;
@@ -854,7 +854,7 @@ async function snapshotFileDiff(root, base, sha, file, tweaks = { args: [], cont
   };
 }
 
-/** True when `base` is an ancestor of `tip` — whether the interactive rebase
+/** True when `base` is an ancestor of `tip` - whether the interactive rebase
  *  action applies, and which commits it would replay. */
 export async function commitAncestor(repo, base, tip) {
   const root = repo?.root;

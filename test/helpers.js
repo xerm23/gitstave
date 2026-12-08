@@ -113,7 +113,7 @@ export function detailsRepo() {
     files: {
       "keep.txt": "two\n",
       "logo.png": Buffer.from([0x00, 0x04, 0x05]),
-      "dir/na me ü.txt": "unicode\n",
+      "dir/na me \u00FC.txt": "unicode\n",
       "[draft] notes.txt": "draft two\n",
     },
   });

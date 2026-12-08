@@ -611,6 +611,69 @@ test("the workspace answers a merge tool command for another file or an older wo
   assert.match(runGit(client.repo.root, ["status", "--short"]), /UU one.txt/);
 });
 
+test("the merge tool waits past the receipt limit once the workspace took its command, and clears its keys on close", async (t) => {
+  const { ui, client } = await manualMode(t, divergent());
+  const { tool } = await openTool(client, ui);
+  const key = `gitstave.merge.${tool.spec.owner}`;
+  // A silent owner is given up on after the receipt limit.
+  assert.equal(tool.send({ action: "mark" }), true);
+  tool.pending.at -= 16_000;
+  tool.tick(ui.host.cx);
+  assert.equal(tool.pending, null);
+  assert.match(tool.message, /did not answer/);
+  await until(ui, () => !tool.reading, "read again");
+
+  // A received command keeps the tool waiting, and refuses another one.
+  assert.equal(tool.send({ action: "mark" }), true);
+  const { id } = tool.pending;
+  ui.host.bench.shared[`${key}.reply`] = { id, received: true };
+  tool.pending.at -= 60_000;
+  tool.tick(ui.host.cx);
+  assert.equal(tool.pending?.id, id, "still waiting after the receipt");
+  assert.equal(tool.send({ action: "mark" }), false, "one command at a time");
+  assert.equal(ui.host.bench.shared[key].id, id, "the queued command was not replaced");
+  ui.host.bench.shared[`${key}.reply`] = { id, ok: false, code: "stale", message: "moved" };
+  tool.tick(ui.host.cx);
+  assert.equal(tool.pending, null);
+  assert.equal(tool.message, "moved");
+  await until(ui, () => !tool.reading, "read again");
+
+  ui.host.bench.shared[key] = { id: "x" };
+  ui.host.bench.shared[`${key}.reply`] = { id: "x", received: true };
+  tool.close();
+  assert.equal(ui.host.bench.shared[key], null);
+  assert.equal(ui.host.bench.shared[`${key}.reply`], null);
+});
+
+test("a merge tool the host closed clears its keys, and the workspace's later answer is dropped", async (t) => {
+  const { ui, client } = await manualMode(t, divergent());
+  const { tool } = await openTool(client, ui);
+  const key = `gitstave.merge.${tool.spec.owner}`;
+  tool.send({ action: "mark" });
+  client.conflict.receiveMerge(ui.host.cx);
+  assert.deepEqual(ui.host.bench.shared[`${key}.reply`], { id: tool.pending.id, received: true });
+  // The host closes the dialog while the write runs.
+  tool.release();
+  assert.equal(tool.closed, true);
+  assert.equal(ui.host.bench.shared[key], null);
+  assert.equal(ui.host.bench.shared[`${key}.reply`], null);
+  await ui.settled();
+  await until(ui, () => !client.conflict.busy("one.txt"), "the write finished");
+  assert.equal(ui.host.bench.shared[`${key}.reply`], null, "no answer left behind for a closed tool");
+});
+
+test("the workspace acknowledges a merge tool command before its write finishes", async (t) => {
+  const { ui, client } = await manualMode(t, divergent());
+  const { tool } = await openTool(client, ui);
+  const key = `gitstave.merge.${tool.spec.owner}`;
+  tool.send({ action: "mark" });
+  client.conflict.receiveMerge(ui.host.cx);
+  assert.deepEqual(ui.host.bench.shared[`${key}.reply`], { id: tool.pending.id, received: true });
+  // The file still holds markers, so the answer is the workspace's question.
+  await until(ui, () => !tool.pending, "the final answer replaced the receipt");
+  assert.ok(tool.message);
+});
+
 test("the merge tool's Use incoming takes the whole file at once while nothing was picked", async (t) => {
   const { ui, client } = await manualMode(t, divergent());
   const { copy, tool } = await openTool(client, ui);

@@ -6,7 +6,27 @@ import { exec } from "herdr";
 
 // Reads write nothing under .git (no index refresh or lock, no fsmonitor
 // cookie), so a folder watch never wakes for the panel's own reads.
-export const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
+// log.showSignature=false keeps a person's log.showSignature=true from
+// printing verification text before the records that log and show parse.
+// i18n.logOutputEncoding=UTF-8 keeps a person's other log encoding from
+// re-encoding messages into bytes the host decodes as U+FFFD (the amend
+// prefill would then write the damaged text back).
+export const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false",
+  "-c", "log.showSignature=false", "-c", "i18n.logOutputEncoding=UTF-8"];
+
+// Flags for commands that write the index (add, apply --cached, restore,
+// reset, stash push and apply, the commit actions, conflict writes).
+// - core.fsmonitor=false is left out on purpose: an index written under that
+//   override loses its fsmonitor extension, and the person's next status in
+//   a terminal pays for a full scan.
+// - --no-optional-locks stays: it only skips the opportunistic index refresh
+//   a command does on the side, never the write it was asked for.
+// - diff.autoRefreshIndex=false stays: it only stops porcelain diffs from
+//   refreshing the index, the same kind of side write.
+// - log.showSignature=false and i18n.logOutputEncoding=UTF-8 stay: harmless,
+//   and keep any log output plain and in the encoding the host decodes.
+export const WRITE = ["--no-optional-locks", "-c", "diff.autoRefreshIndex=false", "-c", "log.showSignature=false",
+  "-c", "i18n.logOutputEncoding=UTF-8"];
 
 // The host's exec timeout maximum (10 minutes), shared by every Git command
 // that can run the person's hooks: commit and the commit actions (changes.js),
@@ -15,6 +35,15 @@ export const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", 
 // what a rejection at this cap means is decided by the caller that owns the
 // write, never reported as a plain failure.
 export const HOOK_TIMEOUT_MS = 600_000;
+
+// Every read that prints patch text pins its format, so the person's diff
+// config cannot change what Gitstave parses or hands to `git apply`:
+// DIFF_CONFIG goes before the subcommand, DIFF_SAFE after it. No colors, no
+// external diff or textconv driver, a/ and b/ prefixes even under
+// diff.noprefix or diff.mnemonicPrefix (a patch without them makes `git apply`
+// strip a real directory), and blank context lines kept as " " rows.
+export const DIFF_CONFIG = ["-c", "diff.suppressBlankEmpty=false"];
+export const DIFF_SAFE = ["--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/"];
 
 /** Runs git in `cwd` and returns Herdr's raw ExecResult: {code, stdout, stderr}.
  *  `options` is passed through ({on} for another machine, {timeout}). */
@@ -35,11 +64,16 @@ export function run(command, args, options = {}) {
   return exec(command, args, options).catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) }));
 }
 
-/** Git's own words, without its hints, for a failed result. */
+/** Git's own words, without its hints, for a failed result. Git states the
+ *  reason first and the details after it, so the first `error:` or `fatal:`
+ *  line leads the last few lines when the tail does not hold it. */
 export function gitError(result, fallback = "git failed") {
   const lines = (result?.stderr || result?.stdout || "").split(/\r?\n/)
     .map((line) => line.trimEnd()).filter((line) => line && !line.startsWith("hint:"));
-  return lines.slice(-6).join("\n") || `${fallback} (exit ${result?.code ?? "?"})`;
+  const tail = lines.slice(-6);
+  const first = lines.findIndex((line) => /^(?:error|fatal):/.test(line));
+  if (first >= 0 && first < lines.length - tail.length) tail.splice(0, 1, lines[first]);
+  return tail.join("\n") || `${fallback} (exit ${result?.code ?? "?"})`;
 }
 
 const objectId = (s) => typeof s === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(s) && !/^0+$/.test(s);

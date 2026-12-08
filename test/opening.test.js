@@ -63,7 +63,7 @@ async function sameAsOld(dir, expectProcesses) {
 }
 
 test("resolveRepo: a normal checkout, a subfolder and spaced or unicode paths take one process", async () => {
-  const dir = initRepo(temp("gitstave open ünï "));
+  const dir = initRepo(temp("gitstave open \u00FCn\u00EF "));
   commit(dir, "one", { files: { "sub/dir/a.txt": "a\n" } });
   const repo = await sameAsOld(dir, 1);
   assert.equal(repo.branch, "main");
@@ -225,7 +225,7 @@ function mixedChangesRepo() {
   const dir = initRepo(temp("gitstave-open-changes-"));
   commit(dir, "base", { files: {
     "a.txt": lines(20), "gone staged.txt": "x\n", "gone.txt": "y\n", "ren old.txt": lines(30, "rename body"),
-    "bin.dat": "\x00\x01\x02\x03", "crlf.txt": "one\r\ntwo\r\nthree\r\n", "empty.txt": "", "[br] ü.txt": "q\n",
+    "bin.dat": "\x00\x01\x02\x03", "crlf.txt": "one\r\ntwo\r\nthree\r\n", "empty.txt": "", "[br] \u00FC.txt": "q\n",
     "many.txt": lines(3000, "many"), "conf.txt": "base\n",
   } });
   sh(dir, ["branch", "other"]);
@@ -248,11 +248,11 @@ function mixedChangesRepo() {
   sh(dir, ["add", "bin.dat"]);
   write(dir, "crlf.txt", "one\r\nTWO\r\nthree\r\n");
   write(dir, "empty.txt", "now text\n");
-  write(dir, "[br] ü.txt", "q2\n");
+  write(dir, "[br] \u00FC.txt", "q2\n");
   remove(dir, "gone.txt");
   write(dir, "a.txt", lines(20).replace("line 3\n", "changed 3\n").replace("line 9\n", "nine\n"));
   write(dir, "many.txt", lines(3000, "other"));
-  write(dir, "untracked ñ.txt", "u\n");
+  write(dir, "untracked \u00F1.txt", "u\n");
   write(dir, "untracked.bin", "\x00\x00\x00");
   write(dir, "untracked empty.txt", "");
   write(dir, "untracked many.txt", lines(5000, "many"));
@@ -367,17 +367,17 @@ const diffBaseOf = (parent, sha) => parent
 function shapesRepo() {
   const dir = initRepo(temp("gitstave-open-shapes-"));
   const root = commit(dir, "root", { files: {
-    "keep.txt": lines(10), "ren old.txt": lines(40, "body"), "[br] ü.txt": "q\n", "del.txt": "d\n",
+    "keep.txt": lines(10), "ren old.txt": lines(40, "body"), "[br] \u00FC.txt": "q\n", "del.txt": "d\n",
     "bin.dat": "\x00\x01\x02", "mode.sh": "#!/bin/sh\n", "crlf.txt": "a\r\nb\r\n", "empty.txt": "",
     "type.txt": "t\n", "copyme.txt": lines(40, "copy body"),
   } });
   sh(dir, ["branch", "side"]);
-  sh(dir, ["mv", "ren old.txt", "ren new ü.txt"]);
-  write(dir, "ren new ü.txt", lines(40, "body").replace("body 3\n", "edited 3\n"));
+  sh(dir, ["mv", "ren old.txt", "ren new \u00FC.txt"]);
+  write(dir, "ren new \u00FC.txt", lines(40, "body").replace("body 3\n", "edited 3\n"));
   remove(dir, "del.txt");
   write(dir, "bin.dat", "\x00\x01\x02\x03");
   write(dir, "keep.txt", lines(10).replace("line 1\n", "L1\n"));
-  write(dir, "[br] ü.txt", "q2\n");
+  write(dir, "[br] \u00FC.txt", "q2\n");
   write(dir, "crlf.txt", "a\r\nB\r\n");
   write(dir, "new bin.png", "\x89PNG\x00\x00");
   write(dir, "empty.txt", "now\n");

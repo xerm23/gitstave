@@ -191,10 +191,10 @@ export const cases = {
     history(app); app.history.snapshot.refs = [{ kind: "branch", name: "main", sha: head }];
     Object.assign(app.search, { active: true, branchesOpen: true, results: commits });
   }),
-  "History search waiting over the graph": view(["runtime-rows-gc-history-", "searching…"], (app) => {
+  "History search waiting over the graph": view(["runtime-rows-gc-history-", "searching\u2026"], (app) => {
     history(app); Object.assign(app.search, { text: "example", stale: true, queued: true });
   }),
-  "History search with held results": view(["runtime-rows-gc-search-", "searching…"], (app) => {
+  "History search with held results": view(["runtime-rows-gc-search-", "searching\u2026"], (app) => {
     history(app); Object.assign(app.search, { active: true, text: "example", results: commits, stale: true, queued: true });
   }),
   "History search awaiting Enter": view(["runtime-rows-gc-search-", "Enter to search"], (app) => {
@@ -594,7 +594,7 @@ cases["Reflog rows after a failed refresh"] = view(["gc-reflog-error", "gc-reflo
   cases["Reflog refs and rows"].setup(app, cx, h);
   Object.assign(app.reflog.state, { loaded: true, error: "Could not read the reflog." });
 });
-cases["Branches popup while reading again"] = view(["gbr-actions", "runtime-rows-gbr-list", "Reading…"], (app) => {
+cases["Branches popup while reading again"] = view(["gbr-actions", "runtime-rows-gbr-list", "Reading\u2026"], (app) => {
   branches(app);
   app.branches.loading = true;
 }, { check: ["renderBranches"] });

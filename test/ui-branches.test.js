@@ -155,10 +155,10 @@ test("Branches draws the tracking separator and running ellipsis", async (t) => 
   git(ui.root, "worktree", "add", "-b", "topic", tree, "origin/topic");
   ui.app.branches.load(ui.host.cx);
   await ui.settle();
-  assert.match(words(ui.element("gbr-row-local-topic")), / · origin\/topic/);
+  assert.match(words(ui.element("gbr-row-local-topic")), / \u00B7 origin\/topic/);
   ui.click("gbr-row-remotehost-origin");
   ui.click("gbr-fetch");
-  assert.match(words(ui.element("gbranches")), /Running…/);
+  assert.match(words(ui.element("gbranches")), /Running\u2026/);
   await ui.settle();
 });
 
@@ -175,7 +175,7 @@ test("the header loads branch groups only on demand and searches without startin
   ui.input("gbr-search-input", "TOPIC");
   assert.ok(ui.element("gbr-row-remote-origin/topic"));
   ui.app.branches.job = {};
-  assert.match(words(ui.element("gbranches")), /Running…/);
+  assert.match(words(ui.element("gbranches")), /Running\u2026/);
   ui.app.branches.job = null;
   assert.equal(ui.element("gbr-row-local-main"), null);
   assert.equal(ui.calls.length, count);

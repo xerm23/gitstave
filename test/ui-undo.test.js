@@ -127,6 +127,34 @@ test("Undo keeps the confirmation open and explains refusal when HEAD moved afte
   assert.equal(find("gc-undo-ask"), null);
 });
 
+test("Undo asks to continue when a remote cannot be reached, then undoes without it", async (t) => {
+  const { root, base, app, host, click, find, settle } = await fixture(t);
+  sh(root, ["remote", "add", "origin", temp() + "/missing"]);
+  const tip = commit(root, "new tip", { files: { file: "new\n" } });
+  sh(root, ["reset", "-q", "--hard", base]);
+  app.refreshAll(host.cx);
+  await settle();
+  click("gc-section-reflog");
+  await settle();
+  click("gc-reflog-row-1");
+  click("gc-reflog-reset");
+  assert.equal(app.rowAsk.hash, tip);
+  app.commitAskExec(host.cx);
+  await settle();
+  assert.equal(sh(root, ["rev-parse", "HEAD"]).trim(), tip);
+  click("gc-undo");
+  assert.match(text(find("gc-undo-confirm")), /^\s*Undo\s*$/);
+  click("gc-undo-confirm");
+  await settle();
+  assert.match(text(find("gc-undo-unverified")), /Could not reach origin to check whether these commits are published\. Undo anyway\?/);
+  assert.match(text(find("gc-undo-confirm")), /Undo anyway/);
+  assert.equal(sh(root, ["rev-parse", "HEAD"]).trim(), tip);
+  click("gc-undo-confirm");
+  await settle();
+  assert.equal(sh(root, ["rev-parse", "HEAD"]).trim(), base);
+  assert.equal(find("gc-undo-ask"), null);
+});
+
 test("Undo of a tracking branch explains that it restores only the branch ref", async (t) => {
   const { root, app, host, click, find, settle } = await fixture(t);
   sh(root, ["branch", "--set-upstream-to=main", "topic"]);

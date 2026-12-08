@@ -12,6 +12,12 @@ const promptKey = "gitstave.prompted";
 /** Where a merge tool copy leaves its command for the workspace that opened
  *  it; the reply goes under the same key plus ".reply". */
 export const mergeCommandKey = (token) => `gitstave.merge.${token}`;
+/** Drops both keys of a merge tool: when it closes, and when the workspace
+ *  opens another one in its place. */
+export function clearMergeKeys(token) {
+  setShared(mergeCommandKey(token), null);
+  setShared(`${mergeCommandKey(token)}.reply`, null);
+}
 export const conflictLockReason = "Finish resolving conflicts in Changes.";
 const READ_LIMIT_MS = 180_000;
 const records = () => shared(promptKey) ?? {};
@@ -486,7 +492,7 @@ export class ConflictWorkspace {
     const { app, manual } = this;
     if (!manual || !file || !fileActions(file).merge || !app.validated || app.writing || this.rowsOutdated() || this.busy(file.path)) return;
     const token = `gcmerge-${app.gen}-${Math.random().toString(36).slice(2, 8)}`;
-    if (this.mergeOwner) setShared(mergeCommandKey(this.mergeOwner.token), null);
+    if (this.mergeOwner) clearMergeKeys(this.mergeOwner.token);
     this.mergeOwner = { token, gen: app.gen, root: app.repo.root, key: this.key(), path: file.path };
     const op = manual.changes?.operation;
     openOverlay({
@@ -510,9 +516,19 @@ export class ConflictWorkspace {
     const key = mergeCommandKey(owner.token), command = shared(key);
     if (!command || typeof command !== "object") return;
     setShared(key, null);
-    const reply = (result) => setShared(`${key}.reply`, {
-      id: command.id, ok: Boolean(result.ok), code: result.code ?? null, message: result.message ?? "",
-    });
+    // The receipt tells the tool to wait for the write, however long it takes.
+    setShared(`${key}.reply`, { id: command.id, received: true });
+    const reply = (result) => {
+      // A tool opened since then owns the channel; this answer has no reader.
+      if (this.mergeOwner !== owner) return;
+      // A tool that closed (Escape or the host) cleared its keys, the receipt
+      // included; an answer written now would stay behind with no reader.
+      const receipt = shared(`${key}.reply`);
+      if (receipt?.id !== command.id || !receipt.received) return;
+      setShared(`${key}.reply`, {
+        id: command.id, ok: Boolean(result.ok), code: result.code ?? null, message: result.message ?? "",
+      });
+    };
     const { app, manual } = this, file = manual?.files?.get(command.path);
     if (!manual || !app.current(owner.gen, owner.root) || this.key() !== owner.key || command.path !== owner.path
       || !file || file.resolved || file.submodule) {

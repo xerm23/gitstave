@@ -93,7 +93,7 @@ export class Branches {
   constructor(app) {
     this.app = app;
     this.writes = new Set();
-    this.field = InputState.new({ placeholder: "Search branches, tags and remotes…" });
+    this.field = InputState.new({ placeholder: "Search branches, tags and remotes\u2026" });
     this.input = InputState.new({});
     this.message = InputState.new({});
     this.field.on("change", (_e, cx) => {
@@ -199,10 +199,10 @@ export class Branches {
     this.rows = [];
     if (!this.list) return;
     const groups = [
-      ["local", "Local", this.list.locals, (row) => `${row.upstream ?? ""} ${row.worktree ?? ""}`, "New branch…", "new-branch"],
+      ["local", "Local", this.list.locals, (row) => `${row.upstream ?? ""} ${row.worktree ?? ""}`, "New branch\u2026", "new-branch"],
       ["remote", "Remote branches", this.list.remoteBranches, () => ""],
-      ["tag", "Tags", this.list.tags, () => "", "New tag…", "new-tag"],
-      ["remotehost", "Remotes", this.list.remotes, (row) => row.url, "Add remote…", "remote-add"],
+      ["tag", "Tags", this.list.tags, () => "", "New tag\u2026", "new-tag"],
+      ["remotehost", "Remotes", this.list.remotes, (row) => row.url, "Add remote\u2026", "remote-add"],
     ];
     for (const [group, label, rows, extra, button, kind] of groups) {
       this.rows.push({ key: group, label, button, kind });

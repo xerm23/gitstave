@@ -7,13 +7,21 @@ import { VirtualListScrollHandle } from "gpui-base";
 import { closeOverlay, props, run, settings, setShared, shared } from "herdr";
 import { MERGE_LIMITS, readConflictPreview, readConflictText, readMergeSources } from "../conflicts.js";
 import { buildMergeModel, layoutMerge, pickResolved, repick, resolvedCount, resultText } from "../merge-model.js";
-import { mergeCommandKey } from "./conflict-workspace.js";
+import { HOOK_TIMEOUT_MS } from "../git.js";
+import { clearMergeKeys, mergeCommandKey } from "./conflict-workspace.js";
 import { headButtonAt, MERGE_HEAD_ROW, MERGE_ROW } from "./merge-view.js";
 import { languageOf, tokenizeLine } from "./syntax.js";
 
 const TICK_MS = 250;
 const REREAD_MS = 1500;
-const REPLY_LIMIT_MS = 15_000;
+// The workspace acknowledges a command as soon as it takes it (`received`
+// under the reply key), so a silent owner is given up on quickly. Once it
+// has the command, the write may wait on the Changes queue and run hooks for
+// up to HOOK_TIMEOUT_MS, so the tool keeps waiting that long, and refuses
+// any other command meanwhile (`send`). A workspace that clears the reply
+// key after taking the command (it opened another tool) has dropped it.
+const RECEIPT_LIMIT_MS = 15_000;
+const REPLY_LIMIT_MS = HOOK_TIMEOUT_MS + RECEIPT_LIMIT_MS;
 const nextTurn = (cx) => new Promise((resolve) => cx.timer.after(1, resolve));
 
 export class MergeTool {
@@ -48,7 +56,9 @@ export class MergeTool {
     cx.timer.every(TICK_MS, (cx) => this.tick(cx));
   }
 
+  // The host closed the dialog: its keys go too, as on Escape (`close`).
   release() {
+    if (!this.closed && this.spec) clearMergeKeys(this.spec.owner);
     this.closed = true;
     try { this.scroll.release(); } catch {}
   }
@@ -137,7 +147,16 @@ export class MergeTool {
     const pending = this.pending;
     if (pending) {
       const key = `${mergeCommandKey(this.spec.owner)}.reply`, reply = shared(key);
-      if (reply?.id === pending.id) {
+      if (reply?.id === pending.id && reply.received) {
+        if (!pending.received) pending.received = Date.now();
+        if (Date.now() - pending.received > REPLY_LIMIT_MS) {
+          this.pending = null;
+          this.message = "Gitstave has not answered yet; Git may still be running. Look at the file again before the next write.";
+          this.reread(cx, { full: true });
+          cx.notify();
+        }
+        return;
+      } else if (reply?.id === pending.id) {
         setShared(key, null);
         this.pending = null;
         this.message = reply.ok ? null : reply.message || "The write was refused.";
@@ -147,7 +166,12 @@ export class MergeTool {
           return;
         }
         this.reread(cx, { full: true });
-      } else if (Date.now() - pending.at > REPLY_LIMIT_MS) {
+      } else if (pending.received) {
+        // The workspace took the command and then cleared its reply key.
+        this.pending = null;
+        this.message = "The conflict workspace moved on. Open the merge tool again.";
+        this.reread(cx, { full: true });
+      } else if (Date.now() - pending.at > RECEIPT_LIMIT_MS) {
         this.pending = null;
         this.message = "Gitstave did not answer. Is its conflict workspace still open?";
         this.reread(cx, { full: true });
@@ -284,6 +308,7 @@ export class MergeTool {
 
   close() {
     this.closed = true;
+    if (this.spec) clearMergeKeys(this.spec.owner);
     closeOverlay(props()?.overlay);
   }
 

@@ -58,7 +58,7 @@ function findText(node, prefix) {
 }
 
 // The v_flex carrying the files list's mouse-down, and the virtual list
-// itself — the shape the existing pagination tests click through.
+// itself - the shape the existing pagination tests click through.
 function filesList(client, host) {
   const view = client.body(client.colors, "monospace", host.cx);
   const find = (node) => {
@@ -93,6 +93,17 @@ const row = (key, path, extra = {}) => ({
 const unstaged = (path, extra = {}) => row(`unstaged:${path}`, path, extra);
 
 // ---- Shift-arrow ranges ----------------------------------------------------
+
+test("Changes lists files case-insensitively, code units breaking ties", async () => {
+  const files = ["c.txt", "B.txt", "a.txt"].map((name) => unstaged(name));
+  const { client, host } = newClient({ changeGroups: { unstaged: files } });
+  try {
+    assert.equal(await host.settle(), true);
+    assert.deepEqual(client.changes.groups.unstaged.map((e) => e.path), ["a.txt", "B.txt", "c.txt"]);
+  } finally {
+    host.shutdown();
+  }
+});
 
 test("Shift with the arrows extends the selection from a fixed anchor", async () => {
   const files = ["a.txt", "b.txt", "c.txt"].map((name) => unstaged(name));
@@ -351,6 +362,48 @@ test("the discard confirmation captures the working copies and writes with them"
   }
 });
 
+test("a line discard confirmed after the open diff moved reports it and writes nothing", async () => {
+  const { client, host } = newClient({ changeGroups: { unstaged: [unstaged("a.txt"), unstaged("b.txt")] } });
+  const applied = [];
+  client.applyDiffLines = (...args) => applied.push(args);
+  try {
+    assert.equal(await host.settle(), true);
+    client.discardAsk = { key: "unstaged:a.txt", path: "a.txt", lines: [1], patch: "patch" };
+    client.changes = { ...client.changes, diff: { key: "unstaged:b.txt", text: "other" } };
+    client.confirmDiscard(host.cx);
+    assert.deepEqual(applied, []);
+    assert.equal(client.discardAsk, null);
+    assert.equal(client.lastMessage, "The diff changed; try again.");
+    // The same diff still open goes through.
+    client.discardAsk = { key: "unstaged:b.txt", path: "b.txt", lines: [1], patch: "patch" };
+    client.confirmDiscard(host.cx);
+    assert.equal(applied.length, 1);
+  } finally {
+    host.shutdown();
+  }
+});
+
+test("Reveal on Windows opens at most five folders and says how many it left", async () => {
+  const { host, bench } = newClient({ bench: { platform: "windows" } });
+  const { revealPaths } = await import(pathToFileURL(path.join(MOD_ROOT, "ui", "outside.js")).href);
+  const opened = [];
+  bench.exec = (command, args) => {
+    if (command === "powershell.exe") opened.push(args.at(-1));
+    return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+  };
+  try {
+    const paths = Array.from({ length: 7 }, (_, i) => `dir${i}/file.txt`);
+    const message = await revealPaths("D:/fixture/repo", paths);
+    assert.equal(opened.length, 5);
+    assert.match(message, /Opened 5 folders; 2 more were not opened/);
+    opened.length = 0;
+    assert.equal(await revealPaths("D:/fixture/repo", paths.slice(0, 5)), null);
+    assert.equal(opened.length, 5);
+  } finally {
+    host.shutdown();
+  }
+});
+
 // ---- the search filter -----------------------------------------------------
 
 test("the search filter narrows all three groups, matches folders and rename old paths, and keeps the selection", async () => {
@@ -497,7 +550,7 @@ test("Amend mode is one-shot, allows an empty index, and stays off in an unborn 
     const commit = findById(client.render(host.cx), "gcc-commit");
     assert.deepEqual(commit._children, ["Amend commit"]);
 
-    // A successful commit — plain or amend — resets the mode.
+    // A successful commit - plain or amend - resets the mode.
     client.commitSubject.set_value("amended message");
     client.commit(host.cx);
     assert.equal(await host.settle(), true);
@@ -607,7 +660,13 @@ test("the Stashes tab reads the stack, previews the selection, and applies into 
     // Apply runs against the selected worktree and refreshes Changes.
     const before = backend.changesCalls;
     client.applySelectedStash(host.cx);
+    // Apply is a write like any other: it raises `writing` and joins the
+    // worktree's queue, so a commit clicked meanwhile waits behind it.
+    assert.equal(client.writing, true);
+    assert.equal(client.writeQueues.has(client.repo.root), true);
     assert.equal(await host.settle({ quietMs: 200 }), true);
+    assert.equal(client.writing, false);
+    assert.equal(client.pendingWrites, 0);
     assert.ok(log.some((line) => line.includes("stash apply") && line.includes(STASH_B)));
     assert.ok(backend.changesCalls > before);
     assert.match(client.lastMessage, /Applied the stash/);
@@ -652,7 +711,9 @@ test("drop confirms against the reviewed stack and a stale rejection refreshes t
     };
     client.openDropStashAsk(reviewed, host.cx);
     client.confirmDropStash(host.cx);
+    assert.equal(client.writing, true);
     assert.equal(await host.settle({ quietMs: 200 }), true);
+    assert.equal(client.writing, false);
     assert.equal(client.stashActionBusy, null);
     assert.match(client.lastMessage, /stack changed/);
     // The refreshed list keeps the reviewed entry by its object id.

@@ -13,6 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { gitStubSource } from "./stubs/git-stub.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const modDir = dirname(here);
@@ -25,35 +26,7 @@ cpSync(join(modDir, "changes.js"), join(harness, "changes.js"));
 cpSync(join(modDir, "undo-record.js"), join(harness, "undo-record.js"));
 cpSync(join(modDir, "stashes.js"), join(harness, "stashes.js"));
 globalThis.__gcAppHome = harness;
-writeFileSync(join(harness, "git.js"), `
-import { execFile } from "node:child_process";
-export const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
-export const HOOK_TIMEOUT_MS = 600_000;
-export function gitError(result, fallback = "git failed") {
-  const lines = (result?.stderr || result?.stdout || "").split(/\\r?\\n/)
-    .map((line) => line.trimEnd()).filter((line) => line && !line.startsWith("hint:"));
-  return lines.slice(-6).join("\\n") || fallback + " (exit " + (result?.code ?? "?") + ")";
-}
-export function git(cwd, args) {
-  return new Promise((resolve, reject) => {
-    execFile("git", args, { cwd, encoding: "utf8", maxBuffer: 128 * 1024 * 1024, windowsHide: true },
-      (error, stdout, stderr) => {
-        if (error && (error.code === "ENOENT" || error.code === "EACCES")) return reject(error);
-        const code = error ? (typeof error.code === "number" ? error.code : 1) : 0;
-        resolve({ code, stdout: stdout ?? "", stderr: stderr ?? "" });
-      });
-  });
-}
-export function run(command, args, options = {}) {
-  return new Promise((resolve) => {
-    execFile(command, args, { ...options, encoding: "utf8", maxBuffer: 32 * 1024 * 1024, windowsHide: true },
-      (error, stdout, stderr) => {
-        const code = error ? (typeof error.code === "number" ? error.code : 1) : 0;
-        resolve({ code, stdout: stdout ?? "", stderr: stderr ?? "" });
-      });
-  });
-}
-`);
+writeFileSync(join(harness, "git.js"), gitStubSource(modDir));
 
 const { readChanges } = await import(pathToFileURL(join(harness, "changes.js")).href);
 const { listStashes, createStash, applyStash, dropStash, stashFiles, stashFileDiff } =

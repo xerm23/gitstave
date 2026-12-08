@@ -13,6 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { gitStubSource } from "./stubs/git-stub.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const modDir = dirname(here);
@@ -27,22 +28,7 @@ cpSync(join(modDir, "undo-record.js"), join(harness, "undo-record.js"));
 globalThis.__gcAppHome = harness;
 // A git.js that counts the processes the module starts.
 globalThis.__gitCalls = [];
-writeFileSync(join(harness, "git.js"), `
-import { execFile } from "node:child_process";
-export const HOOK_TIMEOUT_MS = 600_000;
-export function git(cwd, args) {
-  globalThis.__gitCalls.push(args);
-  return new Promise((resolve, reject) => {
-    execFile("git", args, { cwd, encoding: "utf8", maxBuffer: 128 * 1024 * 1024, windowsHide: true },
-      (error, stdout, stderr) => {
-        if (error && (error.code === "ENOENT" || error.code === "EACCES")) return reject(error);
-        const code = error ? (typeof error.code === "number" ? error.code : 1) : 0;
-        resolve({ code, stdout: stdout ?? "", stderr: stderr ?? "" });
-      });
-  });
-}
-export function run() { throw new Error("unused"); }
-`);
+writeFileSync(join(harness, "git.js"), gitStubSource(modDir, { record: true, run: false }));
 const { readChanges, writeChanges, detectOperation } = await import(pathToFileURL(join(harness, "changes.js")).href);
 
 const fixtures = mkdtempSync(join(tmpdir(), "gc-token-fixtures-"));
@@ -299,7 +285,7 @@ test("HEAD moved with the same index, and different indexes with the same paths"
 
 test("unusual paths", async () => {
   const dir = newRepo("paths");
-  const names = ["sp ace.txt", process.platform === "win32" ? "q'uote.txt" : "q\"uote.txt", "ünïcödé ☃.txt", "-dash.txt", "dir with space/in side.txt"];
+  const names = ["sp ace.txt", process.platform === "win32" ? "q'uote.txt" : "q\"uote.txt", "\u00FCn\u00EFc\u00F6d\u00E9 \u2603.txt", "-dash.txt", "dir with space/in side.txt"];
   // Windows refuses these in a path even through the index.
   if (process.platform !== "win32") names.push("new\nline.txt", "tab\tname.txt", "back\\slash.txt");
   const steps = names.map((name, i) => [`stage ${JSON.stringify(name)}`, () => indexInfo(dir, [["100644", blob(dir, `content ${i}\n`), "0", name]]), "changed"]);
@@ -561,7 +547,7 @@ test("a rebase --rebase-merges stop inside a merge is a rebase, not a merge", as
   write(dir, "g.txt", "feature\n");
   run(dir, "commit", "-qam", "feature");
   // That merge conflicts on l3 as well; take side's side so the merge commit
-  // exists — what matters below is the merge the rebase replays.
+  // exists - what matters below is the merge the rebase replays.
   tryRun(dir, "merge", "--no-edit", "side");
   write(dir, "f.txt", "l1 base\nl2 base\nl3 side\n");
   run(dir, "add", "-A");
@@ -588,6 +574,52 @@ test("a Git directory given relative to the root is read from the root", async (
   assert.equal((await detectOperation({ root: dir, gitDir: ".git" }))?.name, "merge");
 });
 
+test("a reftable repository's CHERRY_PICK_HEAD and REVERT_HEAD are resolved through Git, not files", async () => {
+  const dir = newRepo("reftable");
+  const gitDir = repoOf(dir).gitDir;
+  const head = run(dir, "rev-parse", "HEAD").trim();
+  // Git 2.42 cannot create a reftable repository: the refs stay files, and
+  // the file reads are told they are missing, as under reftable.
+  globalThis.__gcReadMissing = (path) => /(CHERRY_PICK|REVERT)_HEAD$/.test(path);
+  try {
+    for (const name of ["CHERRY_PICK_HEAD", "REVERT_HEAD"]) {
+      write(gitDir, name, head + "\n");
+      assert.equal(await detectOperation({ root: dir, gitDir }), null, `${name}: the files backend reads files only`);
+      write(join(gitDir, "reftable"), "tables.list", "");
+      const op = await detectOperation({ root: dir, gitDir });
+      assert.equal(op?.name, name === "REVERT_HEAD" ? "revert" : "cherry-pick", name);
+      assert.equal(op.target, head);
+      rmSync(join(gitDir, "reftable"), { recursive: true });
+      rmSync(join(gitDir, name));
+    }
+  } finally { globalThis.__gcReadMissing = null; }
+});
+
+test("a reftable repository's ORIG_HEAD for am is resolved through Git when the file is missing", async () => {
+  const dir = newRepo("reftable-am");
+  const gitDir = repoOf(dir).gitDir;
+  const head = run(dir, "rev-parse", "HEAD").trim();
+  // ORIG_HEAD stays a file under Git 2.42; the read is told it is missing.
+  write(gitDir, "ORIG_HEAD", head + "\n");
+  write(join(gitDir, "rebase-apply"), "next", "1\n");
+  write(join(gitDir, "rebase-apply"), "last", "2\n");
+  write(join(gitDir, "rebase-apply"), "applying", "");
+  globalThis.__gcReadMissing = (path) => /ORIG_HEAD$/.test(path);
+  try {
+    let op = await detectOperation({ root: dir, gitDir });
+    assert.equal(op?.name, "am");
+    assert.equal(op.startHead, null, "the files backend reads the file only");
+    write(join(gitDir, "reftable"), "tables.list", "");
+    op = await detectOperation({ root: dir, gitDir });
+    assert.equal(op?.name, "am");
+    assert.equal(op.startHead, head);
+  } finally {
+    globalThis.__gcReadMissing = null;
+    rmSync(join(gitDir, "reftable"), { recursive: true, force: true });
+    rmSync(join(gitDir, "rebase-apply"), { recursive: true, force: true });
+  }
+});
+
 test("a Git directory is accepted in forward-slash, backslash and relative forms", async () => {
   const dir = newRepo("forms");
   const gitDir = repoOf(dir).gitDir;
@@ -602,7 +634,7 @@ test("a Git directory is accepted in forward-slash, backslash and relative forms
     globalThis.__gcReadFail = null;
     assert.equal(op?.name, "merge", form);
     // an absolute form is never joined to the root
-    assert.ok(seen.length === 6 && seen.every((p) => p.startsWith(form)), form);
+    assert.ok(seen.length === 7 && seen.every((p) => p.startsWith(form)), form);
   }
 });
 

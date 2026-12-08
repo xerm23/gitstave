@@ -84,7 +84,7 @@ export class Reflog {
     cx.notify();
     cx.spawn(async (cx) => {
       const result = await writeUndo(repo, ask.record,
-        () => this.ask === ask && app.canWriteWorktree(ask.gen, ask.root));
+        () => this.ask === ask && app.canWriteWorktree(ask.gen, ask.root), { skipRemote: Boolean(ask.unverified) });
       app.pendingWrites = Math.max(0, app.pendingWrites - 1);
       app.writing = app.pendingWrites > 0;
       if (this.ask !== ask || !app.current(ask.gen, ask.root)) return;
@@ -96,6 +96,9 @@ export class Reflog {
         if (ask.record.kind === "stash" && !app.stashes.loaded && app.view !== "stashes") app.refreshStashes(cx, { quiet: true });
         app.refreshAll(cx);
         if (app.view === "reflog") this.load(cx, this.state.ref);
+      } else if (result.code === "unverified" && !ask.unverified) {
+        // A remote could not be reached: the same dialog asks to undo anyway.
+        ask.unverified = result.message;
       } else {
         ask.error = result.message;
       }

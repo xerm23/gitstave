@@ -4,7 +4,7 @@ import { chmodSync, existsSync, readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
 import "./app-home.mjs";
-import { readChanges, writeChanges, writeCommitAction, writeOperation } from "../changes.js";
+import { enqueueGit, gitQueueKey, readChanges, writeChanges, writeCommitAction, writeOperation } from "../changes.js";
 import { resolveRepo } from "../git.js";
 import { readRemotes, writeRemote } from "../remote.js";
 import { dropStash, listStashes } from "../stashes.js";
@@ -304,15 +304,59 @@ for (const tag of [false, true]) {
   });
 }
 
-test("Undo refuses when a configured remote cannot be checked", async () => {
-  const { root, repo } = await fixture();
+test("Undo asks before skipping a remote it cannot reach, and checks it outside the queues", async () => {
+  const { root, base, repo } = await fixture();
   const unavailable = join(temp(), "missing");
   sh(root, ["remote", "add", "origin", unavailable]);
   write(root, "file", "new\n");
   sh(root, ["add", "file"]);
   const tip = await gitstaveCommit(repo);
-  assert.equal((await writeUndo(repo, last(repo, "commit"))).code, "remote");
+  // The worktree queue is held while Undo starts: the remote lookup still
+  // answers, because it runs before Undo takes the queue.
+  let release;
+  const held = enqueueGit(gitQueueKey(repo), () => new Promise((resolve) => { release = resolve; }));
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error("Undo waited for the held queue: the remote lookup ran inside it.")), 20000);
+  });
+  let result;
+  try {
+    result = await Promise.race([writeUndo(repo, last(repo, "commit")), timeout]);
+  } finally {
+    clearTimeout(timer);
+    release();
+    await held;
+  }
+  assert.equal(result.code, "unverified");
+  assert.match(result.message, /Could not reach origin to check whether these commits are published\. Undo anyway\?/);
   assert.equal(head(root), tip);
+  const skipped = await writeUndo(repo, last(repo, "commit"), () => true, { skipRemote: true });
+  assert.equal(skipped.code, "ok", skipped.message);
+  assert.equal(head(root), base);
+});
+
+test("Undo keeps the tips of reachable remotes and names every unreachable one", async () => {
+  const { root, repo } = await fixture();
+  const reachable = temp();
+  sh(reachable, ["init", "--bare", "-b", "main"]);
+  sh(root, ["remote", "add", "good", reachable]);
+  sh(root, ["remote", "add", "gone", join(temp(), "missing")]);
+  sh(root, ["remote", "add", "lost", join(temp(), "missing")]);
+  write(root, "file", "published\n");
+  sh(root, ["add", "file"]);
+  const tip = await gitstaveCommit(repo);
+  // Pushed by URL, so no remote-tracking ref knows about it.
+  sh(root, ["push", reachable, "HEAD:refs/heads/main"]);
+  const asked = await writeUndo(repo, last(repo, "commit"));
+  assert.equal(asked.code, "published", asked.message);
+  const skipped = await writeUndo(repo, last(repo, "commit"), () => true, { skipRemote: true });
+  assert.equal(skipped.code, "published", skipped.message);
+  assert.equal(head(root), tip);
+
+  sh(root, ["remote", "remove", "good"]);
+  const named = await writeUndo(repo, last(repo, "commit"));
+  assert.equal(named.code, "unverified");
+  assert.match(named.message, /Could not reach gone and lost to check/);
 });
 
 test("Undo a pull rebase and keep the pulled commits on the remote", async () => {

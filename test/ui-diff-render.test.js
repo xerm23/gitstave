@@ -248,6 +248,53 @@ test("Changes diff controls re-read context and immediately block line writes wh
   }
 });
 
+function hasText(node, text) {
+  if (node?._children?.some((child) => typeof child === "string" && child.includes(text))) return true;
+  return (node?._children ?? []).some((child) => typeof child === "object" && hasText(child, text));
+}
+
+test("a diff that is not UTF-8 hides the line pills and says why", async () => {
+  const entry = { path: "l.txt", key: "unstaged:l.txt", code: "M" };
+  const text = PATCH.replaceAll("p.txt", "l.txt").replace("+TWO", "+caf\uFFFD");
+  const { client, host, backend } = newClient({ changeGroups: { unstaged: [entry] }, diffText: text });
+  try {
+    assert.equal(await host.settle(), true);
+    client.setView("changes", host.cx);
+    client.validated = true;
+    client.openChangeDiffByKey(host.cx, entry.key);
+    assert.equal(await host.settle(), true);
+    assert.equal(client.changes.diff.lossy, true);
+    client.diffHover = { start: 0, end: 3 };
+    assert.deepEqual(client.diffButtons(entry).map((button) => button.kind), []);
+    const body = client.body(client.colors, "mono", host.cx);
+    assert.equal(findNode(body, "gcc-diff-stage"), null);
+    assert.ok(hasText(body, "not valid UTF-8"));
+    client.diffSelect = { start: 2, end: 3 };
+    client.diffAction(host.cx, "stage");
+    assert.equal(await host.settle(), true);
+    assert.deepEqual(backend.lineWrites ?? [], []);
+    assert.match(client.lastMessage, /not valid UTF-8/);
+  } finally {
+    host.shutdown();
+  }
+});
+
+test("a pair that differs only in its line ending draws a note", async () => {
+  const entry = { path: "c.txt", key: "unstaged:c.txt", code: "M" };
+  const text = PATCH.replaceAll("p.txt", "c.txt").replace("-two\n+TWO", "-two\n+two\r");
+  const { client, host } = newClient({ changeGroups: { unstaged: [entry] }, diffText: text });
+  try {
+    assert.equal(await host.settle(), true);
+    client.setView("changes", host.cx);
+    client.openChangeDiffByKey(host.cx, entry.key);
+    assert.equal(await host.settle(), true);
+    assert.equal(client.changes.diff.rows[3].eol, "CRLF");
+    assert.ok(hasText(client.body(client.colors, "mono", host.cx), "line ending CRLF"));
+  } finally {
+    host.shutdown();
+  }
+});
+
 test("Changes diff finds changed lines, copies selected text and draws edits together in side view", async () => {
   const { client, host, bench } = await openedClient();
   try {

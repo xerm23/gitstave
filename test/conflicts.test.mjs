@@ -15,7 +15,7 @@ const { resolveRepo } = await import("../git.js");
 after(cleanup);
 
 const output = (dir, ...args) => runGit(dir, args);
-const path = "é space [literal].txt";
+const path = "\u00E9 space [literal].txt";
 const zero = "0".repeat(40);
 async function fixture(stages, text = null, mode = "100644", filePath = path) {
   const dir = initRepo(temp("gitstave-conflicts-"));
@@ -108,6 +108,16 @@ test("Mark resolved asks about markers and the confirmation expires if the worki
   assert.equal((await writeConflict(repo, changes.review, path, "mark", { confirmed: warn.digest })).code, "stale");
   const again = await writeConflict(repo, changes.review, path, "mark");
   assert.equal((await writeConflict(repo, changes.review, path, "mark", { confirmed: again.digest })).code, "ok");
+});
+
+test("Mark resolved takes setext underlines and doctest lines for content, not markers", async () => {
+  for (const text of ["Title\n=====\n\nOther\n=======\n", "Run:\n>>> f()\n3\n>>>> quoted\n"]) {
+    const { repo, changes } = await fixture([1, 2, 3], text);
+    const result = await writeConflict(repo, changes.review, path, "mark");
+    assert.equal(result.code, "ok", `${JSON.stringify(text)}: ${result.message}`);
+  }
+  const { repo, changes } = await fixture([1, 2, 3], "x\n>>>>>>> B\n");
+  assert.equal((await writeConflict(repo, changes.review, path, "mark")).code, "markers");
 });
 
 test("block patch preserves CRLF and an incomplete last line, keeps the index unmerged and rejects stale text", async () => {

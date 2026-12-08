@@ -71,7 +71,10 @@
 // bigger side (it then reads as binary and the numstat-then-patch path runs).
 // opts.ignoreWhitespace passes -w and opts.context passes -U<n> (default 3);
 // both are echoed on the diff as { whitespace, context } so the caller knows
-// which text was shown.
+// which text was shown. The format is pinned whatever the person's config
+// (DIFF_CONFIG and DIFF_SAFE in git.js): a/ and b/ prefixes, no color, no
+// external diff or textconv, diff.suppressBlankEmpty off. writeDiffLines's
+// patch path check relies on it.
 //   {
 //     key, side, path, origPath,
 //     kind: "text" | "binary" | "oversized" | "empty",
@@ -96,8 +99,8 @@
 //   message, and always refreshes status so hooks or another terminal's edits
 //   are visible. `unknown` is the host rejecting the command (a timeout while a
 //   hook runs): the action may have completed behind it, so the fresh
-//   repository state decides between "ok" and "unknown" — never a plain
-//   failure — and the message says Git may still be running; no caller retries
+//   repository state decides between "ok" and "unknown" - never a plain
+//   failure - and the message says Git may still be running; no caller retries
 //   it by itself.
 //   Commits and amends require the reviewed branch, including at the same HEAD.
 //   writeOperation takes a fresh Review, checks the operation and its step,
@@ -121,7 +124,9 @@
 //   when they moved. With plan.shas (an ordered array of full ids) a
 //   cherry-pick or a revert takes every commit in one git command, in the
 //   order given: the caller passes cherry-picks oldest first and reverts
-//   newest first, and a list holding a merge is refused as invalid.
+//   newest first, and a list holding a merge is refused as invalid. A merge
+//   of the reviewed OID passes the message Git would write for the ref it
+//   came from (mergeMessage), not "Merge commit '<oid>'".
 // - Commit, amend, merge, reset and rebase journal the before and after refs
 //   for ref-only Undo. Merge and rebase can keep a pending record across
 //   Continue or Skip when Gitstave started the operation.
@@ -129,6 +134,11 @@
 //   displayed diff, through `git apply` with a patch rebuilt to carry only
 //   those rows. It rides the same queue and the same review token, and refuses
 //   unless the file's diff at the displayed context still matches that text.
+//   It refuses as "unsupported" when that text holds U+FFFD (the file is not
+//   valid UTF-8, so the rebuilt patch could not carry its bytes; a file that
+//   really holds U+FFFD is refused too), and as "stale"
+//   when the patch header does not name the entry's path with a/ and b/.
+//   Line endings are kept as Git printed them, so CRLF blobs apply.
 // - writeRestoreFile restores one file's working copy from a commit
 //   (`git restore --worktree --source=<sha>`), on the same queue with the
 //   same review token. It rechecks inside the queue that the commit still
@@ -169,15 +179,15 @@
 //   with `git restore --worktree`, leaving the staged side alone, and deletes
 //   selected untracked rows with `git clean`. opts.expected carries the
 //   working-copy content digests captured when the person confirmed; a file
-//   that changed since — even in a way that keeps its status letter — makes
+//   that changed since - even in a way that keeps its status letter - makes
 //   the whole write stale.
 // - Ignore (action "ignore") appends one anchored, escaped literal rule per
 //   untracked path to the worktree's root .gitignore, preserving the file's
 //   bytes and line endings, skipping paths already ignored, and reporting
 //   paths a nested ignore file keeps visible after the write.
-import { git, HOOK_TIMEOUT_MS } from "./git.js";
+import { git, HOOK_TIMEOUT_MS, DIFF_CONFIG, DIFF_SAFE, READ as GIT_READ, WRITE as GIT_WRITE } from "./git.js";
 import { recordHeadUndo, recordOperationUndo } from "./undo-record.js";
-import { appHome, readTextFile } from "herdr";
+import { appHome, readTextFile, window } from "herdr";
 // Hunk patches and large Commit all path lists reach Git as files since
 // Herdr's exec takes no stdin. The host grants one write root for them,
 // the mod's `.patches` directory (`capabilities.fs.write` in gpui-shell.json).
@@ -199,9 +209,133 @@ export { PATCH_DIR };
 export const MAX_DIFF_LINES = 4000;
 export const MAX_DIFF_BYTES = 512 * 1024;
 
-const READ = ["--no-optional-locks", "--no-pager", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
+// git.js's flags, so they cannot drift; WRITE there gives the reason per flag
+// (index writes keep fsmonitor).
+const READ = ["--no-pager", ...GIT_READ];
+const WRITE = ["--no-pager", ...GIT_WRITE];
 const LITERAL = "--literal-pathspecs";
 const NULL_DEVICE = "/dev/null";
+
+// Gitstave merges the reviewed OID, so Git alone would write "Merge commit
+// '<oid>'". mergeMessage gives the subject Git writes when the same merge
+// names the ref: "Merge branch 'x'" for refs/heads/x, "Merge remote-tracking
+// branch 'origin/x'" for refs/remotes/origin/x, and null for anything else
+// (Git's default then applies). Like fmt-merge-msg, " into <branch>" follows
+// unless the current branch matches a merge.suppressDest pattern (an empty
+// value clears the list); with none configured Git suppresses main and
+// master. Patterns follow Git's wildmatch with WM_PATHNAME, as fmt-merge-msg
+// uses them: * and ? never match "/", ** matches across "/" only as a whole
+// path component ("**/", "/**/", "/**"), [...] classes take ranges, "!" or "^"
+// negation and [:name:] sets, and a backslash quotes the next character.
+const CLASS_SETS = {
+  alnum: /[A-Za-z0-9]/, alpha: /[A-Za-z]/, blank: /[ \t]/, cntrl: /[\x00-\x1f\x7f]/, digit: /[0-9]/,
+  graph: /[!-~]/, lower: /[a-z]/, print: /[ -~]/, punct: /[!-\/:-@[-`{-~]/,
+  space: /[ \t\n\r\f\v]/, upper: /[A-Z]/, xdigit: /[0-9A-Fa-f]/,
+};
+// One [...] at pattern[p] (just past "["): { end, matches } or null when the
+// class is malformed, which Git treats as no match.
+function wildClass(pattern, p, ch) {
+  let negate = false;
+  if (pattern[p] === "!" || pattern[p] === "^") { negate = true; p++; }
+  let matched = false;
+  let first = true;
+  let prev = null;
+  for (;;) {
+    if (p >= pattern.length) return null;
+    let c = pattern[p];
+    if (c === "]" && !first) break;
+    first = false;
+    if (c === "\\") {
+      if (++p >= pattern.length) return null;
+      c = pattern[p];
+      if (c === ch) matched = true;
+      prev = c;
+    } else if (c === "-" && prev !== null && p + 1 < pattern.length && pattern[p + 1] !== "]") {
+      let hi = pattern[++p];
+      if (hi === "\\") {
+        if (++p >= pattern.length) return null;
+        hi = pattern[p];
+      }
+      if (ch >= prev && ch <= hi) matched = true;
+      prev = null;
+    } else if (c === "[" && pattern[p + 1] === ":") {
+      const close = pattern.indexOf(":]", p + 2);
+      if (close < 0) return null;
+      const set = CLASS_SETS[pattern.slice(p + 2, close)];
+      if (!set) return null;
+      if (set.test(ch)) matched = true;
+      p = close + 1;
+      prev = null;
+    } else {
+      if (c === ch) matched = true;
+      prev = c;
+    }
+    p++;
+  }
+  return { end: p + 1, matches: ch !== "/" && matched !== negate };
+}
+function wildMatch(pattern, text, p = 0, t = 0) {
+  while (p < pattern.length) {
+    const c = pattern[p];
+    if (c === "*") {
+      const double = pattern[p + 1] === "*";
+      let next = p + 1;
+      while (pattern[next] === "*") next++;
+      const whole = double && (p === 0 || pattern[p - 1] === "/")
+        && (next === pattern.length || pattern[next] === "/");
+      if (whole) {
+        if (next === pattern.length) return true;
+        // "**/" also matches no directory at all.
+        for (let i = t; i <= text.length; i++) {
+          if ((i === t || text[i - 1] === "/") && wildMatch(pattern, text, next + 1, i)) return true;
+        }
+        return false;
+      }
+      for (let i = t; i <= text.length; i++) {
+        if (wildMatch(pattern, text, next, i)) return true;
+        if (text[i] === "/") break;
+      }
+      return false;
+    }
+    if (t >= text.length) return false;
+    if (c === "?") {
+      if (text[t] === "/") return false;
+      p++;
+    } else if (c === "[") {
+      const result = wildClass(pattern, p + 1, text[t]);
+      if (!result?.matches) return false;
+      p = result.end;
+    } else {
+      let literal = c;
+      if (c === "\\") {
+        if (p + 1 >= pattern.length) return false;
+        literal = pattern[++p];
+      }
+      if (literal !== text[t]) return false;
+      p++;
+    }
+    t++;
+  }
+  return t === text.length;
+}
+const globMatch = (pattern, name) => wildMatch(pattern, name);
+export async function mergeMessage(root, ref, branch) {
+  const name = /^refs\/heads\/(.+)$/.exec(ref ?? "")?.[1];
+  const remote = /^refs\/remotes\/(.+)$/.exec(ref ?? "")?.[1];
+  if (!name && !remote) return null;
+  const subject = name ? `Merge branch '${name}'` : `Merge remote-tracking branch '${remote}'`;
+  if (!branch) return subject;
+  const config = await git(root, [...READ, "config", "--get-all", "merge.suppressDest"]);
+  let patterns = ["main", "master"];
+  if (config.code === 0) {
+    patterns = [];
+    for (const value of config.stdout.split(/\r?\n/).slice(0, -1)) {
+      if (value) patterns.push(value);
+      else patterns = [];
+    }
+  }
+  return patterns.some((pattern) => globMatch(pattern, branch)) ? subject : `${subject} into ${branch}`;
+}
 const STATUS_ARGS = [...READ, LITERAL, "status", "--porcelain=v2", "-z", "--branch", "--ahead-behind", "--untracked-files=all"];
 const STATUS_NAMES = {
   A: "added", M: "modified", D: "deleted", R: "renamed", C: "copied",
@@ -473,17 +607,17 @@ function stagedFingerprint(head, records) {
 
 // ---- partial writes ----------------------------------------------------------
 
-// Rebuilds a unified patch that carries only the picked change rows — the "+"
+// Rebuilds a unified patch that carries only the picked change rows - the "+"
 // and "-" lines the person chose, by their row index in the same order
 // ui/diff-rows.js parseDiffRows numbers them: one row per line from the first
 // "@@", hunk headers included. Unpicked rows survive as context on the side
 // the apply target already matches and vanish on the other side:
 //
-//   contextSide "old" — staging. The patch applies forward to the index with
+//   contextSide "old" - staging. The patch applies forward to the index with
 //     `git apply --cached`, and the index is the patch's old side: an unpicked
 //     "-" line stays (as context), an unpicked "+" line drops, so the index
 //     gains exactly the picked changes.
-//   contextSide "new" — unstaging and discarding. The patch applies in
+//   contextSide "new" - unstaging and discarding. The patch applies in
 //     reverse, and the target (the index for --cached --reverse, the working
 //     tree for --reverse) is the patch's new side: an unpicked "+" line stays,
 //     an unpicked "-" line drops, so reversing removes exactly the picked
@@ -494,7 +628,10 @@ function stagedFingerprint(head, records) {
 // and exported so the mapping itself can be tested without a repository.
 export function filterPatch(text, picked, contextSide) {
   const pick = new Set(Array.isArray(picked) ? picked.filter((n) => Number.isInteger(n) && n >= 0) : []);
-  const lines = String(text ?? "").replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n");
+  // Split on LF only: a CR before it belongs to the line (a blob stored with
+  // CRLF), and dropping it would make the patch miss that blob. parseDiffRows
+  // hides the CR for display without adding a row, so indexes still align.
+  const lines = String(text ?? "").replace(/\n$/, "").split("\n");
   const first = lines.findIndex((line) => line.startsWith("@@"));
   if (first < 0) return "";
   // The file header (diff --git, index, rename from/to, --- and +++) is kept
@@ -503,7 +640,7 @@ export function filterPatch(text, picked, contextSide) {
   let i = first, row = 0;
   const unpickedKeep = contextSide === "new" ? "+" : "-";
   while (i < lines.length) {
-    const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/.exec(lines[i]);
+    const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@([^\n]*)$/.exec(lines[i]);
     if (!match) { i++; row++; continue; }
     const oldStart = Number(match[1]);
     const newStart = Number(match[3]);
@@ -587,6 +724,37 @@ export function filterPatch(text, picked, contextSide) {
   return out.length > lines.slice(0, first).length ? `${out.join("\n")}\n` : "";
 }
 
+export const NOT_UTF8_LINES = "This file is not valid UTF-8 or contains U+FFFD, so its lines cannot be staged or discarded one by one. Use the whole file instead.";
+
+// Whether a filtered patch names the file it is meant for: git apply strips
+// one leading component (-p1), so a header without the a/ and b/ prefixes
+// (diff.noprefix) would land on another path. The new side must read
+// b/<path>, or /dev/null with the old side a/<path>; the old side must be
+// a/<something> or /dev/null (a rename keeps its old name there). A name Git
+// quoted (tabs, quotes, newlines) is not decoded: the check is skipped for
+// that side rather than refusing a legitimate file. Null when it matches.
+export function patchPathProblem(patch, path) {
+  const head = String(patch ?? "").split("\n");
+  const end = head.findIndex((line) => line.startsWith("@@"));
+  const lines = end < 0 ? head : head.slice(0, end);
+  const name = (prefix) => {
+    const line = lines.find((l) => l.startsWith(prefix));
+    if (line === undefined) return undefined;
+    // Git ends a name holding a space with a tab, for patch(1).
+    return line.slice(prefix.length).replace(/\t$/, "");
+  };
+  const oldName = name("--- "), newName = name("+++ ");
+  const wrong = "The diff names another file than the one selected. Review it again.";
+  if (oldName === undefined || newName === undefined) return wrong;
+  const quoted = (n) => n.startsWith("\"");
+  if (!quoted(oldName) && oldName !== "/dev/null" && !oldName.startsWith("a/")) return wrong;
+  if (quoted(newName)) return null;
+  if (newName === "/dev/null") {
+    return quoted(oldName) || oldName === `a/${path}` ? null : wrong;
+  }
+  return newName === `b/${path}` ? null : wrong;
+}
+
 // ---- operations ------------------------------------------------------------
 
 // A state file in the worktree's own Git directory is present when it reads
@@ -608,7 +776,7 @@ function statePath(dir, root, rest) {
 // The sequencer's todo names the operation when its HEAD files are gone (V3):
 // a cherry-pick or revert whose conflicted step was committed by hand keeps
 // only sequencer/. The first command names it, and a todo that cannot be
-// read — or whose first command is neither pick nor revert — still counts as
+// read - or whose first command is neither pick nor revert - still counts as
 // present, like any other state file, under a name that blocks committing
 // without guessing which of the two it is. One readTextFile, no process.
 async function sequencerOperation(root, dir, pick, revert) {
@@ -643,11 +811,22 @@ export async function detectOperation(repo) {
   const root = rootOf(repo);
   const dir = gitDirOf(repo);
   const read = (path) => stateText(dir, root, path);
-  const [rebase, merge, pick, revert, apply, applying] = await Promise.all([
+  // MERGE_HEAD stays a file under every ref backend. CHERRY_PICK_HEAD and
+  // REVERT_HEAD are refs, which a reftable repository (Git 2.45+) keeps in
+  // `reftable/` instead. This runs on every Changes refresh, so the files are
+  // read as before with the reftable's `tables.list` beside them; only when
+  // that exists and neither file does are the two resolved with `rev-parse`,
+  // so the files backend pays no extra Git process and no extra round trip.
+  let [rebase, merge, pick, revert, apply, applying, reftable] = await Promise.all([
     read("rebase-merge/head-name"), read("MERGE_HEAD"),
     read("CHERRY_PICK_HEAD"), read("REVERT_HEAD"),
-    read("rebase-apply/next"), read("rebase-apply/applying"),
+    read("rebase-apply/next"), read("rebase-apply/applying"), read("reftable/tables.list"),
   ]);
+  if (reftable !== null && pick === null && revert === null) {
+    [pick, revert] = await Promise.all(["CHERRY_PICK_HEAD", "REVERT_HEAD"].map((name) =>
+      git(root, [...READ, "rev-parse", "--verify", "-q", name])
+        .then((res) => res.code === 0 ? res.stdout.trim() : null, () => "")));
+  }
   if (rebase !== null) {
     const [startHead, target, step, total, amend] = await Promise.all([
       read("rebase-merge/orig-head"), read("rebase-merge/onto"),
@@ -665,9 +844,14 @@ export async function detectOperation(repo) {
   if (merge !== null) return operation("merge", { target: merge });
   if (pick !== null || revert !== null) return sequencerOperation(root, dir, pick, revert);
   if (apply !== null) {
-    const [startHead, total, target] = await Promise.all([
+    let [startHead, total, target] = await Promise.all([
       read("ORIG_HEAD"), read("rebase-apply/last"), read("rebase-apply/original-commit"),
     ]);
+    // ORIG_HEAD is a ref too: a reftable repository keeps it in `reftable/`.
+    if (startHead === null && reftable !== null) {
+      startHead = await git(root, [...READ, "rev-parse", "--verify", "-q", "ORIG_HEAD"])
+        .then((res) => res.code === 0 ? res.stdout.trim() || null : null, () => null);
+    }
     return operation("am", { startHead, target, step: operationNumber(apply), total: operationNumber(total) });
   }
   return sequencerOperation(root, dir, null, null);
@@ -784,7 +968,7 @@ function parseNumstat(text) {
 }
 
 function diffBase(root, extra) {
-  return git(root, [...READ, LITERAL, "-c", "core.quotePath=false", "diff", ...extra]);
+  return git(root, [...READ, LITERAL, ...DIFF_CONFIG, "-c", "core.quotePath=false", "diff", ...DIFF_SAFE, ...extra]);
 }
 
 // The counts of a plain (not -z) numstat: one "added<TAB>removed<TAB>path" line
@@ -815,7 +999,7 @@ const SMALL_FILE = 1024 * 1024;
 // can contain the patch's first line, and only the counts are used.
 async function combinedDiff(root, args, expected) {
   const result = await git(root, [...READ, LITERAL, "-c", "core.quotePath=false", "-c", `core.bigFileThreshold=${SMALL_FILE}`,
-    "diff", "--numstat", "--patch", ...args]);
+    ...DIFF_CONFIG, "diff", ...DIFF_SAFE, "--numstat", "--patch", ...args]);
   if (!expected.includes(result.code)) return null;
   const out = result.stdout;
   if (!out) return { numstat: "", patch: "" };
@@ -1187,7 +1371,7 @@ export async function writeOperation(repo, reviewed, action, isCurrent) {
         return writeResult(action, "ok", "", changes);
       }
       return writeResult(action, "unknown",
-        `The ${action} result is unknown. Git may still be running — check the repository before trying again.`, changes);
+        `The ${action} result is unknown. Git may still be running; check the repository before trying again.`, changes);
     }
     const changes = await refresh(repo);
     if (!reset) await recordOperationUndo(repo, before, changes, action, result.code === 0);
@@ -1206,10 +1390,16 @@ export async function writeOperation(repo, reviewed, action, isCurrent) {
 }
 
 // Exported for stashes.js, whose writes carry paths from the same status
-// records and need the same shape check before they reach Git.
+// records and need the same shape check before they reach Git. A leading
+// drive letter ("C:...") only names an absolute path on Windows; on macOS
+// "a:b.txt" is a plain file name. Without a platform answer the rule stays on.
+function drivePaths() {
+  try { return window()?.platform !== "macos"; } catch { return true; }
+}
+
 export function validPath(path) {
   return typeof path === "string" && path.length > 0 && !path.includes("\0")
-    && !path.startsWith("/") && !/^[A-Za-z]:/.test(path)
+    && !path.startsWith("/") && !(/^[A-Za-z]:/.test(path) && drivePaths())
     && path.split("/").every(part => part && part !== "." && part !== ".." && part.toLowerCase() !== ".git");
 }
 
@@ -1307,8 +1497,13 @@ async function listFolders(repo, folders) {
  *  in a folder that cannot be listed as well. */
 async function worktreeLayout(repo, paths) {
   if (!paths.length) return [];
-  // A line break cannot be told apart in the listing, so refuse the check.
-  if (!paths.every((path) => validPath(path) && !path.includes("\n"))) throw new Error("Invalid working-copy path.");
+  if (!paths.every(validPath)) throw new Error("Invalid working-copy path.");
+  // A line break cannot be told apart in the listing, so refuse the check
+  // and name the file (only macOS can hold such a name).
+  const broken = paths.find((path) => path.includes("\n"));
+  if (broken !== undefined) {
+    throw new Error(`${JSON.stringify(broken)} has a line break in its name, so Gitstave cannot check it on disk. Use Git in a terminal for this file.`);
+  }
   const folders = new Set();
   for (const path of paths) {
     for (let slash = path.lastIndexOf("/"); slash > 0; slash = path.lastIndexOf("/", slash - 1)) {
@@ -1545,7 +1740,7 @@ export async function unsavedInTheWay(repo, rows) {
 /** The current content digest of each path's working-copy file, by path:
  *  a blob id, or null when the file is absent from disk. The discard
  *  confirmation captures these, and the write refuses as stale when they no
- *  longer match — catching same-status edits the review token cannot see. */
+ *  longer match - catching same-status edits the review token cannot see. */
 export async function worktreeState(repo, paths) {
   const root = rootOf(repo);
   const all = [...new Set(paths)];
@@ -1734,7 +1929,7 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
           switched = await git(root, ["switch", "--no-track", "-c", newBranch], { timeout: HOOK_TIMEOUT_MS });
         } catch {
           return writeResult(act, "unknown",
-            "The branch switch result is unknown. Git may still be running — check the repository before trying again.",
+            "The branch switch result is unknown. Git may still be running; check the repository before trying again.",
             await refresh(repo));
         }
         if (switched.code !== 0) return writeResult(act, "git-error", gitMessage(switched), await refresh(repo), switched.stderr);
@@ -1766,11 +1961,11 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
         }
         let staged;
         try {
-          staged = await gitWithPaths(root, [...READ, LITERAL, "add", "-A"], paths, current);
+          staged = await gitWithPaths(root, [...WRITE, LITERAL, "add", "-A"], paths, current);
         } catch (error) {
           if (error instanceof PathListError) return writeResult(act, "git-error", error.message, await refresh(repo));
           return writeResult(act, "unknown",
-            "The staging result is unknown. Git may still be running — check the repository before trying again.",
+            "The staging result is unknown. Git may still be running; check the repository before trying again.",
             await refresh(repo));
         }
         if (!staged) return writeResult(act, "cancelled", "The worktree is no longer the selected one.", before);
@@ -1802,7 +1997,7 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
         commit = await git(root, args,
           { timeout: HOOK_TIMEOUT_MS });
       } catch {
-        // The host rejected the command — a timeout while a hook still runs,
+        // The host rejected the command - a timeout while a hook still runs,
         // or the program could not start. The commit may have been made
         // anyway, and Git may still be running: the fresh repository decides
         // what is reported, never a plain failure, and with its own code so
@@ -1814,7 +2009,7 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
           return writeResult(act, "ok", amend ? "Amended HEAD." : "", changes);
         }
         return writeResult(act, "unknown",
-          "The commit result is unknown. Git may still be running — check the repository before trying again."
+          "The commit result is unknown. Git may still be running; check the repository before trying again."
             + (all && changes?.stagedCount ? stagedMessage : ""),
           changes);
       }
@@ -1889,7 +2084,7 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
         if (problem) return writeResult(act, "stale", problem, before);
         if (!current()) return writeResult(act, "cancelled", "The selected worktree changed.", before);
         try {
-          const restored = await gitWithPaths(root, [...READ, LITERAL, "restore", "--worktree"], paths, current);
+          const restored = await gitWithPaths(root, [...WRITE, LITERAL, "restore", "--worktree"], paths, current);
           if (!restored) return writeResult(act, "cancelled", "The selected worktree changed.", before);
           results.push(restored);
         } catch (error) {
@@ -1960,16 +2155,16 @@ export async function writeChanges(repo, reviewed, action, entries, message, isC
     if (act === "stage") {
       // -A also records deletions and picks up untracked files, but only
       // for the paths after --.
-      args = [...READ, LITERAL, "add", "-A"];
+      args = [...WRITE, LITERAL, "add", "-A"];
     } else if (before.head === null) {
       // Before the first commit there is no HEAD to reset to. Removing the
       // index entries leaves the working files exactly as they are; -f also
       // allows the working copy to differ from what was staged.
-      args = [...READ, LITERAL, "rm", "--cached", "-q", "-f"];
+      args = [...WRITE, LITERAL, "rm", "--cached", "-q", "-f"];
     } else {
       // Index only: reset never touches the working tree, and it also clears
       // unmerged entries and intent-to-add entries.
-      args = [...READ, LITERAL, "reset", "-q", "HEAD"];
+      args = [...WRITE, LITERAL, "reset", "-q", "HEAD"];
     }
 
     if (!current()) {
@@ -2169,7 +2364,10 @@ export async function writeCommitAction(repo, action, plan = {}, isCurrent) {
     else if (act === "tag") args = ["tag", "--no-sign", plan.name.trim(), sha];
     // An autostash of Git's own would skip the stash checks and can delete
     // ignored files.
-    else if (act === "merge") args = ["merge", "--no-edit", "--no-autostash", sha];
+    else if (act === "merge") {
+      const message = await mergeMessage(root, mergeRef, before.branch);
+      args = ["merge", "--no-edit", "--no-autostash", ...(message ? ["-m", message] : []), sha];
+    }
     else if (act === "reset") args = ["reset", `--${RESET_MODES.has(String(plan.mode)) ? plan.mode : "mixed"}`, sha];
     else if (act === "cherry-pick") {
       args = plan.mainline != null ? ["cherry-pick", "-m", String(plan.mainline), sha] : ["cherry-pick", sha];
@@ -2191,18 +2389,18 @@ export async function writeCommitAction(repo, action, plan = {}, isCurrent) {
     // timeout applies.
     let result;
     try {
-      result = await git(root, [...READ, ...args], { timeout: HOOK_TIMEOUT_MS });
+      result = await git(root, [...WRITE, ...args], { timeout: HOOK_TIMEOUT_MS });
     } catch {
-      // The host rejected the command — a timeout while a hook still runs.
+      // The host rejected the command - a timeout while a hook still runs.
       // The action may have completed behind it and Git may still be
       // running, so the fresh repository decides: what it proves happened is
-      // reported as done, everything else as "unknown" — never a failure, so
+      // reported as done, everything else as "unknown" - never a failure, so
       // no caller retries it by itself.
       const changes = await refresh(repo);
       const head = changes?.head ?? null;
       const moved = head !== (before.head ?? null);
       // For a merge, cherry-pick or revert, a moved HEAD with no conflicts
-      // left behind is the action concluded — even if its state files linger,
+      // left behind is the action concluded - even if its state files linger,
       // because the host cut Git mid-hook and it may still be running just
       // to clean them up. State without a moved HEAD (a stop on conflicts,
       // half of a reset) proves nothing, and a branch or tag
@@ -2213,7 +2411,7 @@ export async function writeCommitAction(repo, action, plan = {}, isCurrent) {
       if (act === "merge" || act === "reset") await recordHeadUndo(repo, act, before, changes, done);
       if (done) return writeResult(act, "ok", "", changes);
       return writeResult(act, "unknown",
-        `The ${act} result is unknown. Git may still be running — check the repository before trying again.`,
+        `The ${act} result is unknown. Git may still be running; check the repository before trying again.`,
         changes);
     }
     const changes = await refresh(repo);
@@ -2420,7 +2618,7 @@ export async function writeRestoreFile(repo, reviewed, sha, path, isCurrent, opt
     }
     let result;
     try {
-      result = await git(root, [...READ, LITERAL, "restore", "--worktree", `--source=${sha}`, "--", path], { timeout: HOOK_TIMEOUT_MS });
+      result = await git(root, [...WRITE, LITERAL, "restore", "--worktree", `--source=${sha}`, "--", path], { timeout: HOOK_TIMEOUT_MS });
     } catch {
       return writeResult(act, "unknown", "The restore result is unknown. Git may still be running.", await refresh(repo));
     }
@@ -2468,14 +2666,14 @@ async function writeIgnores(repo, act, before, keys, current) {
   }
 
   // check-ignore's -v -z machine format is only offered with --stdin, and the
-  // mod's exec cannot pipe one in; a constant shell alias funnels the path —
-  // a positional argument, never interpolated into the alias text — through
+  // mod's exec cannot pipe one in; a constant shell alias funnels the path -
+  // a positional argument, never interpolated into the alias text - through
   // printf as a NUL-terminated name and reads the four NUL-separated fields
   // back. The alias is fixed, so the path cannot widen it into other commands.
   const CHECK_IGNORE = 'alias.gitstave-check-ignore=!f() { '
     + 'printf \'%s\\0\' "$1" | git check-ignore --no-index -v -z --stdin; }; f';
 
-  // A path some rule already ignores — the root file's own or a nested one's —
+  // A path some rule already ignores - the root file's own or a nested one's -
   // needs no new rule: this is the effective-duplicate check.
   const already = [];
   const needed = [];
@@ -2498,9 +2696,14 @@ async function writeIgnores(repo, act, before, keys, current) {
     // Keep the original bytes and permissions. Build a sibling file and
     // rename it over .gitignore only if the original still matches. Never
     // follow a root ignore symlink or write through a hard link.
+    // The lock, which is also the sibling being built, lives in the Git
+    // directory so it never shows in Changes. A shell killed before its trap
+    // ran leaves it behind; one older than a minute is taken as stale (find
+    // -mmin works in Git for Windows' sh and on macOS alike).
     const command = 'alias.gitstave-ignore=!f() { '
-      + 'file=.gitignore; lock=.gitignore.gitstave-lock; '
+      + 'file=.gitignore; lock=$(git rev-parse --git-path gitstave-ignore.lock) && test -n "$lock" || return 1; '
       + 'if test -L "$file" || { test -e "$file" && ! test -f "$file"; }; then echo "Expected a regular .gitignore" >&2; return 1; fi; '
+      + 'if test -f "$lock" && test -n "$(find "$lock" -mmin +1 2>/dev/null)"; then rm -f "$lock"; fi; '
       + '(set -C; : > "$lock") || return 1; trap \'rm -f "$lock"\' EXIT; '
       + 'old=missing; cr=; if test -f "$file"; then '
       + 'old=$(git hash-object --no-filters -- "$file") && cp -p "$file" "$lock" || return 1; '
@@ -2515,12 +2718,23 @@ async function writeIgnores(repo, act, before, keys, current) {
       + 'mv -f "$lock" "$file"; }; f';
     const nested = new Map(needed.map((item) => [item.rule, item]));
     let failed = null;
+    let rejected = false;
     await inPathGroups([...nested.keys()], async (group) => {
-      if (failed) return;
-      const write = await git(root, ["-c", command, "gitstave-ignore", ...group.flatMap((rule) => [rule, nested.get(rule).nested ? "yes" : "no"])]);
+      if (failed || rejected) return;
+      let write;
+      try {
+        write = await git(root, ["-c", command, "gitstave-ignore", ...group.flatMap((rule) => [rule, nested.get(rule).nested ? "yes" : "no"])]);
+      } catch {
+        rejected = true;
+        return;
+      }
       if (write.code !== 0) failed = write;
       else added.push(...write.stdout.trim().split(/\s+/).filter(Boolean).map((n) => nested.get(group[Number(n) - 1]).path));
     });
+    if (rejected) {
+      return writeResult(act, "unknown",
+        "The ignore result is unknown. Git may still be running - check .gitignore before trying again.", await refresh(repo));
+    }
     if (failed) return writeResult(act, "git-error", gitMessage(failed), await refresh(repo));
   }
 
@@ -2548,7 +2762,7 @@ async function writeIgnores(repo, act, before, keys, current) {
  * the write refuses as stale when the file's diff no longer matches it, so a
  * pointer that moved on a changed file never writes to the wrong lines.
  * Serialized per worktree on the same queue as writeChanges and guarded by
- * the same review token. Untracked and conflicted files are refused — they
+ * the same review token. Untracked and conflicted files are refused - they
  * can only be acted on whole.
  * @param {{root: string, gitDir: string}} repo
  * @param {object|null} reviewed the review token from readChanges
@@ -2605,8 +2819,15 @@ export async function writeDiffLines(repo, reviewed, entry, action, patch, picke
       return writeResult(act, "stale", "The file changed since the diff was shown. Review it again.", before);
     }
 
+    // The host hands Git's output over as decoded text: bytes that are not
+    // UTF-8 arrive as U+FFFD, and a patch rebuilt from that text would write
+    // the replacement character into the file instead of the original bytes.
+    if (patch.includes("\uFFFD")) return writeResult(act, "unsupported", NOT_UTF8_LINES, before);
+
     const filtered = filterPatch(patch, picked, act === "stage" ? "old" : "new");
     if (!filtered) return writeResult(act, "nothing", "No changed lines are selected.", before);
+    const pathProblem = patchPathProblem(filtered, entry.path);
+    if (pathProblem) return writeResult(act, "stale", pathProblem, before);
     if (!current()) {
       return writeResult(act, "cancelled", "The worktree is no longer the selected one.", before);
     }
@@ -2622,7 +2843,7 @@ export async function writeDiffLines(repo, reviewed, entry, action, patch, picke
     }
     const name = `gitstave-lines-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}.patch`;
     const file = `${PATCH_DIR}/${name}`;
-    const args = [...READ, "apply", "--whitespace=nowarn"];
+    const args = [...WRITE, "apply", "--whitespace=nowarn"];
     if (act === "stage") args.push("--cached", file);
     else if (act === "unstage") args.push("--cached", "--reverse", file);
     else args.push("--reverse", file);

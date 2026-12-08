@@ -6,7 +6,7 @@ mod's `herdr` import to a small host that runs `git` with `execFile`.
 From the repository root:
 
 ```sh
-node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs test/search.test.mjs test/commit-extras.test.js test/operations.test.js test/conflicts.test.mjs test/unreviewed.test.mjs test/remote.test.js test/branches.test.mjs test/undo.test.mjs
+node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-token.test.mjs test/details.test.js test/history.test.js test/history-reads.test.js test/opening.test.js test/worktrees.test.js test/compare.test.js test/commit-actions.test.js test/actions.test.mjs test/stashes.test.mjs test/watch.test.mjs test/search.test.mjs test/commit-extras.test.js test/operations.test.js test/conflicts.test.mjs test/unreviewed.test.mjs test/remote.test.js test/branches.test.mjs test/undo.test.mjs test/hostile-config.test.mjs test/reftable.test.mjs
 node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-refresh.test.js test/ui-cache.test.js test/ui-held.test.js test/ui-search.test.js test/ui-operations.test.js test/ui-commit.test.js test/ui-conflicts.test.js test/ui-remote.test.js test/ui-branches.test.js test/ui-agent-job.test.js test/ui-undo.test.js test/ui-sections.test.js test/ui-checkout.test.js
 node --test test/diff-rows.test.mjs test/cache.test.mjs test/conflict-blocks.test.mjs test/merge-model.test.mjs
 node --test test/runtime-render.test.mjs
@@ -31,7 +31,7 @@ node --test test/runtime-render.test.mjs
   worktree, the detection precedence (rebase before merge, so a `rebase
   --rebase-merges` stop inside a replayed merge names the rebase, with a real
   repro of both state files), and a cherry-pick or revert sequence whose
-  conflicted step was committed by hand — only `sequencer/todo` answers then,
+  conflicted step was committed by hand - only `sequencer/todo` answers then,
   and its first command names the operation, an unreadable one still blocking
   commits as "a cherry-pick or revert".
 - `actions.test.mjs` and `stashes.test.mjs` exercise Changes actions and stash
@@ -146,7 +146,7 @@ node --test test/runtime-render.test.mjs
   writes leave the main checkout untouched. Also commits and commit actions
   under hooks: a slow pre-commit hook is given the host's maximum timeout,
   and a command the host rejects (a hook sleeping past a lowered exec cap)
-  is decided from the fresh repository — a commit, merge or checkout that
+  is decided from the fresh repository - a commit, merge or checkout that
   completed reports `ok`, a commit that was not made reports `unknown` with
   the wording that Git may still be running.
 - `details.test.js`: root and merge comparisons, file paging after the first
@@ -188,9 +188,9 @@ node --test test/runtime-render.test.mjs
   complete when the ref moved behind the rejection (a slow `post-receive` on
   the remote).
 - `watch.test.mjs`: the dispatch layer, plus one live check. It drives
-  `WatchManager.dispatch` directly with the path spellings Windows delivers —
+  `WatchManager.dispatch` directly with the path spellings Windows delivers -
   verbatim drive (`//?/C:/...`) and UNC (`//?/UNC/server/share/...`) names
-  folding onto plain-spelled roots and vice versa, in both directions — so
+  folding onto plain-spelled roots and vice versa, in both directions - so
   branch and stash events still land, the root-overflow event still fires
   everything, events under unrelated roots stay silent, and POSIX and plain
   paths are untouched. It also covers the `worktrees/` filter: a sibling
@@ -198,8 +198,8 @@ node --test test/runtime-render.test.mjs
   linked checkout's watches, while its HEAD (or the HEAD.lock a replace
   writes first), its gitdir, its locked and a report naming only the
   `worktrees` folder wake refs and meta; the bare entry name and the bare
-  ref folders (`refs/heads` and its kin) are directory reports — Windows
-  flushes directory mtimes late, so one travels with a sibling's `git add` —
+  ref folders (`refs/heads` and its kin) are directory reports - Windows
+  flushes directory mtimes late, so one travels with a sibling's `git add` -
   and wake nothing, since a real change always reports the file itself. The
   recorded real Windows sequences (sibling add, commit, switch and rebase;
   worktree add, lock, unlock, move, remove and prune; the main's own add; a
@@ -212,14 +212,14 @@ node --test test/runtime-render.test.mjs
   re-clamp on pane resize with the preference kept for the room returning,
   the drawer staying under the graph when narrow or too short (it gives up
   its minimum first, then shares the room evenly, and clips its header), and
-  the full-pane file preview — loading state
-  included — restored by Files and Escape with the split height and the
+  the full-pane file preview - loading state
+  included - restored by Files and Escape with the split height and the
   graph and file-list scroll handles untouched, and the commit drawer's
   header holding the name, full hash and author line, with the
   re-joined message body, capped at half the space, between it and the files. Phase 2: the row menu opened
   by the host's right-button press at the pointer's row (flipped and clamped
   near the bottom), the pagination row skipped, selection preserved, Escape
-  and click-away dismissal, Merge's visibility rules, every action's dialog —
+  and click-away dismissal, Merge's visibility rules, every action's dialog -
   name prompts with Git's own duplicate error surfacing, the merge source
   picker, Reset's explicit Hard confirmation, the merge mainline picker -
   the stale HEAD/worktree refusals
@@ -263,8 +263,8 @@ node --test test/runtime-render.test.mjs
   files, the arrow keys walking the files in the host's spelling of them
   ("down"/"up"), and the diff's floating buttons: a hovered hunk ringed by a
   rounded accent border (the rows keep their own colors) with the pills
-  hit-tested by the pane's own mouse-down — a click the host synthesizes on a
-  pill is de-duplicated — staging or discarding exactly its lines, the
+  hit-tested by the pane's own mouse-down - a click the host synthesizes on a
+  pill is de-duplicated - staging or discarding exactly its lines, the
   discard confirmation, a dragged selection aiming the buttons at its range,
   the pills clamped a row below the header, and a leaked press-on-button not
   swallowing the action. It also covers following the active space: switches
@@ -384,6 +384,18 @@ Fixtures live in the system temp folder and are removed when each file ends.
   with real Git. It exercises
   stale reviews, reused branch names, changed stash stacks, active
   operations, live push destinations and unavailable remotes.
+- `hostile-config.test.mjs` repeats the core reads and writes under unusual
+  repo-local config (audit I5): line Stage and Discard under `diff.noprefix`
+  and `diff.mnemonicPrefix` beside an identical root file, `color.ui=always`
+  across Changes, History and stash reads, `diff.external`, a textconv driver,
+  `diff.suppressBlankEmpty` line numbers, `log.showSignature` with an SSH-signed
+  commit (skipped without `ssh-keygen`), a UTF-8 message under `i18n.logOutputEncoding=ISO-8859-1` (details and the amend prefill), CRLF blobs under `core.autocrlf=false`,
+  and a Latin-1 file refused as `unsupported`.
+- `reftable.test.mjs` runs against real reftable repositories (audit M7; Git
+  2.45 or later, skipped on an older one): every operation detected with its
+  starting HEAD and aborted, cherry-pick and revert continued, a rebase's side
+  names, the History, branch and stash reads, and what a real recursive
+  fs.watch reports for a branch, a commit, a switch and a stash.
 - `ui-undo.test.js` drives the real Reflog and Undo controls against Git,
   including a named reflog, branch creation, reset, stale confirmation, and
   the upstream notice when restoring a tracking branch. It also covers the rows,
@@ -402,3 +414,7 @@ Fixtures live in the system temp folder and are removed when each file ends.
   local-changes choice, without local changes, on a commit, and with a
   picker of branches plus a commit. History rows of mixed graph widths, capped and narrow, are drawn in
   both layouts. Native cases are skipped when `herdr-app` is unavailable.
+
+- `stubs/git-stub.mjs` is the stub `git.js` that `changes.test.mjs`,
+  `changes-token.test.mjs`, `actions.test.mjs` and `stashes.test.mjs` write
+  beside their copied modules: it re-exports the real flags and `gitError`.

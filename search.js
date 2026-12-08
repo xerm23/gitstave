@@ -45,7 +45,7 @@ const MAX_PAGE_SIZE = 1000;
 // The "sha" scan reads candidates in chunks of this many; each round is one
 // process, and the scan stops as soon as a page is filled.
 const CHUNK = 500;
-// %H %h %P %an %ae %at %D %s — eight NUL-separated fields per commit.
+// %H %h %P %an %ae %at %D %s - eight NUL-separated fields per commit.
 const FORMAT = "%H%x00%h%x00%P%x00%an%x00%ae%x00%at%x00%D%x00%s";
 // Commands given full object ids carry this, the way history.js does.
 const FULL_IDS = ["-c", "core.warnAmbiguousRefs=false"];
@@ -130,7 +130,7 @@ export async function searchCommits(repo, query, options = {}) {
 async function searchBySha(root, text, revArgs, offset, pageSize) {
   // Three characters is git's shortest useful id prefix: a longer one may
   // resolve outright (a full id, or an unambiguous abbreviation), and
-  // anything else — too short, ambiguous, or partial — scans the scoped log.
+  // anything else - too short, ambiguous, or partial - scans the scoped log.
   if (!/^[0-9a-f]{3,64}$/i.test(text)) {
     throw new Error("Search a commit id: at least three hexadecimal characters.");
   }

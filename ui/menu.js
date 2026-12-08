@@ -1,7 +1,7 @@
 // The right-click menu over the Changes rows: a `kind: "popup"` overlay at
 // the pointer, the pattern Better Files' tree uses. The overlay is its own
-// copy of this mod, so its props carry plain data only — which rows were
-// acted on, and which commands are live — and every command is routed back
+// copy of this mod, so its props carry plain data only - which rows were
+// acted on, and which commands are live - and every command is routed back
 // through the owning Gitstave controller, which rechecks the worktree, the
 // generation and the rows it captured when the menu opened.
 import { div, svg } from "gpui-kit";

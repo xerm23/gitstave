@@ -16,7 +16,7 @@
 // The full ref signature is tens to hundreds of kilobytes at thousands of
 // refs, so it is never used as a key as-is: history entries are keyed by a
 // short hash of it, the persisted index that names one signature per scope
-// keeps only that hash, and each entry still carries the full signature — a
+// keeps only that hash, and each entry still carries the full signature - a
 // hit is trusted only after the two match, so a hash collision reads as a
 // miss.
 const KEY = "__herdrGitstaveCacheV2";
@@ -25,11 +25,18 @@ const KEY = "__herdrGitstaveCacheV2";
 // trusted with the wrong shape.
 const LS = "gitstave.v3.";
 const MAX_ROOTS = 12;
+// Repository records and history selections are rewritten whole on each
+// change; past these counts the oldest go, so the blobs stay far below the
+// 900 KB lsSet cap instead of silently stopping to persist.
+const MAX_REPOS = 64;
+const MAX_SELECTIONS = 64;
+// Keys stored per root, named by the hash of the root key.
+const ROOT_PREFIXES = ["changes.", "changes-sel.", "worktrees."];
 const MAX_HISTORY = 16;
 const MAX_BOOTSTRAP_COMMITS = 120;
 // An entry serializes to a few hundred bytes, and localStorage holds 900 KB
 // (lsSet's cap): past this many changed files the blob cannot fit, so it is
-// not serialized at all — the in-memory copy and the selection still are.
+// not serialized at all - the in-memory copy and the selection still are.
 const MAX_CHANGES_ENTRIES = 2000;
 
 const slash = (p) => String(p ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
@@ -68,6 +75,18 @@ function lsSet(key, value) {
   } catch { return false; }
 }
 function lsRemove(key) { try { localStorage.removeItem(LS + key); } catch {} }
+
+// Sets a key as the newest entry of an insertion-ordered map, then drops the
+// oldest entries past `max`.
+function setNewest(map, key, value, max) {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > max) map.delete(map.keys().next().value);
+}
+
+function persistRoots() {
+  lsSet("roots", store().roots);
+}
 
 function persistRepos() {
   const s = store();
@@ -128,7 +147,15 @@ export function hydrate() {
     }
   } catch {}
   // Changes/worktrees are per root; load the most recent few that still fit.
-  const roots = [...new Set([...s.reposByRoot.keys()])].slice(-MAX_ROOTS);
+  // The root order is persisted, so the MAX_ROOTS limit spans runs. Without
+  // a saved order (an older version saved the rest), the remembered repos
+  // stand in, oldest first by the time they were recorded.
+  const savedRoots = lsGet("roots");
+  const order = Array.isArray(savedRoots)
+    ? savedRoots.filter((key) => typeof key === "string")
+    : [...s.reposByRoot].sort((a, b) => (a[1]?.at ?? 0) - (b[1]?.at ?? 0)).map(([key]) => key);
+  const roots = [...new Set(order)].slice(-MAX_ROOTS);
+  s.roots = roots;
   for (const rootKey of roots) {
     const changes = lsGet(`changes.${hash(rootKey)}`);
     if (changes) {
@@ -156,6 +183,7 @@ function touch(root) {
     lsRemove(`changes-sel.${hash(old)}`);
     lsRemove(`worktrees.${hash(old)}`);
   }
+  persistRoots();
 }
 
 export function rememberRepo(cwd, repo) {
@@ -166,9 +194,9 @@ export function rememberRepo(cwd, repo) {
     branch: repo.branch ?? null, head: repo.head ?? null, bare: Boolean(repo.bare),
     name: repo.name ?? slash(repo.root).split("/").pop(), at: Date.now(),
   };
-  s.reposByCwd.set(keyOf(cwd), record);
-  s.reposByCwd.set(keyOf(repo.root), record);
-  s.reposByRoot.set(keyOf(repo.root), record);
+  setNewest(s.reposByCwd, keyOf(cwd), record, MAX_REPOS);
+  setNewest(s.reposByCwd, keyOf(repo.root), record, MAX_REPOS);
+  setNewest(s.reposByRoot, keyOf(repo.root), record, MAX_REPOS);
   s.lastRoot = keyOf(repo.root);
   touch(repo.root);
   persistRepos();
@@ -212,7 +240,7 @@ export function sharedHistory(commonDir, scope, signature = null) {
   const sign = signature || latest?.signature;
   if (!sign) return null;
   const state = s.history.get(signature ? historyKey(base, sign) : `${base}|${latest.short}`);
-  // A short key may be claimed by a different signature — a hash collision,
+  // A short key may be claimed by a different signature - a hash collision,
   // or a newer snapshot that replaced the entry. Trust only a full match.
   return validHistory(state) && state.snapshot.signature === sign ? state : null;
 }
@@ -281,8 +309,9 @@ export function putHistory(commonDir, root, scope, state) {
   touch(root);
 }
 
-/** Removes saved history entries nothing can load any more: those the map has
- *  dropped, and everything of another storage version. The host caps the store
+/** Removes saved entries nothing can load any more: history entries the map
+ *  has dropped, per-root entries of roots not among the newest MAX_ROOTS, and
+ *  everything of another storage version. The host caps the store
  *  at 8 MB, and at the cap every write fails while each still costs about 15 ms
  *  of script. A call stops after SWEEP_MS and the next one carries on. */
 const SWEEP_MS = 20;
@@ -291,10 +320,15 @@ export function sweepStorage() {
   if (s.swept) return;
   try {
     const live = new Set([...s.history.keys()].map((key) => `${LS}history.${hash(key)}`));
+    const rootHashes = new Set(s.roots.map(hash));
+    const deadRoot = (key) => ROOT_PREFIXES.some((prefix) => key.startsWith(LS + prefix)
+      && !rootHashes.has(key.slice(LS.length + prefix.length)));
     const stale = [];
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i);
-      if (key?.startsWith(LS) ? key.startsWith(`${LS}history.`) && !live.has(key) : key?.startsWith("gitstave.v")) stale.push(key);
+      if (key?.startsWith(LS)
+        ? (key.startsWith(`${LS}history.`) && !live.has(key)) || deadRoot(key)
+        : key?.startsWith("gitstave.v")) stale.push(key);
     }
     const end = Date.now() + SWEEP_MS;
     while (stale.length) {
@@ -310,7 +344,7 @@ export function patchHistorySelection(root, scope, patch) {
   const s = hydrate();
   const key = `${keyOf(root)}|${scope}`;
   const old = s.selections.get(key) ?? {};
-  s.selections.set(key, { ...old, ...patch, at: Date.now() });
+  setNewest(s.selections, key, { ...old, ...patch, at: Date.now() }, MAX_SELECTIONS);
   persistSelections();
 }
 

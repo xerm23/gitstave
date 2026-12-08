@@ -1,6 +1,6 @@
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { actionButton } from "./chrome.js";
+import { actionButton, dialogCard } from "./chrome.js";
 import { icon } from "./icons.js";
 import { countPaths, listPaths } from "./shared-paths.js";
 
@@ -31,7 +31,7 @@ export function agentCard(controller, t) {
     : job.outcome === "read-error" ? "Could not check the agent's changes"
     : job.outcome === "send-error" ? "Could not send the next task. Open the agent and retry when it is idle."
     : job.outcome === "not-started" ? "The next task may not have been submitted. Open the agent and check its prompt."
-    : interrupting ? "Interrupting the agent…"
+    : interrupting ? "Interrupting the agent\u2026"
     : job.stop === "stopped" ? "Agent stopped"
     : job.stop ? "Waiting for the agent to stop"
     : `${job.agent.name} is resolving conflicts`;
@@ -40,7 +40,7 @@ export function agentCard(controller, t) {
     .child(div().font_semibold().text_color(t.foreground).child(title))
     .when(blocked, (e) => e.child(text("Needs you", t.blocked)))
     .when(waiting, (e) => e.child(text("Waiting for the agent", t.blocked)))
-    .child(text(`${total - left} of ${total} files resolved · ${elapsed(job.started)}`, t.muted))
+    .child(text(`${total - left} of ${total} files resolved \u00B7 ${elapsed(job.started)}`, t.muted))
     .when(Boolean(job.error), (e) => e.child(text(job.error, t.ansi1)))
     .when(countPaths(job.alsoChanged) > 0, (e) => e.child(text(`Also changed: ${listPaths(job.alsoChanged)}`, t.blocked)))
     .child(h_flex().items_center().justify_center().flex_wrap().gap(6)
@@ -51,27 +51,28 @@ export function agentCard(controller, t) {
       .when(job.outcome === "read-error", (e) =>
         e.child(button("check", "Check again", (cx) => controller.checkAgain(cx), t)))
       .child(button("take-over", "Take over", (cx) => controller.interrupt(true, cx), t, { disabled: !job.address || interrupting }))
-      .when(controller.canReplace(job), (e) => e.child(button("replace", "Start again…", (cx) => controller.request("replace", cx), t)))
-      .child(button("unlock", "Unlock anyway…", (cx) => controller.request("unlock", cx), t)));
+      .when(controller.canReplace(job), (e) => e.child(button("replace", "Start again\u2026", (cx) => controller.request("replace", cx), t)))
+      .child(button("unlock", "Unlock anyway\u2026", (cx) => controller.request("unlock", cx), t)));
 }
 
-export function agentConfirmation(controller, t) {
+export function agentConfirmation(controller, t, size = {}) {
   const replace = controller.ask.action === "replace";
   return v_flex().id("gc-agent-confirmation").absolute().inset_0().items_center().justify_center().bg(`${t.background}e6`)
     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-    .child(v_flex().w(400).max_w_full().gap(9).p(14).rounded(8).bg(t.surface).border_1().border_color(t.border)
+    .child(dialogCard("gc-agent-confirmation-card", t,
+      { w: 400, p: 14, gap: 9, height: size.height ?? 0, width: size.width ?? 0 }, (card) => card
       .child(div().font_semibold().child(replace ? "Start another agent?" : "Unlock Changes anyway?"))
       .child(text("The original agent may still be writing to this worktree.", t.blocked))
       .child(h_flex().justify_end().gap(6)
         .child(button("cancel", "Cancel", (cx) => { controller.ask = null; cx.notify(); }, t))
-        .child(button("confirm", replace ? "Start again" : "Unlock anyway", (cx) => controller.confirm(cx), t, { primary: true }))));
+        .child(button("confirm", replace ? "Start again" : "Unlock anyway", (cx) => controller.confirm(cx), t, { primary: true })))));
 }
 
 export function agentResult(app, t) {
   const controller = app.agentJob, job = controller.job();
   if (!job?.outcome || job.dismissed || (job.outcome === "ready" && !controller.ready(app.changes))) return null;
   const titles = {
-    different: "The repository changed during the agent’s turn.",
+    different: "The repository changed during the agent\u2019s turn.",
     continued: job.commits?.length ? "The agent advanced the operation. Review the new commits."
       : "The agent advanced the operation. Review the current step.",
     markers: "Conflict markers remain in resolved files.",
@@ -85,7 +86,7 @@ export function agentResult(app, t) {
   };
   const title = titles[job.outcome];
   if (!title) return null;
-  const current = [job.resultBranch, job.resultOperation].filter(Boolean).join(" · ");
+  const current = [job.resultBranch, job.resultOperation].filter(Boolean).join(" \u00B7 ");
   return v_flex().id("gc-agent-result").flex_none().px(8).py(5).gap(4).bg(t.raised).border_b(1).border_color(t.border)
     .child(text(title, ["ready", "resolved"].includes(job.outcome) ? t.foreground : t.blocked))
     .when(job.outcome === "different", (e) => e.child(text(current || "Detached HEAD", t.muted)))

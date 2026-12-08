@@ -40,7 +40,7 @@ Today Gitstave detects an operation and blocks committing until it is finished, 
 **UI.** A bar at the top of Changes while an operation is active:
 
 ```text
-⚠ Rebase in progress · step 3 of 7 · 2 conflicts      [Continue] [Skip] [Abort…]
+! Rebase in progress - step 3 of 7 - 2 conflicts      [Continue] [Skip] [Abort...]
 ```
 
 - Continue is disabled while conflicts remain. The bar says how many.
@@ -67,24 +67,24 @@ Files: `changes.js`, `ui/app.js`, `ui/changes-view.js`. Tests: each operation co
 ### The popup
 
 ```text
-┌ Merge stopped on conflicts ──────────────────────────┐
-│ 4 files need a decision.                             │
-│                                                      │
-│  (•) Let an agent resolve them    [ Claude Code ▾ ]  │
-│  ( ) Resolve them manually                           │
-│                                                      │
-│  [Abort merge…]              [Decide later] [Start]  │
-└──────────────────────────────────────────────────────┘
++ Merge stopped on conflicts --------------------------+
+| 4 files need a decision.                             |
+|                                                      |
+|  (*) Let an agent resolve them    [ Claude Code v ]  |
+|  ( ) Resolve them manually                           |
+|                                                      |
+|  [Abort merge...]              [Decide later] [Start]  |
++------------------------------------------------------+
 ```
 
 - The agent choice is preselected, and the dropdown remembers the last pick. With no agent installed, that row is disabled and Manual is selected.
 - It is drawn inside Gitstave like its other dialogs, so it paints last in `render`.
-- Escape means "Decide later": Changes stays unlocked, and the Phase 1 bar gains a **Resolve…** button that reopens the popup.
+- Escape means "Decide later": Changes stays unlocked, and the Phase 1 bar gains a **Resolve...** button that reopens the popup.
 
 **When it opens: once per operation.**
 
 - Right after a Gitstave action stops on conflicts (merge, cherry-pick, revert, rebase step, pull, stash apply), or when conflicts appear from outside, the first time Gitstave is visible and sees them.
-- Once answered or dismissed, it never reopens by itself for that operation. Resolve… in the bar is the way back.
+- Once answered or dismissed, it never reopens by itself for that operation. Resolve... in the bar is the way back.
 - Later steps of the same rebase or cherry-pick sequence don't ask again. They reuse the choice: manual mode locks again, the agent gets the next step (Phase 3), and Decide later stays with the bar.
 - An operation is identified by Git directory, kind and starting point: `rebase-merge/orig-head` (`rebase-apply/orig-head`), HEAD with `MERGE_HEAD`, or the sequencer's starting HEAD. A lone cherry-pick or revert uses HEAD and its commit. A stash conflict uses HEAD and the conflicted paths.
 - The answer is kept in `shared("gitstave.prompted")`, so a second Gitstave copy, a reload or a restart doesn't ask again. Drop the entry when the operation ends, so the same merge tried again does ask.
@@ -95,13 +95,13 @@ Files: `changes.js`, `ui/app.js`, `ui/changes-view.js`. Tests: each operation co
 Changes locks to the conflict workspace. The normal groups, stage buttons and commit form are hidden until the conflicts are resolved or the operation is aborted.
 
 ```text
-Resolving merge · 2 of 4 resolved         [Hand to agent ▾] [Abort…]
-┌ Files ──────────────┬ src/app.js ─────────────────────────────────┐
-│ ! src/app.js        │ [Use main] [Use topic] [Open] [Merge tool]  │
-│ ! README.md         │                                             │
-│ ✓ src/git.js   undo │   ...                                       │
-│ ✓ old.js       undo │                           [Mark resolved]   │
-└─────────────────────┴─────────────────────────────────────────────┘
+Resolving merge - 2 of 4 resolved         [Hand to agent v] [Abort...]
++ Files --------------+ src/app.js ---------------------------------+
+| ! src/app.js        | [Use main] [Use topic] [Open] [Merge tool]  |
+| ! README.md         |                                             |
+| + src/git.js   undo |   ...                                       |
+| + old.js       undo |                           [Mark resolved]   |
++---------------------+---------------------------------------------+
 ```
 
 - **The lock covers this worktree's writes**, not reading: History, Stashes and the worktree switcher still open. Row actions there are disabled with the reason.
@@ -132,9 +132,9 @@ Files: new `conflicts.js` (reads and writes), new `ui/conflict-view.js`, `ui/app
 Pressing Start launches the agent in a background tab and locks Changes. The Changes tab label gets a spinner, visible from every view, and the tab's body becomes:
 
 ```text
-                    ◠
+                    o
      Claude Code is resolving conflicts
-        2 of 4 files resolved · 1m 12s
+        2 of 4 files resolved - 1m 12s
       [Open agent]  [Stop]  [Take over]
 ```
 
@@ -235,10 +235,10 @@ Today the graph shows branches, tags, remotes and this checkout's own HEAD. Two 
 - Worktree chips come right after HEAD in the sort order, so the column's chip limit never hides them first.
 
 ```text
-● 📁 master        Show the commit description…
-│ ● 📁 feature-x   Parser for the new format        (linked worktree)
-│ │ ● 📁 wt-try    Experiment                       (detached worktree)
-● │ │ ⎇ old-idea   Earlier attempt                  (plain branch)
+* [f] master        Show the commit description...
+| * [f] feature-x   Parser for the new format        (linked worktree)
+| | * [f] wt-try    Experiment                       (detached worktree)
+* | | Y old-idea   Earlier attempt                  (plain branch)
 ```
 
 **Actions.** The row menu gains "Open worktree feature-x", which calls the existing `selectWorktree`. "Open in new Herdr space" can use the `worktree` mod that already exists.
@@ -311,17 +311,17 @@ A **Branches** popup opened from the branch badge in the header, searchable, gro
 ## Phase 9: commit menu and Shift to push
 
 ```text
-                                   ┌──────────────────────────────┐
-                                   │ Amend last commit            │
-                                   │ Commit all changes (7)       │
-                                   │ Commit & push          Shift │
-                                   │ ──────────────────────────── │
-                                   │ Skip hooks, this commit      │
-                                   │ Sign off                     │
-                                   │ ──────────────────────────── │
-                                   │ Recent messages            ▸ │
-                                   └──────────────────────────────┘
- hint or error          [Amend ×]   [ Amend commit         ] [ ^ ]
+                                   +------------------------------+
+                                   | Amend last commit            |
+                                   | Commit all changes (7)       |
+                                   | Commit & push          Shift |
+                                   | ---------------------------- |
+                                   | Skip hooks, this commit      |
+                                   | Sign off                     |
+                                   | ---------------------------- |
+                                   | Recent messages            > |
+                                   +------------------------------+
+ hint or error          [Amend x]   [ Amend commit         ] [ ^ ]
 ```
 
 ### The split button and menu (9a)
@@ -329,7 +329,7 @@ A **Branches** popup opened from the branch badge in the header, searchable, gro
 - The arrow is a fixed 26 px beside the commit button, and the menu opens upward. It is drawn inside Gitstave, after the body.
 - **Choosing a mode never runs it.** It changes the main button, and the person still presses that. Modes reset after a successful commit and on a repository or worktree switch, as Amend does today.
 - **The main button says what it will do**: `Commit 3 files`, `Amend commit`, `Commit all 7 files`, `Commit & push`.
-- An active mode, and Skip hooks, shows a chip with an × beside the button. This replaces the Amend checkbox, which moves into the menu.
+- An active mode, and Skip hooks, shows a chip with an x beside the button. This replaces the Amend checkbox, which moves into the menu.
 - The arrow opens even when Commit is disabled, since Amend works with nothing staged and Commit all needs only unstaged files. An unavailable item is dimmed and says why.
 
 | Item | Behavior |
@@ -365,13 +365,13 @@ The hint names the target and what else goes along: "Pushes to origin/main, with
 
 **Git layer.** A write function on the Git-directory queue, returning `{ ok, code, message, changes }`. Branch, upstream and HEAD must be the ones on screen. After the commit, re-read HEAD, check `isCurrent` again, and push that exact commit to the exact upstream branch: `git push <remote> <oid>:refs/heads/<branch>`. This ignores `push.default` and can't pick up a commit made meanwhile.
 
-**A failed push keeps the commit.** The form clears and the message reads "Committed. Push failed: …" with a Retry push button. It has its own code, `push-failed`, so the controller doesn't treat it as a failed commit. A push whose result is unknown (timeout) says so and fetches.
+**A failed push keeps the commit.** The form clears and the message reads "Committed. Push failed: ..." with a Retry push button. It has its own code, `push-failed`, so the controller doesn't treat it as a failed commit. A push whose result is unknown (timeout) says so and fetches.
 
 ### Later (9c)
 
-- **Commit to a new branch…**: `git switch -c`, then commit. The index carries over. Useful on noticing you are on `master`. With Phase 6.
+- **Commit to a new branch...**: `git switch -c`, then commit. The index carries over. Useful on noticing you are on `master`. With Phase 6.
 - **Publish from Commit & push**, and force push after an amend. With Phase 5.
-- **Fixup into a commit…**: pick from recent commits, then `git commit --fixup=<oid>`.
+- **Fixup into a commit...**: pick from recent commits, then `git commit --fixup=<oid>`.
 - **Write message with agent**: the agent reads the staged diff and fills the form. It never commits or overwrites typed text, and its message is dropped if the index changes meanwhile. After Phase 3's launch code.
 
 Left out: empty commits, author and date overrides, and tagging (Phase 6).

@@ -1,5 +1,6 @@
 // Branch popup and confirmations. The grouped list uses the same virtual
 // list as History so opening a repository with many refs stays cheap.
+import { settings } from "herdr";
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, v_virtual_list, Input, Radio, RadioGroup } from "gpui-base";
 import { asPath } from "../git.js";
@@ -30,7 +31,7 @@ function branchRow(panel, item, t) {
   const glyph = group === "local" ? row.worktree ? "folder" : row.head ? "check" : "branch"
     : group === "tag" ? "tag" : "cloud";
   const right = group === "local" ? [row.worktree && `in ${folderName(row.worktree)}`,
-    row.upstream && displayRef(row.upstream), row.track].filter(Boolean).join(" · ")
+    row.upstream && displayRef(row.upstream), row.track].filter(Boolean).join(" \u00B7 ")
     : group === "remote" ? row.sha.slice(0, 7)
     : group === "tag" ? row.annotated ? "annotated" : "lightweight" : row.url;
   return h_flex().id(`gbr-row-${group}-${row.name}`).h(ROW).flex_none().px(6).gap(6).items_center().rounded(5)
@@ -51,8 +52,8 @@ export function renderBranches(panel, t) {
     .on_mouse_down("right", (_e, cx) => cx.stop_propagation())
     .child(h_flex().flex_none().px(6).gap(6).items_center().text_size(10)
       .child(div().flex_1().font_semibold().text_color(t.foreground).child("Branches"))
-      .when(Boolean(panel.job), (e) => e.child(div().text_color(t.dim).child("Running…")))
-      .when(panel.loading && Boolean(list) && !panel.job, (e) => e.child(div().text_color(t.dim).child("Reading…"))))
+      .when(Boolean(panel.job), (e) => e.child(div().text_color(t.dim).child("Running\u2026")))
+      .when(panel.loading && Boolean(list) && !panel.job, (e) => e.child(div().text_color(t.dim).child("Reading\u2026"))))
     .child(h_flex().id("gbr-search").h(26).flex_none().px(6).gap(5).items_center()
       .rounded(5).bg(t.input).border_1().border_color(t.border)
       .child(svg(icon("search")).size(11).flex_none().text_color(t.dim))
@@ -60,7 +61,7 @@ export function renderBranches(panel, t) {
         .text_size(11).text_color(t.foreground)))
     .when(Boolean(panel.error), (e) => e.child(div().id("gbr-error").px(6).text_size(10.5)
       .text_color(t.ansi1).child(panel.error)))
-    .when(panel.loading && !list, (e) => e.child(div().px(6).text_size(10.5).text_color(t.dim).child("Reading branches…")))
+    .when(panel.loading && !list, (e) => e.child(div().px(6).text_size(10.5).text_color(t.dim).child("Reading branches\u2026")))
     // The list's container records the press first, so a second press on
     // the same row is a double-click: it opens the checkout dialog.
     .when(rows.length > 0, (e) => e.child(div().w_full().flex_none()
@@ -116,28 +117,28 @@ export function actionsFor(panel, item, list, t, options = {}) {
     const checkout = row.worktree
       ? act("open-worktree", "Open that worktree", (cx) => app.selectWorktree(row.worktree, cx), { primary: true, navigation: true })
       : act("checkout", "Checkout", options.checkout ?? ((cx) => panel.act("checkout", item, list, cx)), checkoutOpts);
-    const create = ask("new-from-row", "New branch…", "new-branch");
-    const rebase = ask("rebase", "Rebase onto it…", "rebase", { disabled: row.head || !list.branch || app.repo.bare });
+    const create = ask("new-from-row", "New branch\u2026", "new-branch");
+    const rebase = ask("rebase", "Rebase onto it\u2026", "rebase", { disabled: row.head || !list.branch || app.repo.bare });
     if (group === "remote") return [checkout, create, rebase,
-      ...(row.remote ? [ask("delete-remote-branch", `Delete on ${row.remote}…`, "delete-remote-branch")] : [])];
-    return [checkout, create, rebase, ask("rename", "Rename…", "rename"),
-      ask("delete", "Delete…", "delete", { disabled: row.head || Boolean(row.worktree) }),
+      ...(row.remote ? [ask("delete-remote-branch", `Delete on ${row.remote}\u2026`, "delete-remote-branch")] : [])];
+    return [checkout, create, rebase, ask("rename", "Rename\u2026", "rename"),
+      ask("delete", "Delete\u2026", "delete", { disabled: row.head || Boolean(row.worktree) }),
       run("ff", "Fast-forward", "fast-forward", { disabled: row.head || Boolean(row.worktree)
         || !row.upstream || !/behind/.test(row.track) || /ahead/.test(row.track) }),
-      ask("upstream", "Upstream…", "upstream"),
+      ask("upstream", "Upstream\u2026", "upstream"),
       ...(row.upstream ? [run("unset-upstream", "Unset upstream", "unset-upstream")] : [])];
   }
   if (group === "tag") return [
-    ask("push-tag", "Push…", "tag-push", { disabled: !list.remotes.length }),
-    ask("delete-tag", "Delete locally…", "tag-delete"),
-    ask("delete-remote-tag", "Delete on remote…", "tag-remote-delete", { disabled: !list.remotes.length }),
+    ask("push-tag", "Push\u2026", "tag-push", { disabled: !list.remotes.length }),
+    ask("delete-tag", "Delete locally\u2026", "tag-delete"),
+    ask("delete-remote-tag", "Delete on remote\u2026", "tag-remote-delete", { disabled: !list.remotes.length }),
   ];
   return [
     run("fetch", "Fetch", "fetch", { primary: true, fetch: true }),
     run("prune", "Fetch with prune", "prune", { fetch: true }),
-    ask("remote-url", "Edit URL…", "remote-url"),
-    ask("remote-rename", "Rename…", "remote-rename"),
-    ask("remote-remove", "Remove…", "remote-remove"),
+    ask("remote-url", "Edit URL\u2026", "remote-url"),
+    ask("remote-rename", "Rename\u2026", "remote-rename"),
+    ask("remote-remove", "Remove\u2026", "remote-remove"),
   ];
 }
 
@@ -175,12 +176,12 @@ export function renderBranchAsk(panel, t) {
   } else if (ask.kind === "checked-out") {
     body.push(div().text_size(11).text_color(t.muted)
       .child(`${ask.name} is checked out in another worktree. Git refuses to check it out here twice.`));
-    body.push(div().text_size(10).text_color(t.dim).font_family("mono").child(ask.worktree));
+    body.push(div().text_size(10).text_color(t.dim).font_family(monoFont()).child(ask.worktree));
     ok.label = "Open that worktree";
   } else if (ask.kind === "new-branch") {
     body.push(input(panel.input, "gbr-ask-input", "Name"));
     body.push(div().text_size(11).text_color(t.muted).child(`Creates the branch at ${ask.startLabel}.`));
-    if (!app.repo.bare) body.push(actionButton("gbr-switch-to", ask.switchTo ? "✓ Switch to it" : "Switch to it",
+    if (!app.repo.bare) body.push(actionButton("gbr-switch-to", ask.switchTo ? "\u2713 Switch to it" : "Switch to it",
       (cx) => { ask.switchTo = !ask.switchTo; cx.notify(); }, t,
       { ...compact, active: ask.switchTo, disabled: ask.busy }));
     ok.label = ask.switchTo ? "Create and switch" : "Create branch";
@@ -221,12 +222,12 @@ export function renderBranchAsk(panel, t) {
     ok.label = "Delete tag";
     ok.danger = true;
   } else if (ask.kind === "tag-push") {
-    body.push(...pick(remotes, ask.remote, (name, cx) => { ask.remote = name; cx.notify(); }, "Several remotes are configured — pick one:"));
+    body.push(...pick(remotes, ask.remote, (name, cx) => { ask.remote = name; cx.notify(); }, "Several remotes are configured - pick one:"));
     body.push(div().text_size(11).text_color(t.muted)
       .child(`Pushes refs/tags/${ask.row.name} to ${ask.remote ?? remotes[0]?.name}.`));
     ok.label = `Push to ${ask.remote ?? remotes[0]?.name ?? "remote"}`;
   } else if (ask.kind === "tag-remote-delete") {
-    body.push(...pick(remotes, ask.remote, (name, cx) => { ask.remote = name; cx.notify(); }, "Several remotes are configured — pick one:"));
+    body.push(...pick(remotes, ask.remote, (name, cx) => { ask.remote = name; cx.notify(); }, "Several remotes are configured - pick one:"));
     body.push(div().text_size(11).text_color(t.muted)
       .child(`Delete the tag ${ask.row.name} on ${ask.remote}?`));
     ok.label = `Delete on ${ask.remote ?? remotes[0]?.name ?? "remote"}`;
@@ -241,12 +242,12 @@ export function renderBranchAsk(panel, t) {
   } else if (ask.kind === "remote-rename") {
     body.push(input(panel.input, "gbr-ask-input", "Rename"));
     body.push(div().text_size(9.5).text_color(t.dim)
-      .child("Renames the remote; its tracking refs move with it (origin/… becomes <new>/…)."));
+      .child("Renames the remote; its tracking refs move with it (origin/\u2026 becomes <new>/\u2026)."));
     ok.label = "Rename remote";
   } else if (ask.kind === "remote-remove") {
     body.push(div().text_size(11).text_color(t.muted)
       .child(`Removes the remote ${ask.row.name} and every tracking ref of it. Local branches stay; their upstreams that pointed there go blank.`));
-    body.push(div().text_size(10).text_color(t.dim).font_family("mono").child(ask.row.url));
+    body.push(div().text_size(10).text_color(t.dim).font_family(monoFont()).child(ask.row.url));
     ok.label = "Remove remote";
     ok.danger = true;
   } else if (ask.kind === "delete-remote-branch") {
@@ -265,7 +266,7 @@ export function renderBranchAsk(panel, t) {
         .when(Boolean(ask.error), (e) => e.child(div().id("gbr-ask-error").text_size(10.5)
           .text_color(t.ansi1).child(ask.error)))
         .child(h_flex().gap(7).items_center()
-          .when(ask.busy, (e) => e.child(div().text_size(10).text_color(t.dim).child("running…")))
+          .when(ask.busy, (e) => e.child(div().text_size(10).text_color(t.dim).child("running\u2026")))
           .child(div().flex_1())
           .child(actionButton("gbr-ask-cancel", ask.finished ? "Close" : "Cancel", (cx) => panel.cancel(cx), t,
             { ...compact, disabled: ask.busy }))
@@ -284,6 +285,9 @@ const files = (n, word) => `${n} ${word} ${n === 1 ? "file" : "files"}`;
 
 // "4 changed files (2 staged) and 2 untracked files are", in distinct files
 // from the nonzero counts.
+// The editor font the other views get as `mono`, read at draw time.
+const monoFont = () => settings()?.font_family ?? "JetBrains Mono";
+
 export function discardCounts(counts) {
   const parts = [];
   if (counts.changed > 0) parts.push(files(counts.changed, "changed") + (counts.staged > 0 ? ` (${counts.staged} staged)` : ""));
@@ -323,7 +327,7 @@ function checkoutBody(panel, ask, t, body, ok) {
   if (local?.worktree) {
     body.push(div().text_size(11).text_color(t.muted)
       .child(`${local.name} is checked out in another worktree. Git refuses to check it out here twice.`));
-    body.push(div().text_size(10).text_color(t.dim).font_family("mono").child(local.worktree));
+    body.push(div().text_size(10).text_color(t.dim).font_family(monoFont()).child(local.worktree));
     ok.label = "Open that worktree";
     return;
   }

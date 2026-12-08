@@ -1,5 +1,5 @@
 // The Stashes tab: the repository's stash stack newest first, and the
-// selected entry's changed files with a bounded diff preview — saved
+// selected entry's changed files with a bounded diff preview - saved
 // untracked files included. Apply offers the staged-state restore; Drop
 // confirms against the reviewed stack position. Narrow panes swap between
 // the list and the detail the way the Changes view does.
@@ -26,7 +26,7 @@ function statusColor(file, t) {
   return file.untracked ? t.ansi2 : t.foreground;
 }
 
-function stashRow(app, entry, selected, t) {
+function stashRow(app, entry, selected, t, mono) {
   return h_flex().id(`gcs-${entry.index}`).w_full().h(STASH_ROW).flex_none().px(8).gap(7).items_center()
     .when(selected, (e) => e.bg(t.selected))
     .when(!selected, (e) => e.hover((s) => s.bg(t.hover)))
@@ -35,7 +35,7 @@ function stashRow(app, entry, selected, t) {
       .child(div().min_w(0).truncate().text_size(11).text_color(selected ? t.accent : t.foreground).child(entry.message || "(no message)"))
       .child(h_flex().gap(6).items_center()
         .child(div().text_size(9.5).text_color(t.dim).child(stamp(entry.time)))
-        .child(div().text_size(9.5).font_family("Consolas").text_color(t.muted).child(entry.selector))));
+        .child(div().text_size(9.5).font_family(mono).text_color(t.muted).child(entry.selector))));
 }
 
 // The row's text as the lexer's coloured runs, the way the other diff panes
@@ -69,28 +69,28 @@ function diffRow(row, deco, t, mono, SYNTAX, band) {
     .child(diffText(row, deco, t, mono, SYNTAX, band));
 }
 
-function fileRow(app, file, i, t) {
+function fileRow(app, file, i, t, mono) {
   const selected = app.stashes.diff?.path === file.path;
   const picture = fileIcon(app.fileIcons, file.path, { light: isLight(t.background) });
   return h_flex().id(`gcsf-${i}`).h(FILE_ROW).flex_none().px(8).gap(7).items_center().rounded(5)
     .when(selected, (e) => e.bg(t.selected))
     .when(!selected, (e) => e.hover((s) => s.bg(t.hover)))
     .child(picture ? image(picture).size(13).flex_none() : div().w(13).flex_none())
-    .child(div().w(10).flex_none().text_size(10).font_family("Consolas").text_color(statusColor(file, t)).child(file.untracked ? "new" : "M"))
+    .child(div().w(10).flex_none().text_size(10).font_family(mono).text_color(statusColor(file, t)).child(file.untracked ? "new" : "M"))
     .child(div().min_w(0).flex_1().truncate().text_size(11).text_color(t.foreground).child(file.path))
     .when(file.binary, (e) => e.child(div().text_size(9.5).text_color(t.dim).child("bin")))
     .when(file.add > 0, (e) => e.child(div().text_size(10).text_color(t.ansi2).child(`+${file.add}`)))
-    .when(file.del > 0, (e) => e.child(div().text_size(10).text_color(t.ansi1).child(`−${file.del}`)));
+    .when(file.del > 0, (e) => e.child(div().text_size(10).text_color(t.ansi1).child(`\u2212${file.del}`)));
 }
 
-function fileList(app, t) {
+function fileList(app, t, mono) {
   const { selected } = app.stashes, files = app.stashes.files ?? [];
   return div().size_full().relative()
     .when(!files.length && !app.stashes.filesLoading, (e) => e.child(div().px(10).py(6).text_size(10.5).text_color(t.dim)
       .child("The stash saved no visible file changes.")))
-    .when(app.stashes.filesLoading && !files.length, (e) => e.child(div().px(10).py(6).text_size(10.5).text_color(t.dim).child("Reading the stash's files…")))
+    .when(app.stashes.filesLoading && !files.length, (e) => e.child(div().px(10).py(6).text_size(10.5).text_color(t.dim).child("Reading the stash's files\u2026")))
     .when(files.length > 0, (e) => e.child(v_virtual_list(app.ids.stashFiles, files.length, FILE_ROW, (i) => files[i]?.path ?? String(i),
-      (range) => files.slice(range.start, range.end).map((file, k) => fileRow(app, file, range.start + k, t)))
+      (range) => files.slice(range.start, range.end).map((file, k) => fileRow(app, file, range.start + k, t, mono)))
       .track_scroll(app.stashFilesScroll)
       .on_item_click((path, cx) => app.openStashFileDiff(cx, selected, files.find(f => f.path === path)))
       .absolute().inset_0().size_full()))
@@ -99,7 +99,7 @@ function fileList(app, t) {
 
 function diffPane(app, t, mono) {
   const d = app.stashes.diff;
-  const files = v_flex().flex_none().h(Math.max(36, Math.min(150, (app.stashes.files?.length || 1) * FILE_ROW))).child(fileList(app, t));
+  const files = v_flex().flex_none().h(Math.max(36, Math.min(150, (app.stashes.files?.length || 1) * FILE_ROW))).child(fileList(app, t, mono));
   if (!d) return files;
   const rows = d.rows ?? [];
   const deco = d.loading ? null : decorateDiffRows(rows, d.path);
@@ -122,9 +122,9 @@ function diffPane(app, t, mono) {
         .child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(10.5).text_color(t.foreground).child(d.path))
         .when(Boolean(d.untracked), (e) => e.child(div().h(17).px(5).rounded(4).bg(t.raised).text_size(9).text_color(t.muted).child("saved untracked")))
         .when(d.added > 0, (e) => e.child(div().text_size(10).text_color(t.ansi2).child(`+${d.added}`)))
-        .when(d.removed > 0, (e) => e.child(div().text_size(10).text_color(t.ansi1).child(`−${d.removed}`))))
+        .when(d.removed > 0, (e) => e.child(div().text_size(10).text_color(t.ansi1).child(`\u2212${d.removed}`))))
       .when(Boolean(d.note), (e) => e.child(div().px(10).py(5).text_size(10.5).bg(t.raised).text_color(t.blocked).child(d.note)))
-      .when(d.loading && rows.length === 0, (e) => e.child(div().p(10).text_size(10.5).text_color(t.dim).child("Reading diff…")))
+      .when(d.loading && rows.length === 0, (e) => e.child(div().p(10).text_size(10.5).text_color(t.dim).child("Reading diff\u2026")))
       .when(Boolean(diffList), (e) => e.child(diffList)));
 }
 
@@ -151,10 +151,10 @@ function detail(app, t, mono, cx) {
     .child(div().text_size(10.5).text_color(t.muted).cursor_pointer()
       .on_click((_e, cx) => app.setStashApplyIndex(!s.applyIndex, cx))
       .child("Restore staged state"))
-    .child(actionButton("gcs-apply", app.stashActionBusy === "apply" ? "Applying…" : "Apply",
+    .child(actionButton("gcs-apply", app.stashActionBusy === "apply" ? "Applying\u2026" : "Apply",
       (cx) => app.applySelectedStash(cx), t,
       { compact: true, disabled: locked || !entry || Boolean(app.stashActionBusy) || app.writing || !app.validated }))
-    .child(actionButton("gcs-drop", "Drop…", (cx) => entry && app.openDropStashAsk(entry, cx), t,
+    .child(actionButton("gcs-drop", "Drop\u2026", (cx) => entry && app.openDropStashAsk(entry, cx), t,
       { compact: true, disabled: locked || !entry || Boolean(app.stashActionBusy) }))
     .when(locked, (e) => e.child(div().text_size(10).text_color(t.muted)
       .child(app.agentJob.locked() ? "The agent is resolving conflicts in this worktree." : app.lockReason())));
@@ -173,7 +173,7 @@ export function renderStashes(app, t, mono, cx) {
     return v_flex().flex_1().min_h(0).child(emptyState("Can't read the stash stack", s.error, t, { glyph: "folder", error: true }));
   }
   if (s.loading && !s.list) {
-    return v_flex().flex_1().min_h(0).child(emptyState("Reading the stash stack…", "Saved working directories appear newest first.", t, { glyph: "folder" }));
+    return v_flex().flex_1().min_h(0).child(emptyState("Reading the stash stack\u2026", "Saved working directories appear newest first.", t, { glyph: "folder" }));
   }
   const list = s.list ?? [];
   const body = () => {
@@ -184,7 +184,7 @@ export function renderStashes(app, t, mono, cx) {
     return div().relative().size_full()
       .on_mouse_down("left", (_e, _cx) => app.handle.focus())
       .child(v_virtual_list(app.ids.stashes, list.length, STASH_ROW, (i) => String(list[i]?.oid ?? i),
-        (range) => list.slice(range.start, range.end).map((entry, k) => stashRow(app, entry, s.selected === entry.oid, t)))
+        (range) => list.slice(range.start, range.end).map((entry, k) => stashRow(app, entry, s.selected === entry.oid, t, mono)))
         .track_scroll(app.stashesScroll)
         .on_item_click((oid, cx) => app.selectStash(oid, cx))
         .absolute().inset_0().size_full())
@@ -195,7 +195,7 @@ export function renderStashes(app, t, mono, cx) {
     .child(metricText(`${list.length} saved`, t))
     .child(div().flex_1())
     .when(Boolean(s.error), (e) => e.child(div().max_w(240).truncate().text_size(10).text_color(t.ansi1).child(s.error)))
-    .when(s.loading, (e) => e.child(div().text_size(10).text_color(t.dim).child("reading…")))
+    .when(s.loading, (e) => e.child(div().text_size(10).text_color(t.dim).child("reading\u2026")))
     .child(iconButton("gcs-refresh", "rotate-cw", "", (cx) => app.refreshStashes(cx), t, { compact: true }));
   if (app.narrow) {
     return v_flex().flex_1().min_h(0)

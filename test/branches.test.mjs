@@ -251,6 +251,39 @@ test("writeSwitch() reports a blocked switch", async () => {
   assert.equal(sh(dir, ["stash", "list"]).trim(), "", "nothing is stashed");
 });
 
+test("writeSwitch() reports a switch blocked by many untracked files as blocked", async () => {
+  const { dir, repo, ahead } = await fresh();
+  // Git lists every colliding file under its header line, so with more than
+  // a few the header falls outside the message's tail.
+  const files = Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`u${i}.txt`, `tracked ${i}\n`]));
+  sh(dir, ["checkout", "-q", "-b", "many"]);
+  const tip = commit(dir, "many files", { day: 5, files });
+  sh(dir, ["checkout", "-q", "main"]);
+  for (const name of Object.keys(files)) write(dir, name, "untracked\n");
+  const blocked = await writeSwitch(repo, {
+    mode: "switch", name: "many", targetSha: tip, head: ahead, branch: "main",
+  });
+  assert.equal(blocked.code, "blocked", blocked.message);
+  assert.equal(branchOf(dir), "main");
+});
+
+test("writeSwitch() discard: many untracked files in the way after the review block", async () => {
+  const { dir, repo, ahead } = await fresh();
+  const files = Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`u${i}.txt`, `tracked ${i}\n`]));
+  sh(dir, ["checkout", "-q", "-b", "many"]);
+  const tip = commit(dir, "many files", { day: 5, files });
+  sh(dir, ["checkout", "-q", "main"]);
+  const review = (await readChanges(repo)).review;
+  for (const name of Object.keys(files)) write(dir, name, "untracked\n");
+  const blocked = await writeSwitch(repo, {
+    mode: "switch", name: "many", targetSha: tip, head: ahead, branch: "main", local: "discard", review,
+  });
+  assert.equal(blocked.code, "blocked", blocked.message);
+  assert.match(blocked.message, /would be overwritten/);
+  assert.equal(branchOf(dir), "main");
+  assert.equal(readFileSync(join(dir, "u0.txt"), "utf8"), "untracked\n", "nothing was deleted");
+});
+
 test("writeSwitch() offers the worktree that holds a checked-out branch", async () => {
   const { dir, repo, ahead, featureTip } = await fresh();
   const linked = temp("br-hold-");

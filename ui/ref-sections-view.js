@@ -16,7 +16,7 @@ const folderName = (path) => asPath(path).split("/").at(-1);
 const displayRef = (ref) => ref.replace(/^refs\/(heads|remotes)\//, "");
 
 const small = (text, color, opts = {}) => div().flex_none().when(Boolean(opts.max), (e) => e.max_w(opts.max).truncate())
-  .text_size(9.5).text_color(color).when(Boolean(opts.mono), (e) => e.font_family("Consolas")).child(text);
+  .text_size(9.5).text_color(color).when(Boolean(opts.mono), (e) => e.font_family(opts.mono)).child(text);
 
 function counts(row, t) {
   if (row.gone) return [small("gone", t.ansi1)];
@@ -53,7 +53,7 @@ function remoteHeader(item, active, t) {
     .child(div().flex_1().min_w(0).truncate().text_size(9.5).text_color(t.dim).child(row.url ?? ""));
 }
 
-function remoteRow(item, active, t, narrow) {
+function remoteRow(item, active, t, narrow, mono) {
   const { row } = item;
   const name = row.branch ?? (row.remote ? row.name.slice(row.remote.length + 1) : row.name);
   return h_flex().id(`grs-row-${item.key}`).h(REF_ROW).w_full().flex_none().pl(26).pr(10).gap(7).items_center()
@@ -61,20 +61,20 @@ function remoteRow(item, active, t, narrow) {
     .when(active, (e) => e.bg(t.selected)).when(!active, (e) => e.hover((s) => s.bg(t.hover)))
     .child(svg(icon("branch")).size(11).flex_none().text_color(active ? t.accent : t.muted))
     .child(div().flex_none().max_w(narrow ? 140 : 240).truncate().text_color(active ? t.accent : t.foreground).child(name))
-    .child(small((row.sha ?? "").slice(0, 7), t.dim, { mono: true }))
+    .child(small((row.sha ?? "").slice(0, 7), t.dim, { mono }))
     .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.muted).child(narrow ? "" : row.subject ?? ""))
     .when(Boolean(item.trackedBy), (e) => e.child(small(`tracked by ${item.trackedBy}`, t.ansi4, { max: narrow ? 90 : 160 })))
     .child(small(ago(row.date), t.dim));
 }
 
-function row(item, active, t, narrow) {
+function row(item, active, t, narrow, mono) {
   if (item.group === "remotehost") return remoteHeader(item, active, t);
-  if (item.group === "remote") return remoteRow(item, active, t, narrow);
+  if (item.group === "remote") return remoteRow(item, active, t, narrow, mono);
   return branchRow(item, active, t, narrow);
 }
 
 /** Branches (`section` "branches") or Remotes ("remotes"). */
-export function renderRefSection(app, t, section) {
+export function renderRefSection(app, t, section, mono) {
   const refs = app.refSections;
   const { list } = refs;
   const rows = refs.rows[section];
@@ -106,7 +106,7 @@ export function renderRefSection(app, t, section) {
     .when(rows.length > 0, (e) => e.child(div().flex_1().min_h(0).relative()
       .on_mouse_down("left", (ev) => refs.pressed(ev))
       .child(v_virtual_list(id, rows.length, REF_ROW, (i) => rows[i]?.key ?? String(i),
-        ({ start, end }) => rows.slice(start, end).map((item) => row(item, item.key === selectedKey, t, narrow)))
+        ({ start, end }) => rows.slice(start, end).map((item) => row(item, item.key === selectedKey, t, narrow, mono)))
         .track_scroll(refs.scroll[section])
         .on_item_click((key, cx) => refs.click(section, key, list, cx))
         .absolute().inset_0().size_full())

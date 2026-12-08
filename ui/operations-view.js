@@ -37,13 +37,13 @@ export function operationBar(app, t) {
       primary: action === "continue" && app.agentJob.ready(c),
     });
   return v_flex().flex_none()
-    .when(Boolean(op || conflict), (e) => e.child(bar("gcc-operation", parts.join(" · "), conflict ? t.ansi1 : t.blocked, t)
-      .when(conflict > 0, (b) => b.child(actionButton("gcc-operation-resolve", "Resolve…",
+    .when(Boolean(op || conflict), (e) => e.child(bar("gcc-operation", parts.join(" \u00B7 "), conflict ? t.ansi1 : t.blocked, t)
+      .when(conflict > 0, (b) => b.child(actionButton("gcc-operation-resolve", "Resolve\u2026",
         (cx) => app.conflict.openPrompt(cx), t, { compact: true, disabled })))
       .when(Boolean(op && op.name !== "sequencer"), (b) => b
         .child(button("continue", "Continue", conflict > 0))
         .when(canSkipOperation(op), (row) => row.child(button("skip", "Skip")))
-        .child(button("abort", "Abort…")))))
+        .child(button("abort", "Abort\u2026")))))
     .when(c.bisect, (e) => e.child(bar("gcc-bisect", "Bisect in progress", t.blocked, t)
       .child(actionButton("gcc-bisect-reset", "Reset", (cx) => app.requestOperation("bisect-reset", cx), t,
         { compact: true, disabled: disabled || Boolean(op || conflict) }))));
@@ -54,8 +54,8 @@ export function operationDialog(app, t) {
   const title = ask.action === "continue" ? "Continue with these files?"
     : ask.action === "skip" ? "Skip this step?"
     : `Abort ${(titles[ask.review.operation.name] ?? "operation").toLowerCase()}?`;
-  const note = ask.action === "skip" ? "Skipping discards this step’s changes and conflict resolutions."
-    : "Aborting discards the operation’s changes and conflict resolutions and returns to its starting point.";
+  const note = ask.action === "skip" ? "Skipping discards this step\u2019s changes and conflict resolutions."
+    : "Aborting discards the operation\u2019s changes and conflict resolutions and returns to its starting point.";
   const warningList = (label, paths) => v_flex().gap(4)
     .child(div().text_size(11).font_semibold().text_color(t.muted).child(label))
     .child(div().text_size(11).text_color(t.foreground).child(paths.join("\n")));

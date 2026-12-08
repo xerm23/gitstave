@@ -110,7 +110,7 @@ test("the split menu opens with Commit disabled and Amend prefills an empty inde
   assert.equal(words(find("gcc-commit")), "Amend commit");
   assert.equal(app.commitSubject.value(), "First subject");
   assert.equal(app.commitBody.value(), "First body");
-  assert.match(words(find("gcc-chip-amend")), /Amend ×/);
+  assert.match(words(find("gcc-chip-amend")), /Amend \u00D7/);
   app.commitSubject.set_value("Amended");
   click("gcc-commit");
   await settle();
@@ -416,7 +416,7 @@ test("the message agent reads a staged snapshot, fills only an untouched form, a
       return { code: 0, stdout: '{"address":"draft-agent"}', stderr: "" };
     }
     assert.deepEqual(args, ["read", "--lines", "100", "draft-agent"]);
-    return { code: 0, stdout: `• ${label}_BEGIN\n  Suggested subject\n\n  Suggested body\n  ${label}_END\n`, stderr: "" };
+    return { code: 0, stdout: `\u2022 ${label}_BEGIN\n  Suggested subject\n\n  Suggested body\n  ${label}_END\n`, stderr: "" };
   };
   const start = async () => {
     host.bench.terminals = [];
@@ -450,6 +450,73 @@ test("the message agent reads a staged snapshot, fills only an untouched form, a
   assert.equal(app.commitSubject.value(), "");
   assert.equal(run(root, "rev-parse", "HEAD"), head);
   assert.deepEqual(run(root, "diff", "--cached", "--name-only").split("\n"), ["other.txt", "stage.txt"]);
+});
+
+test("the message agent's file wins over wrapped screen lines and keeps the body's indentation", async (t) => {
+  const ui = await fixture(t);
+  const { root, app, click, settle, refresh, host } = ui;
+  stageFile(root);
+  await refresh();
+  host.bench.knownAgents = () => [{ key: "codex", name: "Codex", installed: true, run: ["codex"] }];
+  let label, cwd, task, reads = 0;
+  const subject = "A subject that is much wider than the terminal it was printed in";
+  host.bench.hc = (args) => {
+    if (args[0] === "run") {
+      label = args.find((value) => value.startsWith("gitstave.message=")).split("=")[1];
+      cwd = args[args.indexOf("--cwd") + 1];
+      task = args.join(" ");
+      return { code: 0, stdout: '{"address":"file-agent"}', stderr: "" };
+    }
+    reads++;
+    // The screen wraps the subject; only the file has it whole.
+    return { code: 0, stdout: `${label}_BEGIN\nA subject that is much\nwider\n${label}_END\n`, stderr: "" };
+  };
+  host.bench.terminals = [];
+  click("gcc-commit-arrow");
+  click("gcc-commit-message-agent");
+  await settle();
+  click("gcc-message-agent-0");
+  await settle();
+  assert.match(task, new RegExp(`${label}\\.msg`));
+  writeFileSync(join(cwd, label + ".msg"), `${subject}\r\n\r\n- item\r\n    indented detail\r\n`);
+  host.bench.terminals = [{ labels: { "gitstave.message": label }, address: "file-agent", state: "live", status: "done", turn: 1 }];
+  app.messageAgent.tick(host.cx);
+  await settle();
+  assert.equal(reads, 0);
+  assert.equal(app.commitSubject.value(), subject);
+  assert.equal(app.commitBody.value(), "- item\n    indented detail");
+  assert.throws(() => readFileSync(join(cwd, label + ".msg")));
+});
+
+test("the external diff snapshots index and HEAD blobs in checkout form", async (t) => {
+  const { root, host } = await fixture(t);
+  const { externalDiff } = await import("../ui/outside.js");
+  run(root, "config", "core.autocrlf", "true");
+  writeFileSync(join(root, "crlf.txt"), "one\r\ntwo\r\n");
+  run(root, "add", "crlf.txt");
+  run(root, "commit", "-qm", "crlf");
+  const head = run(root, "rev-parse", "HEAD");
+  const real = host.bench.exec;
+  const seen = [];
+  host.bench.exec = async (program, args, options) => {
+    const view = args.indexOf("gitstave-view");
+    if (view >= 0) {
+      seen.push(readFileSync(args[view + 3], "utf8"));
+      return { code: 1, stdout: "", stderr: "no editor" };
+    }
+    if (args.includes("gitstave-snapshot")) assert.ok(args.some((a) => a.includes("cat-file --filters")));
+    return real(program, args, options);
+  };
+  try {
+    writeFileSync(join(root, "crlf.txt"), "one\r\ntwo\r\nthree\r\n");
+    assert.equal(await externalDiff({ root, head }, { path: "crlf.txt", group: "unstaged", code: "M" }), "no editor");
+    run(root, "add", "crlf.txt");
+    assert.equal(await externalDiff({ root, head }, { path: "crlf.txt", group: "staged", code: "M" }), "no editor");
+  } finally {
+    host.bench.exec = real;
+  }
+  // Both the index side and the HEAD side come out with CRLF, like the file.
+  assert.deepEqual(seen, ["one\r\ntwo\r\n", "one\r\ntwo\r\n"]);
 });
 
 test("an agent claim disables the commit button and dims Stashes Apply and Drop", async (t) => {
@@ -490,7 +557,7 @@ test("Commit all and Skip hooks have removable chips and reset after a commit", 
   assert.equal(words(find("gcc-commit")), "Commit 0 files");
   click("gcc-commit-arrow");
   click("gcc-commit-skip-hooks");
-  assert.match(words(find("gcc-chip-skip-hooks")), /Skip hooks ×/);
+  assert.match(words(find("gcc-chip-skip-hooks")), /Skip hooks \u00D7/);
   click("gcc-chip-skip-hooks");
   assert.equal(find("gcc-chip-skip-hooks"), null);
   click("gcc-commit-arrow");
@@ -528,18 +595,18 @@ test("switching worktrees and repositories resets one-shot modes and remembers S
   assert.equal(find("gcc-chip-amend"), null);
   assert.equal(find("gcc-chip-skip-hooks"), null);
   click("gcc-commit-arrow");
-  assert.match(words(find("gcc-commit-signoff")), /✓/);
+  assert.match(words(find("gcc-commit-signoff")), /\u2713/);
   click("gcc-commit-amend");
   await settle();
   app.openPath(host.cx, other);
   await settle();
   assert.equal(find("gcc-chip-amend"), null);
   click("gcc-commit-arrow");
-  assert.doesNotMatch(words(find("gcc-commit-signoff")), /✓/);
+  assert.doesNotMatch(words(find("gcc-commit-signoff")), /\u2713/);
   app.openPath(host.cx, root);
   await settle();
   click("gcc-commit-arrow");
-  assert.match(words(find("gcc-commit-signoff")), /✓/);
+  assert.match(words(find("gcc-commit-signoff")), /\u2713/);
 });
 
 test("Recent messages fills an empty draft and asks before replacing typed text", async (t) => {

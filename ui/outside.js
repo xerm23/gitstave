@@ -4,7 +4,8 @@ import { PATCH_DIR, validPath } from "../changes.js";
 import { mkdir } from "fs/promises";
 
 const onWindows = () => window()?.platform === "windows";
-const psLiteral = value => "'" + String(value).replace(/['‘’‚‛]/g, "$&$&") + "'";
+const psLiteral = value => "'" + String(value).replace(/['\u2018\u2019\u201A\u201B]/g, "$&$&") + "'";
+const REVEAL_FOLDERS = 5;
 const inside = (dir, rel) => dir.replace(/[\\/]+$/, "") + "/" + rel;
 
 export async function diffToolSetting() {
@@ -53,20 +54,26 @@ export async function revealPaths(root, paths, { deleted = [] } = {}) {
       "Start-Process explorer.exe -ErrorAction Stop -ArgumentList " + psLiteral(arg)]);
     if (result.code !== 0) return "File Explorer could not reveal the file.";
   }
-  for (const folder of folders) {
+  // One Explorer window per folder: open at most REVEAL_FOLDERS of them.
+  const opening = [...folders].slice(0, REVEAL_FOLDERS);
+  for (const folder of opening) {
     const error = await openWithDefault(folder);
     if (error) return error;
   }
+  const skipped = folders.size - opening.length;
+  if (skipped > 0) return `Opened ${opening.length} folders; ${skipped} more ${skipped === 1 ? "was" : "were"} not opened.`;
   return null;
 }
 
 // The shell supplied with Git on Windows receives paths as positional
 // arguments. cat-file streams binary blobs and link targets into regular
-// files. "./" keeps MSYS from rewriting names such as k=/y.
+// files. "./" keeps MSYS from rewriting names such as k=/y. Blobs go
+// through --filters, so both sides are in checkout form (autocrlf,
+// clean/smudge, LFS) like the working file.
 async function snapshot(repo, kind, name, target) {
   const script = 'alias.gitstave-snapshot=!f() { case "$1" in '
-    + 'empty) : > "$3";; index) git cat-file blob ":./$2" > "$3";; '
-    + 'head) git cat-file blob "$4:./$2" > "$3";; '
+    + 'empty) : > "$3";; index) git cat-file --filters --path="./$2" ":./$2" > "$3";; '
+    + 'head) git cat-file --filters --path="./$2" "$4:./$2" > "$3";; '
     + 'worktree) if test -L "$2"; then link=$(readlink "./$2" && printf .) || return 1; '
     + 'link=${link%?}; printf %s "${link%?}" > "$3"; else test -f "$2" && cat "./$2" > "$3"; fi;; esac; }; f';
   const res = await git(repo.root, ["-c", script, "gitstave-snapshot", kind, name, target, repo.head || ""]);

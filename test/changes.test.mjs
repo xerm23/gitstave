@@ -11,6 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { gitStubSource } from "./stubs/git-stub.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const modDir = dirname(here);
@@ -24,33 +25,9 @@ cpSync(join(modDir, "undo-record.js"), join(harness, "undo-record.js"));
 // changes.js resolves its patch directory from the app home at load time,
 // so the harness directory stands in for it before the module imports.
 globalThis.__gcAppHome = harness;
-writeFileSync(join(harness, "git.js"), `
-import { execFile } from "node:child_process";
-// changes.js imports the hook timeout from git.js; the harness copy must
-// export it too, and its exec never rejects, so it is only carried along.
-export const HOOK_TIMEOUT_MS = 600_000;
-export function git(cwd, args) {
-  return new Promise((resolve, reject) => {
-    execFile("git", args, { cwd, encoding: "utf8", maxBuffer: 128 * 1024 * 1024, windowsHide: true },
-      (error, stdout, stderr) => {
-        if (error && (error.code === "ENOENT" || error.code === "EACCES")) return reject(error);
-        const code = error ? (typeof error.code === "number" ? error.code : 1) : 0;
-        resolve({ code, stdout: stdout ?? "", stderr: stderr ?? "" });
-      });
-  });
-}
-export function run(command, args, options = {}) {
-  return new Promise((resolve) => {
-    execFile(command, args, { ...options, encoding: "utf8", maxBuffer: 32 * 1024 * 1024, windowsHide: true },
-      (error, stdout, stderr) => {
-        const code = error ? (typeof error.code === "number" ? error.code : 1) : 0;
-        resolve({ code, stdout: stdout ?? "", stderr: stderr ?? "" });
-      });
-  });
-}
-`);
+writeFileSync(join(harness, "git.js"), gitStubSource(modDir));
 
-const { readChanges, changeDiff, writeChanges, filterPatch, writeDiffLines } = await import(pathToFileURL(join(harness, "changes.js")).href);
+const { readChanges, changeDiff, writeChanges, filterPatch, writeDiffLines, patchPathProblem } = await import(pathToFileURL(join(harness, "changes.js")).href);
 
 const fixtures = mkdtempSync(join(tmpdir(), "gc-changes-fixtures-"));
 process.on("exit", () => {
@@ -139,7 +116,7 @@ test("groups staged, unstaged, untracked and conflicted-free rows with an exact 
   write(dir, "b.txt", "b2\n");
   run(dir, "add", "b.txt");
   write(dir, "sp ace [x].txt", "space\n");
-  write(dir, "üñî #1.txt", "unicode\n");
+  write(dir, "\u00FC\u00F1\u00EE #1.txt", "unicode\n");
   write(dir, "-leading.txt", "leading\n");
   write(dir, "e.txt", "intent\n");
   run(dir, "add", "-N", "e.txt");
@@ -173,7 +150,7 @@ test("groups staged, unstaged, untracked and conflicted-free rows with an exact 
   assert.equal(intent.intentToAdd, true);
   assert.equal(intent.untracked, false);
 
-  for (const path of ["sp ace [x].txt", "üñî #1.txt", "-leading.txt"]) {
+  for (const path of ["sp ace [x].txt", "\u00FC\u00F1\u00EE #1.txt", "-leading.txt"]) {
     const entry = entryOf(changes, `unstaged:${path}`);
     assert.ok(entry, `untracked entry for ${path}`);
     assert.equal(entry.untracked, true);
@@ -309,7 +286,7 @@ test("stages only the selected paths, including special names", async () => {
   write(dir, "x.txt", "x2\n");
   write(dir, "y.txt", "y2\n");
   write(dir, "sp ace [x].txt", "space\n");
-  write(dir, "üñî #1.txt", "unicode\n");
+  write(dir, "\u00FC\u00F1\u00EE #1.txt", "unicode\n");
   write(dir, "-leading.txt", "leading\n");
 
   const repo = repoOf(dir);
@@ -317,14 +294,14 @@ test("stages only the selected paths, including special names", async () => {
   const result = await writeChanges(repo, changes.review, "stage", [
     entryOf(changes, "unstaged:x.txt"),
     entryOf(changes, "unstaged:sp ace [x].txt"),
-    entryOf(changes, "unstaged:üñî #1.txt"),
+    entryOf(changes, "unstaged:\u00FC\u00F1\u00EE #1.txt"),
     entryOf(changes, "unstaged:-leading.txt"),
   ], "");
   assert.equal(result.ok, true, result.message);
   assert.equal(result.code, "ok");
 
   const staged = result.changes.groups.staged.map((entry) => entry.path).sort();
-  assert.deepEqual(staged, ["-leading.txt", "sp ace [x].txt", "x.txt", "üñî #1.txt"]);
+  assert.deepEqual(staged, ["-leading.txt", "sp ace [x].txt", "x.txt", "\u00FC\u00F1\u00EE #1.txt"]);
   assert.equal(entryOf(result.changes, "unstaged:y.txt").group, "unstaged");
   assert.equal(read(dir, "y.txt"), "y2\n");
 });
@@ -569,12 +546,12 @@ test("commits the staged index with a multi-line message", async () => {
 
   const repo = repoOf(dir);
   const changes = await readChanges(repo);
-  const result = await writeChanges(repo, changes.review, "commit", [], "subject line\n\nbody: üñî\n");
+  const result = await writeChanges(repo, changes.review, "commit", [], "subject line\n\nbody: \u00FC\u00F1\u00EE\n");
   assert.equal(result.ok, true, result.message);
   assert.notEqual(result.changes.head, changes.head);
   assert.equal(result.changes.stagedCount, 0);
   assert.equal(entryOf(result.changes, "unstaged:two.txt").group, "unstaged");
-  assert.equal(run(dir, "log", "-1", "--format=%B").trim(), "subject line\n\nbody: üñî");
+  assert.equal(run(dir, "log", "-1", "--format=%B").trim(), "subject line\n\nbody: \u00FC\u00F1\u00EE");
   const files = run(dir, "show", "--name-only", "--format=").trim().split("\n");
   assert.deepEqual(files, ["one.txt"]);
 });
@@ -865,7 +842,7 @@ test("stages the picked hunk's lines without staging the rest of the file", asyn
   assert.equal(result.code, "ok");
   assert.ok(result.changes);
   // The patch file is written into the app home's granted .patches directory
-  // — under mods/gitstave, the layout the real installed location uses — and
+  // - under mods/gitstave, the layout the real installed location uses - and
   // unlinked after the apply, so the directory exists and ends empty.
   const patches = join(harness, "mods", "gitstave", ".patches");
   assert.ok(existsSync(patches));
@@ -987,8 +964,169 @@ test("refuses a line write on an untracked file or with nothing picked", async (
   assert.equal(nothing.code, "nothing");
 });
 
+test("stages and discards picked lines of a file stored with CRLF, keeping its CRs", async () => {
+  const dir = newRepo();
+  write(dir, "c.txt", "one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\nseven\r\n");
+  commitAll(dir, "crlf");
+  write(dir, "c.txt", "one\r\nTWO\r\nthree\r\nfour\r\nfive\r\nsix\r\nSEVEN\r\n");
+  const repo = repoOf(dir);
+  const changes = await readChanges(repo);
+  const entry = entryOf(changes, "unstaged:c.txt");
+  const diff = await changeDiff(repo, entry);
+  assert.match(diff.text, /\+TWO\r\n/);
+  const { rows } = rowsOf(diff.text);
+
+  const staged = await writeDiffLines(repo, changes.review, entry, "stage", diff.text,
+    [rows.indexOf("-two"), rows.indexOf("+TWO")]);
+  assert.equal(staged.code, "ok", staged.message);
+  assert.equal(tryRun(dir, "show", ":c.txt").stdout, "one\r\nTWO\r\nthree\r\nfour\r\nfive\r\nsix\r\nseven\r\n");
+
+  const next = await readChanges(repo);
+  const unstagedEntry = entryOf(next, "unstaged:c.txt");
+  const rest = await changeDiff(repo, unstagedEntry);
+  const restRows = rowsOf(rest.text).rows;
+  const discarded = await writeDiffLines(repo, next.review, unstagedEntry, "discard", rest.text,
+    [restRows.indexOf("-seven"), restRows.indexOf("+SEVEN")]);
+  assert.equal(discarded.code, "ok", discarded.message);
+  assert.equal(readFileSync(join(dir, "c.txt"), "latin1"), "one\r\nTWO\r\nthree\r\nfour\r\nfive\r\nsix\r\nseven\r\n");
+});
+
+test("refuses a line Stage on a file that is not UTF-8 and leaves the index alone", async () => {
+  const dir = newRepo();
+  writeFileSync(join(dir, "l.txt"), Buffer.from("one\ntwo\n", "latin1"));
+  commitAll(dir, "latin1");
+  writeFileSync(join(dir, "l.txt"), Buffer.from("one\ntwo\ncaf\u00E9\n", "latin1"));
+  const repo = repoOf(dir);
+  const changes = await readChanges(repo);
+  const entry = entryOf(changes, "unstaged:l.txt");
+  const diff = await changeDiff(repo, entry);
+  assert.ok(diff.text.includes("\uFFFD"));
+  const { rows } = rowsOf(diff.text);
+  const picked = rows.map((row, i) => (row.startsWith("+") ? i : -1)).filter((i) => i >= 0);
+  const result = await writeDiffLines(repo, changes.review, entry, "stage", diff.text, picked);
+  assert.equal(result.code, "unsupported");
+  assert.match(result.message, /not valid UTF-8 or contains U\+FFFD/);
+  assert.equal(tryRun(dir, "show", ":l.txt").stdout, "one\ntwo\n");
+});
+
+test("patchPathProblem accepts only a/ and b/ headers naming the entry", () => {
+  const body = "@@ -1 +1 @@\n-a\n+b\n";
+  const patch = (from, to) => `diff --git x y\n--- ${from}\n+++ ${to}\n${body}`;
+  assert.equal(patchPathProblem(patch("a/sub/a.txt", "b/sub/a.txt"), "sub/a.txt"), null);
+  assert.equal(patchPathProblem(patch("/dev/null", "b/new.txt"), "new.txt"), null);
+  assert.equal(patchPathProblem(patch("a/gone.txt", "/dev/null"), "gone.txt"), null);
+  assert.equal(patchPathProblem(patch("a/old name.txt\t", "b/new name.txt\t"), "new name.txt"), null);
+  assert.equal(patchPathProblem(patch("\"a/t\\tb\"", "\"b/t\\tb\""), "t\tb"), null);
+  // diff.noprefix: git apply -p1 would strip "sub/" and hit the root a.txt.
+  assert.match(patchPathProblem(patch("sub/a.txt", "sub/a.txt"), "sub/a.txt"), /another file/);
+  assert.match(patchPathProblem(patch("a/other.txt", "b/other.txt"), "sub/a.txt"), /another file/);
+  assert.match(patchPathProblem(patch("a/gone.txt", "/dev/null"), "other.txt"), /another file/);
+  assert.match(patchPathProblem(body, "a.txt"), /another file/);
+});
+
+test("a line Stage under diff.noprefix never writes another file", async () => {
+  const dir = newRepo();
+  write(dir, "a.txt", "same\n");
+  write(dir, "sub/a.txt", "same\n");
+  commitAll(dir, "twins");
+  run(dir, "config", "diff.noprefix", "true");
+  write(dir, "sub/a.txt", "changed\n");
+  const repo = repoOf(dir);
+  const changes = await readChanges(repo);
+  const entry = entryOf(changes, "unstaged:sub/a.txt");
+  const diff = await changeDiff(repo, entry);
+  const { rows } = rowsOf(diff.text);
+  const result = await writeDiffLines(repo, changes.review, entry, "stage", diff.text,
+    [rows.indexOf("-same"), rows.indexOf("+changed")]);
+  // Refused by the header check, or (once the read pins its prefixes) staged
+  // on the right file; never staged on the root a.txt.
+  assert.equal(tryRun(dir, "show", ":a.txt").stdout, "same\n");
+  if (result.code === "ok") assert.equal(tryRun(dir, "show", ":sub/a.txt").stdout, "changed\n");
+  else {
+    assert.equal(result.code, "stale");
+    assert.equal(tryRun(dir, "show", ":sub/a.txt").stdout, "same\n");
+  }
+});
+
 // ---- cleanup ---------------------------------------------------------------
 
 test("finished", () => {
   assert.ok(true);
+});
+
+// ---- user diff config is pinned out (H1, H4, L1) ----------------------------
+
+async function stageRow(dir, key, row) {
+  const repo = repoOf(dir);
+  const changes = await readChanges(repo);
+  const entry = entryOf(changes, key);
+  const diff = await changeDiff(repo, entry);
+  const { rows } = rowsOf(diff.text);
+  assert.ok(rows.includes(row), `row ${row} in ${diff.text}`);
+  const result = await writeDiffLines(repo, changes.review, entry, "stage", diff.text, [rows.indexOf(row)]);
+  return { diff, result };
+}
+
+test("diff.noprefix: a line Stage on sub/a.txt stages that file, not the root a.txt", async () => {
+  const dir = newRepo();
+  write(dir, "a.txt", "one\n");
+  write(dir, "sub/a.txt", "one\n");
+  commitAll(dir, "two files");
+  run(dir, "config", "diff.noprefix", "true");
+  write(dir, "sub/a.txt", "one\nTWO\n");
+  const { result } = await stageRow(dir, "unstaged:sub/a.txt", "+TWO");
+  assert.equal(result.code, "ok");
+  assert.equal(tryRun(dir, "show", ":sub/a.txt").stdout, "one\nTWO\n");
+  assert.equal(tryRun(dir, "show", ":a.txt").stdout, "one\n");
+});
+
+test("color.ui=always: the Changes diff has no escapes and a line Stage works", async () => {
+  const dir = newRepo();
+  write(dir, "p.txt", "one\n");
+  commitAll(dir, "p");
+  run(dir, "config", "color.ui", "always");
+  run(dir, "config", "color.diff", "always");
+  write(dir, "p.txt", "one\nTWO\n");
+  const { diff, result } = await stageRow(dir, "unstaged:p.txt", "+TWO");
+  assert.doesNotMatch(diff.text, /\x1b/);
+  assert.equal(result.code, "ok");
+  assert.equal(tryRun(dir, "show", ":p.txt").stdout, "one\nTWO\n");
+});
+
+test("diff.external: the Changes diff is still Git's unified diff", async () => {
+  const dir = newRepo();
+  write(dir, "p.txt", "one\n");
+  commitAll(dir, "p");
+  run(dir, "config", "diff.external", "echo EXTERNAL");
+  write(dir, "p.txt", "one\nTWO\n");
+  const { diff, result } = await stageRow(dir, "unstaged:p.txt", "+TWO");
+  assert.doesNotMatch(diff.text, /EXTERNAL/);
+  assert.match(diff.text, /^@@ -1 \+1,2 @@/m);
+  assert.equal(result.code, "ok");
+});
+
+test("a textconv driver does not change the diff a line Stage applies", async () => {
+  const dir = newRepo();
+  write(dir, ".gitattributes", "*.txt diff=upper\n");
+  write(dir, "p.txt", "one\n");
+  commitAll(dir, "p");
+  run(dir, "config", "diff.upper.textconv", "sed s/^/CONV:/");
+  write(dir, "p.txt", "one\nTWO\n");
+  const { diff, result } = await stageRow(dir, "unstaged:p.txt", "+TWO");
+  assert.doesNotMatch(diff.text, /CONV:/);
+  assert.equal(result.code, "ok");
+  assert.equal(tryRun(dir, "show", ":p.txt").stdout, "one\nTWO\n");
+});
+
+test("diff.suppressBlankEmpty: blank context lines stay single-space rows", async () => {
+  const dir = newRepo();
+  write(dir, "p.txt", "a\n\nb\nc\n");
+  commitAll(dir, "p");
+  run(dir, "config", "diff.suppressBlankEmpty", "true");
+  write(dir, "p.txt", "a\n\nB\nc\n");
+  const repo = repoOf(dir);
+  const changes = await readChanges(repo);
+  const diff = await changeDiff(repo, entryOf(changes, "unstaged:p.txt"));
+  const { rows } = rowsOf(diff.text);
+  assert.deepEqual(rows, ["@@ -1,4 +1,4 @@", " a", " ", "-b", "+B", " c"]);
 });

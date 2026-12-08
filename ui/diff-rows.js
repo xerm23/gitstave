@@ -6,26 +6,55 @@
 // side-by-side layout pairs the same runs into two visual columns.
 import { languageOf, tokenizeLine, WHOLE_FILE_LINES } from "./syntax.js";
 
+// A line's CR is dropped for display but remembered: the n-th "-" of a run
+// and the n-th "+" after it whose text matches but whose ending differs both
+// get `eol`, "CRLF" or "LF" for that row's own ending, so the view can say why
+// an identical-looking pair is a change. The CR never adds a row, so indexes
+// match filterPatch in changes.js.
 export function parseDiffRows(text) {
-  const lines = String(text ?? "").replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n");
+  const lines = String(text ?? "").replace(/\n$/, "").split("\n");
   const first = lines.findIndex((line) => line.startsWith("@@"));
   if (first < 0) return [];
   let oldLine = 0, newLine = 0;
   const rows = [];
-  for (const line of lines.slice(first)) {
+  let removed = [], added = [];
+  const pairEol = () => {
+    const n = Math.min(removed.length, added.length);
+    for (let k = 0; k < n; k++) {
+      const [a, aCr] = removed[k], [b, bCr] = added[k];
+      if (aCr !== bCr && a.text === b.text) { a.eol = aCr ? "CRLF" : "LF"; b.eol = bCr ? "CRLF" : "LF"; }
+    }
+    removed = []; added = [];
+  };
+  for (const raw of lines.slice(first)) {
+    const cr = raw.endsWith("\r");
+    const line = cr ? raw.slice(0, -1) : raw;
     const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)?/.exec(line);
     if (hunk) {
+      pairEol();
       oldLine = Number(hunk[1]);
       newLine = Number(hunk[2]);
       rows.push({ kind: "@", text: line });
       continue;
     }
     const kind = line[0];
-    if (kind === "-") rows.push({ kind: "-", number: oldLine++, text: line.slice(1) || " " });
-    else if (kind === "+") rows.push({ kind: "+", number: newLine++, text: line.slice(1) || " " });
-    else if (kind === " ") { oldLine++; rows.push({ kind: " ", number: newLine++, text: line.slice(1) || " " }); }
-    else rows.push({ kind: "", text: line });
+    if (kind === "-") {
+      if (added.length) pairEol();
+      const row = { kind: "-", number: oldLine++, text: line.slice(1) || " " };
+      removed.push([row, cr]);
+      rows.push(row);
+    } else if (kind === "+") {
+      const row = { kind: "+", number: newLine++, text: line.slice(1) || " " };
+      added.push([row, cr]);
+      rows.push(row);
+    } else if (kind === "\\") rows.push({ kind: "", text: line });
+    else {
+      pairEol();
+      if (kind === " ") { oldLine++; rows.push({ kind: " ", number: newLine++, text: line.slice(1) || " " }); }
+      else rows.push({ kind: "", text: line });
+    }
   }
+  pairEol();
   return rows;
 }
 
@@ -50,7 +79,7 @@ const decoCache = new WeakMap();
 // Rows lexed per call. The host interrupts a script that runs too long, and
 // this pass runs inside a render: one whole-diff pass over a big file outruns
 // the budget, the interrupted render never reaches its cache write, and every
-// later render retries the same work and is interrupted again — the view can
+// later render retries the same work and is interrupted again - the view can
 // no longer be re-rendered at all. A slice is small enough that no single
 // call can approach the budget; every render advances one slice, and the
 // controller's timer pumps the rest between frames.
@@ -129,7 +158,7 @@ function lexRows(rows, entry, deadline) {
 
 // Word-marks the removed/added pairs inside the rows lexed so far. A run of
 // removed rows followed by a run of added ones is one edit, paired by
-// position, with just the differing words marked on both sides — the way
+// position, with just the differing words marked on both sides - the way
 // delta's word diff does. A run that touches the lexed frontier waits for the
 // rows after it rather than marking half of it. The run in progress lives on
 // the entry (`run`: where it starts, where its scan has reached, the next pair

@@ -110,15 +110,15 @@ test("remote actions fetch, fast-forward and push using a linked worktree", asyn
   assert.deepEqual(await counts(), [1, 1]);
 });
 
-// A push the host rejected — a timeout while a pre-push hook still runs — is
+// A push the host rejected - a timeout while a pre-push hook still runs - is
 // never a plain failure: Git may have landed it, and Git may still be
 // running. The tests lower the stub host's exec cap (Herdr's own rejection
 // comes at ten minutes) so a hook sleeping past it produces a real rejection.
 function slowHook(dir, file, seconds, fail = false) {
   const path = join(dir, ...file.split("/"));
   // `fail` makes the hook refuse the action once its sleep ends, so a Git
-  // process the host cut off mid-hook — which on Windows then finishes and
-  // resumes — can never make the push the test says was not made.
+  // process the host cut off mid-hook - which on Windows then finishes and
+  // resumes - can never make the push the test says was not made.
   writeFileSync(path, `#!/bin/sh\nsleep ${seconds}${fail ? "\nexit 1" : ""}\n`);
   chmodSync(path, 0o755);
 }

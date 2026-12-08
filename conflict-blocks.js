@@ -1,5 +1,9 @@
-const marker = /^([<|=>])\1{6}(?: |$)/;
-const markerLike = /^([<|=>])\1{2,}(?:\s|$)/;
+// Only the forms Git writes with the default marker size of 7: `<<<<<<<`,
+// `|||||||` and `>>>>>>>` followed by a space or the line end, and `=======`
+// alone on its line (a trailing CR allowed). Longer or shorter runs, such as a
+// setext underline or a `>>> f()` doctest, are content. A custom
+// `conflict-marker-size` attribute is not honored: size 7 is assumed.
+const marker = /^(?:([<|>])\1{6}(?: |\r?$)|(=)\2{6}\r?$)/;
 
 export function startConflictParse(text, { maxBytes, maxLines }) {
   const unsupported = typeof text !== "string" || text.length > maxBytes;
@@ -31,12 +35,12 @@ export function parseConflictSlice(state, deadline, limit = 128) {
     state.offset = newline < 0 ? text.length : newline + 1;
     const raw = text.slice(start, state.offset);
     const line = raw.replace(/\r?\n$/, "");
-    const kind = marker.exec(line)?.[1];
+    const found = marker.exec(line);
+    const kind = found ? found[1] ?? found[2] : undefined;
     const block = state.block;
     // A replacement character may be a lossy decode of a binary file.
     state.bytes += utf8Size(raw);
-    if (++state.count > state.maxLines || state.bytes > state.maxBytes || /[\0\ufffd]/.test(raw) ||
-        (!kind && markerLike.test(line))) {
+    if (++state.count > state.maxLines || state.bytes > state.maxBytes || /[\0\ufffd]/.test(raw)) {
       state.unsupported = state.done = true;
     } else if (kind === "<" && !block) {
       state.block = { start, end: null, a: [], b: [], base: null, incoming: null };
@@ -44,7 +48,9 @@ export function parseConflictSlice(state, deadline, limit = 128) {
     } else if (kind === "|" && state.side === "a") {
       block.base = [];
       state.side = "base";
-    } else if (kind === "=" && (state.side === "a" || state.side === "base") && line === "=======") {
+    } else if (kind === "=" && !block) {
+      // A stray `=======` outside a block is content, such as a setext underline.
+    } else if (kind === "=" && (state.side === "a" || state.side === "base")) {
       state.side = "b";
     } else if (kind === ">" && state.side === "b") {
       block.end = state.offset;

@@ -276,7 +276,7 @@ test("a timeout says so in its own words; an error is shown as one", async () =>
     assert.equal(client.search.timedOut, true);
     assert.equal(client.search.error, null);
     const view = bodyOf(client, host);
-    assert.equal(findByText(view, "searching…") != null, false);
+    assert.equal(findByText(view, "searching\u2026") != null, false);
     assert.ok(containsText(view, "30 s limit"), "the timeout is said in the toolbar");
     // The search is not stuck: a narrowed query runs again.
     backend.searchTotal = 5;
@@ -345,7 +345,7 @@ test("an empty or cleared query deactivates the search", async () => {
     assert.equal(await host.settle(), true);
     assert.equal(client.search.active, true);
 
-    // Clearing the field (the × button) drops the results without a read.
+    // Clearing the field (the x button) drops the results without a read.
     const view = bodyOf(client, host);
     findById(view, "gch-search-box")._children.at(-1).attrs.on_click({}, host.cx);
     assert.equal(client.search.active, false);
@@ -479,21 +479,21 @@ test("typing never blanks the list: the graph, then each result, stays until the
     const land = async () => { gates.shift()(); await sleep(30); };
     type(client, host, "a");
     assert.equal(listed(client, host), "graph");
-    assert.ok(containsText(bodyOf(client, host), "searching…"), "the rest before the read is busy too");
+    assert.ok(containsText(bodyOf(client, host), "searching\u2026"), "the rest before the read is busy too");
     enter(client, host);
     await sleep(20);
     assert.equal(listed(client, host), "graph");
-    assert.ok(containsText(bodyOf(client, host), "searching…"));
+    assert.ok(containsText(bodyOf(client, host), "searching\u2026"));
     await land();
     assert.equal(listed(client, host), "results");
-    assert.equal(containsText(bodyOf(client, host), "searching…"), false);
+    assert.equal(containsText(bodyOf(client, host), "searching\u2026"), false);
     for (const text of ["ab", "abc"]) {
       type(client, host, text);
       assert.equal(listed(client, host), "results");
       enter(client, host);
       await sleep(20);
       assert.equal(listed(client, host), "results");
-      assert.ok(containsText(bodyOf(client, host), "searching…"));
+      assert.ok(containsText(bodyOf(client, host), "searching\u2026"));
       await land();
       assert.equal(listed(client, host), "results");
     }
@@ -505,10 +505,10 @@ test("typing never blanks the list: the graph, then each result, stays until the
     assert.equal(listed(client, host), "results");
     await land();
     assert.equal(listed(client, host), "empty");
-    assert.ok(containsText(bodyOf(client, host), "“abcd”"));
+    assert.ok(containsText(bodyOf(client, host), "\u201Cabcd\u201D"));
     // While the next one is read the message keeps naming its own query.
     type(client, host, "abcde");
-    assert.ok(containsText(bodyOf(client, host), "“abcd”"));
+    assert.ok(containsText(bodyOf(client, host), "\u201Cabcd\u201D"));
     // An emptied field goes straight back to the graph.
     type(client, host, "");
     assert.equal(listed(client, host), "graph");
@@ -611,7 +611,7 @@ test("a failed search replaces the held rows and says so; a failed page keeps it
     client.searchRead.started -= 60_000;
     client.housekeeping(host.cx);
     assert.ok(containsText(bodyOf(client, host), "The search was too slow"));
-    assert.equal(containsText(bodyOf(client, host), "searching…"), false);
+    assert.equal(containsText(bodyOf(client, host), "searching\u2026"), false);
   } finally { host.shutdown(); }
 });
 
@@ -626,7 +626,7 @@ test("reopening the same repository mid-search runs the search again", async () 
     client.openPath(host.cx, client.repo.root);
     assert.equal(await host.settle({ quietMs: 600 }), true);
     assert.equal(client.search.results?.length, 5);
-    assert.equal(containsText(bodyOf(client, host), "searching…"), false);
+    assert.equal(containsText(bodyOf(client, host), "searching\u2026"), false);
   } finally { host.shutdown(); }
 });
 

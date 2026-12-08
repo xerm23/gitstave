@@ -34,6 +34,16 @@ test("Git's conflict file is the model and the sides line up beside the result",
   assert.deepEqual([rows[0].left.n, rows[0].mid.n, rows[6].right.n], [1, 1, 6]);
 });
 
+test("setext underlines and doctest lines around a real conflict still give a model", () => {
+  const head = "Title\n=====\n>>> f()\n";
+  const wrap = (text) => head + text;
+  const { model } = buildMergeModel({ original: wrap(original), working: wrap(original),
+    ours: wrap(ours), theirs: wrap(theirs) }, limits);
+  assert.ok(model);
+  assert.equal(model.source, "original");
+  assert.equal(model.count, 1);
+});
+
 test("every pick round-trips through the working file, and Reset puts Git's block back", () => {
   const { model } = build();
   for (const pick of [null, "a", "b", "ab", "ba", { text: "mine\n" }]) {

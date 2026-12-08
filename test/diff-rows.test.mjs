@@ -95,6 +95,23 @@ test("decoration is cached by rows identity and recomputed for another path", ()
   assert.equal(decorateDiffRows(null, "a.js"), null);
 });
 
+test("a pair that differs only in its line ending is flagged with each row's ending", () => {
+  const rows = parseDiffRows([
+    "diff --git a/c.txt b/c.txt", "--- a/c.txt", "+++ b/c.txt",
+    "@@ -1,3 +1,3 @@", " keep\r", "-same", "-gone\r", "+same\r", "+new\r", " tail",
+  ].join("\n") + "\n");
+  assert.deepEqual(rows.map((row) => row.kind), ["@", " ", "-", "-", "+", "+", " "]);
+  assert.equal(rows[1].text, "keep");
+  assert.equal(rows[2].eol, "LF");
+  assert.equal(rows[4].eol, "CRLF");
+  assert.equal(rows[4].text, "same");
+  assert.equal(rows[3].eol, undefined);
+  assert.equal(rows[5].eol, undefined);
+  // Both sides CRLF: a real edit, nothing flagged.
+  const plain = parseDiffRows("@@ -1 +1 @@\n-a\r\n+b\r\n");
+  assert.ok(plain.every((row) => row.eol === undefined));
+});
+
 test("the word band is the palette's foreground at low alpha", () => {
   assert.equal(wordBand({ foreground: "#e6e7e9" }), "#e6e7e92e");
   assert.equal(wordBand({}), "#8080802e");
@@ -129,7 +146,7 @@ test("decoration is sliced and resumable, so no render outruns the host's script
   assert.equal(done, first);
   assert.ok(done[total - 1]?.runs);
   // The straddling pair: the removed row that pairs with the added one is
-  // marked, the second removed row — which has no partner — is not.
+  // marked, the second removed row - which has no partner - is not.
   assert.equal(marked(done[DECO_SLICE - 1].runs), "beta");
   assert.equal(marked(done[DECO_SLICE + 1].runs), "delta");
   assert.equal(done[DECO_SLICE].runs.some((run) => run.word), false);

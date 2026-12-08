@@ -49,6 +49,8 @@ export function watchFolder() {
 export async function readTextFile(path) {
   const failing = globalThis.__gcReadFail?.(path);
   if (failing) throw new Error(failing);
+  // A file Git keeps elsewhere (a reftable ref) reads as missing.
+  if (globalThis.__gcReadMissing?.(path)) return null;
   try {
     return await readFile(path, "utf8");
   } catch (error) {

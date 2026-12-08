@@ -31,8 +31,26 @@ test("diff3 and zdiff3 retain base and accept an empty side and a final marker w
 test("falls back for incomplete, nested, custom-sized, binary and oversized files", () => {
   const block = "<<<<<<< A\none\n=======\ntwo\n>>>>>>> B\n";
   const invalid = [block + "<<<<<<< A\npartial", "<<<<<<< A\n" + block, block.replaceAll("<<<<<<<", "<<<<<<<<<<"),
-    block + "<<< A\n===\n>>> B", block + "\0", block + "\ufffd", block + "||||||| orphan", "plain"];
+    block + "=======\n>>>>>>> B\n", block + "\0", block + "\ufffd", block + "||||||| orphan", "plain"];
   for (const text of invalid) assert.deepEqual(parse(text).blocks, [], text);
   assert.equal(parse(block, { maxLines: 4 }).unsupported, true);
-  assert.equal(parse(block + "😀", { maxBytes: block.length + 3 }).unsupported, true);
+  assert.equal(parse(block + "\u{1F600}", { maxBytes: block.length + 3 }).unsupported, true);
+});
+
+test("only Git's size-7 markers count: setext underlines, doctests and stray separators are content", () => {
+  const block = "<<<<<<< A\none\n=======\ntwo\n>>>>>>> B\n";
+  const around = "Title\n=====\n\n>>> f()\n>>>> quote\n<<< A\n===\n=======\n|||\n" + block
+    + "Other\r\n=======\r\n>>> g()\n========\n<<<<<<<<\n";
+  const { blocks, unsupported } = parse(around);
+  assert.equal(unsupported, false);
+  assert.equal(blocks.length, 1);
+  assert.deepEqual(blocks[0].a, ["one\n"]);
+  assert.deepEqual(blocks[0].b, ["two\n"]);
+  assert.equal(blocks[0].incoming, "B");
+  // Content-like lines inside a side stay content too.
+  const inner = parse("<<<<<<< A\nTitle\n=====\n>>> f()\n=======\nx\n>>>>>>>\n");
+  assert.deepEqual(inner.blocks[0].a, ["Title\n", "=====\n", ">>> f()\n"]);
+  assert.equal(inner.blocks[0].incoming, null);
+  // A file with no real conflict has no blocks.
+  assert.equal(parse("Title\n=======\n>>> f()\n").unsupported, true);
 });

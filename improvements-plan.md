@@ -6,7 +6,7 @@ Phase numbers here are new. Sizes are relative: S is one sitting, M a few, L is 
 
 | # | Phase | Size | Depends on | Was |
 |---|---|---|---|---|
-| – | [Done: performance](#done-performance) | | | performance 0 to 4 |
+| - | [Done: performance](#done-performance) | | | performance 0 to 4 |
 | 1 | [Fixes](#phase-1-fixes) | S | | feature 0, plus new |
 | 2 | [Watch, render and cache](#phase-2-watch-render-and-cache) | M | | performance 5, plus new |
 | 3 | [Continue, skip and abort](#phase-3-continue-skip-and-abort) | M | 1 | feature 1 |
@@ -79,7 +79,7 @@ Performance phases 0 to 4 and bugs B1 to B4 are in `b302bc9`. Numbers are from `
 | Coloring 1,200-character lines | interrupted | 11 ms | `ok` |
 | Staged fingerprint | interrupted at 6,000 files | 3 ms at 9,000 | works |
 | Hold Down through 20 commits | 24 processes | 3 (one commit) | one load |
-| Commits listed after a commit elsewhere | 600 → 100 | 600 → 600 | kept |
+| Commits listed after a commit elsewhere | 600 -> 100 | 600 -> 600 | kept |
 
 **Counts are exact, times are not.** The baseline ran on a busier machine: a bare `git --version` was 27 to 55% faster in the later run. Record a new baseline before phase 2.
 
@@ -125,7 +125,7 @@ Tests: a slow pre-commit and a slow pre-push hook pass the longer timeout to the
 
    This matters most with several agents in sibling worktrees, where each `git add` can otherwise wake three reads.
 
-   **Amendment, from real recorded Windows sequences** (recursive fs.watch on the common directory, git 2.42): a sibling's plain `git add` also reports the bare entry name — a directory mtime change — so the bare entry wakes nothing; an entry appearing or going (`worktree add`, `remove`, `move`, `lock`, `unlock`, `prune`) still wakes meta and refs through its identity files and the bare `worktrees` folder. A bare `refs/heads` report surfaced in the first `git add` long after the branch was created (NTFS flushes directory mtimes lazily), so the bare ref folders wake nothing too: a real ref change always reports the ref file. Replacing HEAD may report only `HEAD.lock` (the commit recordings never show the final name), so the lock keeps waking refs and meta. A rebase's burst overflows the watcher and reports the root: refresh everything, per the host's contract.
+   **Amendment, from real recorded Windows sequences** (recursive fs.watch on the common directory, git 2.42): a sibling's plain `git add` also reports the bare entry name - a directory mtime change - so the bare entry wakes nothing; an entry appearing or going (`worktree add`, `remove`, `move`, `lock`, `unlock`, `prune`) still wakes meta and refs through its identity files and the bare `worktrees` folder. A bare `refs/heads` report surfaced in the first `git add` long after the branch was created (NTFS flushes directory mtimes lazily), so the bare ref folders wake nothing too: a real ref change always reports the ref file. Replacing HEAD may report only `HEAD.lock` (the commit recordings never show the final name), so the lock keeps waking refs and meta. A rebase's burst overflows the watcher and reports the root: refresh everything, per the host's contract.
 2. **Cache the Changes rows (F9).** Build the tree once per entries, query and collapsed folders, and compute the header's selected state on top. Cache `selectedChangeEntries` too, and use `changes.diff.width`, which exists and which the view ignores. Now: `changeRows` 23 ms and rendering Changes 24 ms (worst 32 ms) at 2,500 files.
 3. **Write the changes cache less (F11).** Skip `putChanges` when the fingerprint is unchanged; `refreshChanges` still calls it in that branch. Keep the selection current through `patchChanges`. Store entries once instead of three times (`entries`, `groups`, `conflicts`). Check the entry count before serializing something that cannot fit. Now: 22 ms and 1.36 MB at 1,500 files, which is over the 900,000 cap and dropped.
 4. **Short history keys (F11).** The signature is 61 KB at 1,000 refs and 310 KB at 5,000, and it is the key of the history map and part of the persisted `latest` map. Derive a short key once per snapshot, and compare the full signature before trusting a hit. Change the `v2` storage prefix so old entries are ignored. Now: `putHistory` 15 ms at 1,000 refs and 66 ms at 5,000.
@@ -144,7 +144,7 @@ Today Gitstave detects an operation and blocks committing until it is finished, 
 **UI.** A bar at the top of Changes while an operation is active:
 
 ```text
-⚠ Rebase in progress · step 3 of 7 · 2 conflicts      [Continue] [Skip] [Abort…]
+! Rebase in progress - step 3 of 7 - 2 conflicts      [Continue] [Skip] [Abort...]
 ```
 
 - Continue is disabled while conflicts remain. The bar says how many.
@@ -173,25 +173,25 @@ Files: `changes.js` and its contract header, `ui/app.js`, `ui/changes-view.js`. 
 ### The popup
 
 ```text
-┌ Merge stopped on conflicts ──────────────────────────┐
-│ 4 files need a decision.                             │
-│                                                      │
-│  (•) Let an agent resolve them    [ Claude Code ▾ ]  │
-│  ( ) Resolve them manually                           │
-│                                                      │
-│  [Abort merge…]              [Decide later] [Start]  │
-└──────────────────────────────────────────────────────┘
++ Merge stopped on conflicts --------------------------+
+| 4 files need a decision.                             |
+|                                                      |
+|  (*) Let an agent resolve them    [ Claude Code v ]  |
+|  ( ) Resolve them manually                           |
+|                                                      |
+|  [Abort merge...]              [Decide later] [Start]  |
++------------------------------------------------------+
 ```
 
 - The agent choice is preselected, and the dropdown remembers the last pick. With no agent installed, or until phase 5 exists, that row is disabled and Manual is selected.
 - It is drawn inside Gitstave like its other dialogs, so it paints last in `render`.
-- Escape means "Decide later": Changes stays unlocked, and the phase 3 bar gains a **Resolve…** button that reopens the popup.
+- Escape means "Decide later": Changes stays unlocked, and the phase 3 bar gains a **Resolve...** button that reopens the popup.
 - Conflicts without an operation (V5) have no Abort button.
 
 **When it opens: once per operation.**
 
 - Right after a Gitstave action stops on conflicts (merge, cherry-pick, revert, rebase step, pull, stash apply), or when conflicts appear from outside, the first time Gitstave is visible and sees them.
-- Once answered or dismissed, it never reopens by itself for that operation. Resolve… in the bar is the way back.
+- Once answered or dismissed, it never reopens by itself for that operation. Resolve... in the bar is the way back.
 - Later steps of the same rebase or cherry-pick sequence don't ask again. They reuse the choice: manual mode locks again, the agent gets the next step (phase 5), and Decide later stays with the bar.
 - An operation is identified by Git directory, kind and starting point: `rebase-merge/orig-head` (`rebase-apply/orig-head`), HEAD with `MERGE_HEAD`, or the sequencer's starting HEAD. A lone cherry-pick or revert uses HEAD and its commit. Conflicts without an operation use HEAD and the conflicted paths as first seen: resolving one of them must not look like a new conflict.
 - The answer is kept in `shared("gitstave.prompted")`, so a second Gitstave copy, a reload or a restart doesn't ask again. Drop the entry when the operation ends, so the same merge tried again does ask. Write it only when it changes (V8).
@@ -202,13 +202,13 @@ Files: `changes.js` and its contract header, `ui/app.js`, `ui/changes-view.js`. 
 Changes locks to the conflict workspace. The normal groups, stage buttons and commit form are hidden until the conflicts are resolved or the operation is aborted.
 
 ```text
-Resolving merge · 2 of 4 resolved         [Hand to agent ▾] [Abort…]
-┌ Files ──────────────┬ src/app.js ─────────────────────────────────┐
-│ ! src/app.js        │ [Use main] [Use topic] [Open] [Merge tool]  │
-│ ! README.md         │                                             │
-│ ✓ src/git.js   undo │   ...                                       │
-│ ✓ old.js       undo │                           [Mark resolved]   │
-└─────────────────────┴─────────────────────────────────────────────┘
+Resolving merge - 2 of 4 resolved         [Hand to agent v] [Abort...]
++ Files --------------+ src/app.js ---------------------------------+
+| ! src/app.js        | [Use main] [Use topic] [Open] [Merge tool]  |
+| ! README.md         |                                             |
+| + src/git.js   undo |   ...                                       |
+| + old.js       undo |                           [Mark resolved]   |
++---------------------+---------------------------------------------+
 ```
 
 - **The lock covers this worktree's writes**, not reading: History, Stashes and the worktree switcher still open. Row actions there are disabled with the reason.
@@ -243,9 +243,9 @@ Files: new `conflicts.js` (reads and writes), new `ui/conflict-view.js`, `ui/app
 Pressing Start launches the agent in a background tab and locks Changes. The Changes tab label gets a spinner, visible from every view, and the tab's body becomes:
 
 ```text
-                    ◠
+                    o
      Claude Code is resolving conflicts
-        2 of 4 files resolved · 1m 12s
+        2 of 4 files resolved - 1m 12s
       [Open agent]  [Stop]  [Take over]
 ```
 
@@ -341,10 +341,10 @@ Today the graph shows branches, tags, remotes and this checkout's own HEAD. Two 
 - Worktree chips come right after HEAD in the sort order, so the column's chip limit never hides them first.
 
 ```text
-● 📁 master        Show the commit description…
-│ ● 📁 feature-x   Parser for the new format        (linked worktree)
-│ │ ● 📁 wt-try    Experiment                       (detached worktree)
-● │ │ ⎇ old-idea   Earlier attempt                  (plain branch)
+* [f] master        Show the commit description...
+| * [f] feature-x   Parser for the new format        (linked worktree)
+| | * [f] wt-try    Experiment                       (detached worktree)
+* | | Y old-idea   Earlier attempt                  (plain branch)
 ```
 
 **Actions.** The row menu gains "Open worktree feature-x", which calls the existing `selectWorktree`. "Open in new Herdr space" can use the `worktree` mod that already exists.
@@ -431,17 +431,17 @@ Commands that run checkout or rebase hooks take phase 1's timeout. Test each act
 ## Phase 11: commit menu and Shift to push
 
 ```text
-                                   ┌──────────────────────────────┐
-                                   │ Amend last commit            │
-                                   │ Commit all changes (7)       │
-                                   │ Commit & push          Shift │
-                                   │ ──────────────────────────── │
-                                   │ Skip hooks, this commit      │
-                                   │ Sign off                     │
-                                   │ ──────────────────────────── │
-                                   │ Recent messages            ▸ │
-                                   └──────────────────────────────┘
- hint or error          [Amend ×]   [ Amend commit         ] [ ^ ]
+                                   +------------------------------+
+                                   | Amend last commit            |
+                                   | Commit all changes (7)       |
+                                   | Commit & push          Shift |
+                                   | ---------------------------- |
+                                   | Skip hooks, this commit      |
+                                   | Sign off                     |
+                                   | ---------------------------- |
+                                   | Recent messages            > |
+                                   +------------------------------+
+ hint or error          [Amend x]   [ Amend commit         ] [ ^ ]
 ```
 
 ### The split button and menu (11a)
@@ -449,7 +449,7 @@ Commands that run checkout or rebase hooks take phase 1's timeout. Test each act
 - The arrow is a fixed 26 px beside the commit button, and the menu opens upward. It is drawn inside Gitstave, after the body.
 - **Choosing a mode never runs it.** It changes the main button, and the person still presses that. Modes reset after a successful commit and on a repository or worktree switch, as Amend does today.
 - **The main button says what it will do**: `Commit 3 files`, `Amend commit`, `Commit all 7 files`, `Commit & push`.
-- An active mode, and Skip hooks, shows a chip with an × beside the button. This replaces the Amend checkbox, which moves into the menu.
+- An active mode, and Skip hooks, shows a chip with an x beside the button. This replaces the Amend checkbox, which moves into the menu.
 - The arrow opens even when Commit is disabled, since Amend works with nothing staged and Commit all needs only unstaged files. An unavailable item is dimmed and says why.
 
 | Item | Behavior |
@@ -487,13 +487,13 @@ The hint names the target and what else goes along: "Pushes to origin/main, with
 
 **Git layer.** A write function returning `{ ok, code, message, changes }`. Branch, upstream and HEAD must be the ones on screen. The commit runs on the Git-directory queue. After it, re-read HEAD, check `isCurrent` again, and push that exact commit to the exact upstream branch: `git push <remote> <oid>:refs/heads/<branch>`. This ignores `push.default` and can't pick up a commit made meanwhile. The push follows phase 7's rule and doesn't hold the queue.
 
-**A failed push keeps the commit.** The form clears and the message reads "Committed. Push failed: …" with a Retry push button. It has its own code, `push-failed`, so the controller doesn't treat it as a failed commit. A push whose result is unknown (timeout) says so and fetches.
+**A failed push keeps the commit.** The form clears and the message reads "Committed. Push failed: ..." with a Retry push button. It has its own code, `push-failed`, so the controller doesn't treat it as a failed commit. A push whose result is unknown (timeout) says so and fetches.
 
 ### Later (11c)
 
-- **Commit to a new branch…**: `git switch -c`, then commit. The index carries over. Useful on noticing you are on `master`. With phase 8.
+- **Commit to a new branch...**: `git switch -c`, then commit. The index carries over. Useful on noticing you are on `master`. With phase 8.
 - **Publish from Commit & push**, and force push after an amend. With phase 7.
-- **Fixup into a commit…**: pick from recent commits, then `git commit --fixup=<oid>`.
+- **Fixup into a commit...**: pick from recent commits, then `git commit --fixup=<oid>`.
 - **Write message with agent**: the agent reads the staged diff and fills the form. It never commits or overwrites typed text, and its message is dropped if the index changes meanwhile. After phase 5's launch code.
 
 Left out: empty commits, author and date overrides, and tagging (phase 8).
@@ -539,7 +539,7 @@ These could not be checked outside a running mod. `herdr-app check` doesn't help
 ### Results (2026-11-30, Windows, Herdr core 0.1.22, throwaway mod in an isolated app home and core session)
 
 - **1:** yes. `terminals()` inside a mod returns `labels` as plain data, the same as `hc get`, plus `status`, `report`, `turn`, `state` and `argv`.
-- **2:** yes. `hc run --label herdr.space=… --label herdr.tab=<unknown id>` makes a new tab with that id; the shown tab and focus stay. The tab is unnamed, so it shows its number. The task argument arrived unchanged with spaces, `$`, `%`, `&` and `;`. `hc(...)` resolves with `{code, stdout, stderr}`. With no `--cwd`, it starts in home.
+- **2:** yes. `hc run --label herdr.space=... --label herdr.tab=<unknown id>` makes a new tab with that id; the shown tab and focus stay. The tab is unnamed, so it shows its number. The task argument arrived unchanged with spaces, `$`, `%`, `&` and `;`. `hc(...)` resolves with `{code, stdout, stderr}`. With no `--cwd`, it starts in home.
 - **3:** Codex went from turn 0 to 1 at the end of its first turn (status `done`). For Claude Code only seen indirectly, on live terminals: 0 while the first turn runs, higher in later ones.
 - **4:** Claude Code at the folder trust prompt reports `{state: "blocked", kind: "permission", msg: "trust this folder"}`, with turn 0. Codex reports no status (`null`) until its trust prompt is answered. At its usage limit Codex reports `error`; OpenCode can report plain `idle` after a turn. Treat `error` as stopped and evaluate the repository.
 - **5:** not checked: no macOS machine.

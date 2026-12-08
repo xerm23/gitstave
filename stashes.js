@@ -1,4 +1,4 @@
-// Stash reads and writes for the Gitstave. One stack per repository — the
+// Stash reads and writes for the Gitstave. One stack per repository - the
 // list is read through the active worktree but lives in the common Git
 // directory, so linked worktrees all see the same entries; every entry is
 // identified by the object Git recorded, and apply reads by that id while
@@ -30,10 +30,10 @@
 //   parent) or saved-untracked (the third parent's tree).
 //
 // StashDiff (stashFileDiff): { path, untracked, kind, text, rows, added,
-//   removed, truncated, note } — bounded the way the Changes preview is.
+//   removed, truncated, note } - bounded the way the Changes preview is.
 //
 // Write results follow changes.js: { ok, action, code, message, changes }.
-import { git, gitError, HOOK_TIMEOUT_MS, READ } from "./git.js";
+import { git, gitError, HOOK_TIMEOUT_MS, READ, WRITE, DIFF_CONFIG, DIFF_SAFE } from "./git.js";
 import { recordDroppedStash } from "./undo-record.js";
 import {
   commonQueueKey, gitQueueKey, enqueueGit, readChanges, staleReason, validPath,
@@ -67,8 +67,8 @@ export async function listStashes(repo) {
 // Both queues a stash mutation must hold: the shared directory first, then
 // the active worktree, so it cannot interleave with a write racing in from
 // a linked checkout or with one queued locally. On the main checkout the
-// two keys are the same directory — nesting there would wait on the queue
-// the outer task itself holds — so the task takes the one queue once.
+// two keys are the same directory - nesting there would wait on the queue
+// the outer task itself holds - so the task takes the one queue once.
 function enqueueStash(repo, task) {
   const shared = commonQueueKey(repo);
   const local = gitQueueKey(repo);
@@ -137,8 +137,8 @@ function stashPathspecs(entries, selected) {
 }
 
 /**
- * Saves every local change of the selected paths — staged and unstaged side
- * together, and the selected untracked files — into one new stash. Refuses
+ * Saves every local change of the selected paths - staged and unstaged side
+ * together, and the selected untracked files - into one new stash. Refuses
  * conflicts, in-progress Git operations and unborn worktrees, and rides the
  * same review token as the other writes. All staged paths must be covered.
  * @param {{root: string, gitDir: string}} repo
@@ -205,7 +205,7 @@ export async function createStash(repo, reviewed, entries, message = "", isCurre
       return result(act, "invalid", "Too many separate files for one stash. Select whole folders, or everything.", before);
     }
     // A whole stash cleans with a magic pathspec, which must not be literal.
-    args.unshift(...READ, ...(paths.length ? [LITERAL] : []));
+    args.unshift(...WRITE, ...(paths.length ? [LITERAL] : []));
     // A staged-only stash reverts its own patch and leaves the rest alone.
     const staged = missing && !before.groups.unstaged.some(e => selected.has(e.path));
     if (staged) args.push("--staged");
@@ -315,10 +315,10 @@ export async function stashFileDiff(repo, oid, file) {
   let patchArgs;
   if (untracked && ids.length >= 3) {
     numstat = await git(root, [...READ, LITERAL, "-c", "core.quotePath=false", "diff-tree", "--no-commit-id", "--root", "-r", "--numstat", "-z", ids[2], "--", path]);
-    patchArgs = [...READ, LITERAL, "-c", "core.quotePath=false", "diff-tree", "--no-commit-id", "--root", "-r", "-p", "--unified=3", "--no-ext-diff", "--no-textconv", "--no-color", ids[2], "--", path];
+    patchArgs = [...READ, LITERAL, ...DIFF_CONFIG, "-c", "core.quotePath=false", "diff-tree", "--no-commit-id", "--root", "-r", "-p", "--unified=3", ...DIFF_SAFE, ids[2], "--", path];
   } else {
     numstat = await git(root, [...READ, LITERAL, "-c", "core.quotePath=false", "diff", "--numstat", "-z", ids[0], tip, "--", ...paths]);
-    patchArgs = [...READ, LITERAL, "-c", "core.quotePath=false", "diff", "--unified=3", "--no-ext-diff", "--no-textconv", "--no-color", ids[0], tip, "--", ...paths];
+    patchArgs = [...READ, LITERAL, ...DIFF_CONFIG, "-c", "core.quotePath=false", "diff", "--unified=3", ...DIFF_SAFE, ids[0], tip, "--", ...paths];
   }
   if (numstat.code !== 0) throw new Error(gitError(numstat, "git diff --numstat failed"));
   const rows = parseNumstat(numstat.stdout).filter((row) => row.path === path);
@@ -401,7 +401,7 @@ export async function applyStashHeld(repo, { oid, restoreIndex = false, fallback
   if (covered) return result(act, "stale", covered);
   const run = (index) => {
     if (!current()) return null;
-    const args = [...READ, "stash", "apply"];
+    const args = [...WRITE, "stash", "apply"];
     if (index) args.push("--index");
     args.push(oid);
     return git(root, args, { timeout: HOOK_TIMEOUT_MS });

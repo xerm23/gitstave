@@ -16,7 +16,7 @@ export function pullPreference(repo, strategy) {
 export function remoteProgress(busy, t) {
   return h_flex().id("gc-remote-progress").gap(5).items_center().text_color(t.accent)
     .child(svg(icon("loader")).size(11).spin(900))
-    .child(`${busy.label} · ${Math.max(0, Math.floor((Date.now() - busy.started) / 1000))}s`);
+    .child(`${busy.label} \u00B7 ${Math.max(0, Math.floor((Date.now() - busy.started) / 1000))}s`);
 }
 
 export function remoteDialog(app, t) {

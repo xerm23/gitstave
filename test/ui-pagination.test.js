@@ -388,10 +388,10 @@ test("the diff's floating buttons act on the hovered hunk and a dragged selectio
     assert.equal(await host.settle(), true);
     assert.equal(client.changes.diff.rows.length, 10);
 
-    // Hovering the first hunk draws a rounded border around its rows — from
-    // below the @@ header, which keeps its own row, the way delta draws it —
+    // Hovering the first hunk draws a rounded border around its rows - from
+    // below the @@ header, which keeps its own row, the way delta draws it -
     // the accent, as on the rows' left edge, never a fill, so the added and
-    // removed lines keep their colors — and floats Stage and Discard at the
+    // removed lines keep their colors - and floats Stage and Discard at the
     // border's top-right corner, at least one row below the pane's top even
     // when the hunk starts at the first line, so they never sit flush against
     // the header.
@@ -459,14 +459,14 @@ test("the diff's floating buttons act on the hovered hunk and a dragged selectio
     key(client, host, "escape");
     assert.equal(client.diffSelect, null);
 
-    // The pills are chrome: the pane's own mouse-down hit-tests the strip —
-    // the rows container reports its size through on_size_change — and fires
+    // The pills are chrome: the pane's own mouse-down hit-tests the strip -
+    // the rows container reports its size through on_size_change - and fires
     // the action itself, and the click the host may synthesize for the same
     // press is de-duplicated, so a button fires exactly once.
     at("gcc-diff-rows")?.attrs?.on_size_change?.({ width: 900, height: 400 }, host.cx);
     assert.deepEqual(client.diffViewport, { width: 900, height: 400 });
     client.diffMouseMoved({ local_position: { y: 0 } }, host.cx);
-    // The strip's right edge is 900-12=888: Discard… spans 808..888, Stage
+    // The strip's right edge is 900-12=888: Discard... spans 808..888, Stage
     // 747..803.
     client.diffPressed({ local_position: { x: 760, y: 30 } }, host.cx);
     click("gcc-diff-stage");
@@ -478,11 +478,11 @@ test("the diff's floating buttons act on the hovered hunk and a dragged selectio
     assert.ok(client.diffDrag);
     assert.equal(backend.lineWrites.length, 4);
 
-    // A Discard… press opens the dialog and unmounts the pills along with
+    // A Discard... press opens the dialog and unmounts the pills along with
     // the hover that cleared, so the click the host would synthesize for
     // that press finds no pill left to receive it. The remembered kind must
-    // not swallow the NEXT press: after Cancel, pressing Discard… again asks
-    // again — a discard never happens without the dialog.
+    // not swallow the NEXT press: after Cancel, pressing Discard... again asks
+    // again - a discard never happens without the dialog.
     client.diffWindowMoved({ pressed_button: undefined }, host.cx);
     client.diffMouseMoved({ local_position: { y: 0 } }, host.cx);
     client.diffPressed({ local_position: { x: 850, y: 30 } }, host.cx);
@@ -497,17 +497,17 @@ test("the diff's floating buttons act on the hovered hunk and a dragged selectio
     // Under a display zoom the strip's zones must follow the DRAWN pills.
     // The size callback reports physical pixels; anchoring the hit-test to
     // that raw width shifts the zones right of the pills drawn in logical
-    // space, and a press on the drawn Discard… answers the shifted Stage
+    // space, and a press on the drawn Discard... answers the shifted Stage
     // zone: no dialog, the hunk silently Staged, the file gone from
-    // Unstaged. The press's own bounds — the same space as its local
-    // position — anchor the zones instead, and the callback's size is
+    // Unstaged. The press's own bounds - the same space as its local
+    // position - anchor the zones instead, and the callback's size is
     // stored logical as the fallback.
     bench.settings.zoom = 1.1;
     at("gcc-diff-rows")?.attrs?.on_size_change?.({ width: 990, height: 440 }, host.cx);
     assert.ok(Math.abs(client.diffViewport.width - 900) < 0.01);
     assert.ok(Math.abs(client.diffViewport.height - 400) < 0.01);
     client.diffMouseMoved({ local_position: { y: 0 } }, host.cx);
-    // Logical 860 is the middle of the drawn Discard… pill; the raw-width
+    // Logical 860 is the middle of the drawn Discard... pill; the raw-width
     // hit-test would read the shifted Stage zone and write instead of
     // asking.
     client.diffPressed({ local_position: { x: 946, y: 33 }, bounds: { x: 0, y: 0, width: 990, height: 440 } }, host.cx);
@@ -523,8 +523,8 @@ test("the diff's floating buttons act on the hovered hunk and a dragged selectio
     bench.settings.zoom = 1;
 
     // Scrolling the rows moves the border and the pills with them. The kit
-    // offers no scroll callback — the offset is read at render time off the
-    // handle — so the wheel handler repaints, and a scrollbar drag, which
+    // offers no scroll callback - the offset is read at render time off the
+    // handle - so the wheel handler repaints, and a scrollbar drag, which
     // gives no event at all, is caught by the window observer comparing the
     // offset with the last one it saw.
     client.diffMouseMoved({ local_position: { y: 0 } }, host.cx);
@@ -554,7 +554,7 @@ test("the diff's floating buttons act on the hovered hunk and a dragged selectio
     client.changeDiffScroll.pos = { x: 0, y: 0 };
 
     // A wheel tick past the bottom can leave the handle reporting an offset
-    // beyond the content's last page — the rows stay clamped where they are,
+    // beyond the content's last page - the rows stay clamped where they are,
     // so the border, the pills and the row a press answers must clamp the
     // same way, or the rectangle slides up off its hunk and the pointer
     // answers a row that is not under it.
@@ -618,7 +618,7 @@ test("a big diff's decoration is pumped to completion between renders", async ()
     const rows = client.changes.diff.rows;
     assert.equal(rows.length, DECO_SLICE + 3);
 
-    // The pane's render lexed one slice — the rest is pending, and a timer
+    // The pane's render lexed one slice - the rest is pending, and a timer
     // tick starts the chain of short turns that drains it and repaints.
     assert.equal(decoPending(rows, entry.path), true);
     const notifies = bench.notifies;
@@ -1067,7 +1067,7 @@ test("a same-signature refresh during the page read keeps the page and the snaps
     await sleep(40);
     assert.equal(client.moreBusy, true, "the page read is in flight");
 
-    // The "Loading more commits…" paint runs the row builder again while the
+    // The "Loading more commits..." paint runs the row builder again while the
     // read is in flight; it must not re-arm a second fetch.
     renderAtBoundary(client, host, bench);
     assert.equal(client.moreWanted, false, "an in-flight read must not be re-armed by the builder");

@@ -3,8 +3,12 @@
 // Run: node --import ./test/stubs/hooks.mjs --test test/details.test.js
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
-import { commitDetails, commitDiff, resolveRepo } from "../history.js";
-import { cleanup, detailsRepo, historyRepo } from "./helpers.js";
+import { execFileSync } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { commitDetails, commitDiff, historySnapshot, resolveRepo } from "../history.js";
+import { READ, WRITE, gitError } from "../git.js";
+import { cleanup, commit, detailsRepo, historyRepo, initRepo, temp } from "./helpers.js";
 
 after(cleanup);
 
@@ -41,7 +45,7 @@ test("commitDetails() reports binary files, deletions and unusual paths", async 
   const byPath = new Map(details.files.map((file) => [file.path, file]));
   assert.equal(byPath.get("keep.txt").status, "M");
   assert.equal(byPath.get("logo.png").binary, true);
-  assert.equal(byPath.get("dir/na me ü.txt").status, "A");
+  assert.equal(byPath.get("dir/na me \u00FC.txt").status, "A");
   assert.equal(byPath.get("[draft] notes.txt").status, "M");
   assert.equal(details.stats.binary, 1);
 
@@ -188,4 +192,56 @@ test("commitDiff() bounds binary and oversized previews", async () => {
   assert.equal(missing.reason, "empty");
   assert.deepEqual(missing.rows, []);
   assert.match(missing.note, /did not change/);
+});
+
+// log.showSignature=true prints verification text ahead of the records; READ
+// turns it off for every read (H5). The commits are SSH-signed; without
+// ssh-keygen the test is skipped, since unsigned commits print no signature.
+test("History and commit details read signed commits under log.showSignature=true", async (t) => {
+  const dir = initRepo(temp("gitstave-sig-"));
+  const config = (key, value) => execFileSync("git", ["config", key, value], { cwd: dir, stdio: "pipe" });
+  let signed = false;
+  try {
+    const key = join(temp("gitstave-sig-key-"), "signing");
+    execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", key], { stdio: "pipe" });
+    const signers = key + ".allowed";
+    writeFileSync(signers, `fixture@example.com ${readFileSync(key + ".pub", "utf8")}`);
+    config("gpg.format", "ssh");
+    config("user.signingkey", key);
+    config("gpg.ssh.allowedSignersFile", signers);
+    config("commit.gpgsign", "true");
+    signed = true;
+  } catch {}
+  if (!signed) return t.skip("no ssh-keygen: unsigned commits would pass without the fix");
+  config("log.showSignature", "true");
+  commit(dir, "first", { day: 1, files: { "a.txt": "a\n" } });
+  const tip = commit(dir, "signed", { day: 2, files: { "a.txt": "b\n" } });
+  const raw = execFileSync("git", ["log", "-1", "--format=%H"], { cwd: dir, encoding: "utf8" });
+  assert.notEqual(raw.trim(), tip, "the setting really prints extra text");
+  const sigRepo = await resolveRepo(dir);
+  const snapshot = await historySnapshot(sigRepo, "current");
+  assert.equal(snapshot.commits[0].hash, tip);
+  const details = await commitDetails(sigRepo, tip);
+  assert.equal(details.subject, "signed");
+});
+
+test("READ turns off showSignature and WRITE keeps fsmonitor", () => {
+  assert.match(READ.join(" "), /-c log\.showSignature=false/);
+  assert.match(READ.join(" "), /core\.fsmonitor=false/);
+  assert.doesNotMatch(WRITE.join(" "), /fsmonitor/, "an index write keeps the fsmonitor extension");
+  for (const flags of [READ, WRITE]) assert.match(flags.join(" "), /-c i18n\.logOutputEncoding=UTF-8/);
+});
+
+test("gitError() keeps the first error line ahead of a long tail", () => {
+  const stderr = ["error: The following untracked working tree files would be overwritten by checkout:",
+    ...Array.from({ length: 8 }, (_, i) => `\tu${i}.txt`),
+    "hint: a hint", "Please move or remove them before you switch branches.", "Aborting"].join("\n");
+  const lines = gitError({ code: 1, stderr }).split("\n");
+  assert.equal(lines[0], "error: The following untracked working tree files would be overwritten by checkout:");
+  assert.equal(lines.at(-1), "Aborting");
+  assert.equal(lines.length, 6);
+  assert.ok(!lines.some((line) => line.startsWith("hint:")));
+  assert.equal(gitError({ code: 128, stderr: "fatal: bad revision\nmore\n" }), "fatal: bad revision\nmore",
+    "no duplicate when the tail holds it");
+  assert.equal(gitError({ code: 2, stderr: "" }, "x"), "x (exit 2)");
 });

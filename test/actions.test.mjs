@@ -7,11 +7,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import {
-  chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync,
+  chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { gitStubSource } from "./stubs/git-stub.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const modDir = dirname(here);
@@ -23,31 +24,9 @@ writeFileSync(join(harness, "package.json"), '{"type":"module"}\n');
 cpSync(join(modDir, "changes.js"), join(harness, "changes.js"));
 cpSync(join(modDir, "undo-record.js"), join(harness, "undo-record.js"));
 globalThis.__gcAppHome = harness;
-writeFileSync(join(harness, "git.js"), `
-import { execFile } from "node:child_process";
-export const HOOK_TIMEOUT_MS = 600_000;
-export function git(cwd, args) {
-  return new Promise((resolve, reject) => {
-    execFile("git", args, { cwd, encoding: "utf8", maxBuffer: 128 * 1024 * 1024, windowsHide: true },
-      (error, stdout, stderr) => {
-        if (error && (error.code === "ENOENT" || error.code === "EACCES")) return reject(error);
-        const code = error ? (typeof error.code === "number" ? error.code : 1) : 0;
-        resolve({ code, stdout: stdout ?? "", stderr: stderr ?? "" });
-      });
-  });
-}
-export function run(command, args, options = {}) {
-  return new Promise((resolve) => {
-    execFile(command, args, { ...options, encoding: "utf8", maxBuffer: 32 * 1024 * 1024, windowsHide: true },
-      (error, stdout, stderr) => {
-        const code = error ? (typeof error.code === "number" ? error.code : 1) : 0;
-        resolve({ code, stdout: stdout ?? "", stderr: stderr ?? "" });
-      });
-  });
-}
-`);
+writeFileSync(join(harness, "git.js"), gitStubSource(modDir));
 
-const { readChanges, writeChanges, worktreeState, headCommitMessage, recentCommitMessages, ignoreRule } =
+const { readChanges, writeChanges, worktreeState, headCommitMessage, recentCommitMessages, ignoreRule, validPath } =
   await import(pathToFileURL(join(harness, "changes.js")).href);
 const { undoRecord } = await import(pathToFileURL(join(harness, "undo-record.js")).href);
 
@@ -255,16 +234,59 @@ test("ignore appends an escaped literal rule that takes effect and leaves the fi
   assert.equal(after.entries.some((entry) => entry.path === ".gitignore"), true);
 });
 
+test("ignore keeps its lock in the Git directory, refuses a fresh one and clears a stale one", async () => {
+  const dir = newRepo("ignore-lock");
+  write(dir, "junk.log", "junk\n");
+  const repo = repoOf(dir);
+  const lock = join(repo.gitDir, "gitstave-ignore.lock");
+
+  // A lock another write just took: Ignore refuses and leaves it alone.
+  writeFileSync(lock, "");
+  let before = await readChanges(repo);
+  assert.equal(before.entries.some((entry) => entry.path.includes("gitstave")), false, "the lock is not a Changes row");
+  const busy = await writeChanges(repo, before.review, "ignore", [entryOf(before, "unstaged:junk.log")], "", null);
+  assert.equal(busy.ok, false);
+  assert.equal(busy.code, "git-error");
+  assert.equal(existsSync(join(dir, ".gitignore")), false);
+  assert.equal(existsSync(lock), true);
+
+  // A lock left by a killed shell two minutes ago is stale and taken over.
+  const old = new Date(Date.now() - 120_000);
+  utimesSync(lock, old, old);
+  before = await readChanges(repo);
+  const result = await writeChanges(repo, before.review, "ignore", [entryOf(before, "unstaged:junk.log")], "", null);
+  assert.equal(result.ok, true, result.message);
+  assert.equal(readFileSync(join(dir, ".gitignore"), "utf8"), "/junk.log\n");
+  assert.equal(existsSync(lock), false);
+  assert.equal(existsSync(join(dir, ".gitignore.gitstave-lock")), false);
+});
+
+test("validPath takes a leading drive letter as a file name only off Windows", () => {
+  const saved = globalThis.__gcPlatform;
+  try {
+    globalThis.__gcPlatform = "macos";
+    assert.equal(validPath("a:b.txt"), true);
+    assert.equal(validPath("C:/x"), true);
+    globalThis.__gcPlatform = "windows";
+    assert.equal(validPath("a:b.txt"), false);
+    assert.equal(validPath("C:/x"), false);
+    assert.equal(validPath("dir/a:b.txt"), true);
+  } finally {
+    if (saved === undefined) delete globalThis.__gcPlatform;
+    else globalThis.__gcPlatform = saved;
+  }
+});
+
 test("ignore preserves the file's bytes, line endings and existing rules, and dedupes exact rules", async () => {
   const dir = newRepo("ignore-crlf");
   writeFileSync(join(dir, ".gitignore"), "existing.txt\r\n", "utf8");
   write(dir, "sp ace.txt", "space\n");
-  write(dir, "üñî code [x].txt", "unicode\n");
+  write(dir, "\u00FC\u00F1\u00EE code [x].txt", "unicode\n");
 
   const repo = repoOf(dir);
   const before = await readChanges(repo);
   const space = before.entries.find((entry) => entry.path === "sp ace.txt");
-  const unicode = before.entries.find((entry) => entry.path === "üñî code [x].txt");
+  const unicode = before.entries.find((entry) => entry.path === "\u00FC\u00F1\u00EE code [x].txt");
 
   const first = await writeChanges(repo, before.review, "ignore", [space], "", null);
   assert.equal(first.ok, true);
@@ -276,7 +298,7 @@ test("ignore preserves the file's bytes, line endings and existing rules, and de
     [between.entries.find((entry) => entry.path === "sp ace.txt"), unicode].filter(Boolean), "", null);
   assert.equal(again.ok, true);
   const content = readFileSync(join(dir, ".gitignore"), "utf8");
-  assert.equal(content, "existing.txt\r\n/sp ace.txt\r\n/üñî code \\[x\\].txt\r\n");
+  assert.equal(content, "existing.txt\r\n/sp ace.txt\r\n/\u00FC\u00F1\u00EE code \\[x\\].txt\r\n");
   assert.equal(content.split("\r\n").filter((line) => line === "/sp ace.txt").length, 1);
 });
 

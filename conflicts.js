@@ -3,14 +3,17 @@
 import { readTextFile, window } from "herdr";
 import { mkdir, unlink, writeFile } from "fs/promises";
 import { currentCheck, enqueueGit, gitQueueKey, MAX_DIFF_BYTES, MAX_DIFF_LINES, operationKey, PATCH_DIR, readChanges, staleReason, validPath, worktreePathProblem, worktreeState } from "./changes.js";
-import { git, gitError, HOOK_TIMEOUT_MS, READ } from "./git.js";
+import { git, gitError, HOOK_TIMEOUT_MS, READ, WRITE } from "./git.js";
 import { replaceConflictBlock, startConflictParse } from "./conflict-blocks.js";
 
 const oid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const present = (id) => oid.test(id) && !/^0+$/.test(id);
 const flags = [...READ, "--literal-pathspecs"];
 const undoAlias = 'alias.gitstave-undo=!f() { printf "%s\\0" "$@" | git update-index -z --index-info; }; f';
-const markerPattern = "^(<{3,}|[|]{3,}|={3,}|>{3,})([[:space:]]|$)";
+// The markers Git writes at the default size of 7 (a custom
+// `conflict-marker-size` is not honored). `=======` is left out: alone it is
+// as likely a setext underline, and a leftover conflict keeps its other markers.
+const markerPattern = "^(<{7}|[|]{7}|>{7})( |[[:space:]]?$)";
 const moved = new Error("The conflict workspace changed before the write.");
 
 function safePath(path) {
@@ -36,7 +39,9 @@ export async function conflictSideNames(repo, changes) {
   const op = changes.operation;
   const rebase = op?.name === "rebase";
   const incoming = rebase
-    ? await readTextFile(gitPath(repo, "REBASE_HEAD")).catch(() => null)
+    // REBASE_HEAD is a ref: a reftable repository keeps it out of the file system.
+    ? await git(repo.root, [...READ, "rev-parse", "--verify", "-q", "REBASE_HEAD"])
+      .then((res) => res.code === 0 ? res.stdout : null, () => null)
       ?? await readTextFile(gitPath(repo, "rebase-apply/original-commit")).catch(() => null)
     : op?.target;
   const resolve = async (value, fallback) => {
@@ -249,7 +254,7 @@ export function writeConflict(repo, reviewed, path, action, options, isCurrent) 
       if (!current()) throw moved;
       let res;
       try {
-        res = await git(repo.root, [...flags, ...args], { timeout: HOOK_TIMEOUT_MS });
+        res = await git(repo.root, [...WRITE, "--literal-pathspecs", ...args], { timeout: HOOK_TIMEOUT_MS });
       } catch (error) {
         rejected = true;
         throw error;

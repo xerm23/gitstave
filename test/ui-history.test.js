@@ -285,7 +285,7 @@ test("opening a file expands its diff over the whole content area and Back resto
     assert.equal(findByText(loading, "Files") != null, true);
     assert.equal(findById(loading, client.ids.history), null, "the graph is replaced by the preview");
     assert.equal(findById(loading, "gch-all"), null, "the history toolbar is gone too");
-    assert.equal(findByText(loading, "Reading diff…") != null, true, "the loading state is drawn full-pane");
+    assert.equal(findByText(loading, "Reading diff\u2026") != null, true, "the loading state is drawn full-pane");
     // The tabs stay in the app header, above the replaced content.
     assert.equal(findById(client.render(host.cx), "gc-tab-history") != null, true);
     assert.equal(findById(client.render(host.cx), "gc-tab-changes") != null, true);
@@ -351,7 +351,7 @@ test("the commit drawer is a header with the name, hash, author line and totals,
     // The header and author line come from the row, before details arrive.
     client.history.details = null;
     assert.deepEqual(texts(findById(drawer(), "gch-detail-title")).slice(0, 2), [row.subject, hash(5)]);
-    assert.ok(findByText(drawer(), "Reading commit…"));
+    assert.ok(findByText(drawer(), "Reading commit\u2026"));
     assert.equal(await host.settle(), true);
 
     const view = drawer(), all = texts(view);
@@ -363,7 +363,7 @@ test("the commit drawer is a header with the name, hash, author line and totals,
     // The author line and totals belong to the header, above its border.
     const meta = texts(findById(findById(view, "gch-detail-header"), "gch-detail-meta"));
     assert.equal(meta[0], row.author ?? "Fixture");
-    assert.deepEqual(meta.slice(-3), ["1 file", "+2", "−1"]);
+    assert.deepEqual(meta.slice(-3), ["1 file", "+2", "\u22121"]);
     assert.ok(findById(view, client.ids.commitFiles));
     assert.equal(findById(view, `gch-detail-message-${hash(5)}`), null, "a bare subject takes no body height");
 
@@ -491,7 +491,7 @@ test("the menu shows Merge only for another branch's tip, never the current one"
     assert.equal(withRefs([]).item, null, "an unlabelled row hides it");
     const branch = withRefs([{ name: "feature", kind: "branch" }]);
     assert.equal(branch.item != null, true);
-    assert.equal(branch.label._children.includes("Merge into main…"), true);
+    assert.equal(branch.label._children.includes("Merge into main\u2026"), true);
     // The current tip hides it even with other refs on the row.
     assert.equal(withRefs([{ name: "feature", kind: "branch" }, { name: "main", kind: "branch", head: true }], hash(7)).item, null);
     // A remote-tracking ref counts as a source.
@@ -745,7 +745,7 @@ test("Merge picks a source ref, Reset asks twice for Hard, and a merge commit as
     await open(8);
     clickListRow(bodyOf(client, host), "gch-menu-reset", host.cx);
     findById(root(), "gch-ask-hard").attrs.on_click({}, host.cx);
-    assert.equal(ok_buttonLabel(root()), "Reset (hard)…");
+    assert.equal(ok_buttonLabel(root()), "Reset (hard)\u2026");
     ok();
     assert.equal(findById(root(), "gch-ask-hard-warning") != null, true, "the hard step warns");
     assert.equal(ok_buttonLabel(root()), "Confirm hard reset");
@@ -915,7 +915,7 @@ test("Rebase onto a diverged commit runs at once, hands conflicts to the prompt,
     assert.equal(await host.settle(), true);
     assert.equal(client.rowMenu.canRebase, true);
     assert.equal(client.rowMenu.rebaseMode, "onto");
-    assert.ok(findByText(bodyOf(client, host), "Interactive rebase onto here…"));
+    assert.ok(findByText(bodyOf(client, host), "Interactive rebase onto here\u2026"));
 
     clickListRow(bodyOf(client, host), "gch-menu-rebase", host.cx);
     assert.equal(await host.settle(), true);
@@ -1300,8 +1300,8 @@ test("a marked selection opens the row menu as a batch: cherry-pick oldest first
     await host.settle();
     assert.deepEqual(client.rowMenu.marks, [hash(3), hash(9), hash(11)]);
     const menu = bodyOf(client, host);
-    assert.equal(findByText(menu, "Cherry pick 3 commits…") != null, true);
-    assert.equal(findByText(menu, "Revert 3 commits…") != null, true);
+    assert.equal(findByText(menu, "Cherry pick 3 commits\u2026") != null, true);
+    assert.equal(findByText(menu, "Revert 3 commits\u2026") != null, true);
     assert.equal(findById(menu, "gch-menu-checkout").attrs.opacity, 0.45, "checkout stays single");
 
     // The cherry dialog lists them in application order and the write takes
@@ -1467,7 +1467,7 @@ test("the drawer copies commit fields, opens the permalink, exports a patch and 
     assert.equal(client.worktreeAsk, null);
     const added = execCalls.find((argv) => argv.includes("worktree"));
     assert.deepEqual(added, [
-      "git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false",
+      "git", "--no-optional-locks", "-c", "diff.autoRefreshIndex=false", "-c", "log.showSignature=false", "-c", "i18n.logOutputEncoding=UTF-8",
       "worktree", "add", "--detach", "D:/fixture/elsewhere", hash(5),
     ]);
     assert.match(client.lastMessage, /worktree/);
@@ -1507,7 +1507,7 @@ test("a right-click on a drawer file restores it from this commit, asking when i
     assert.deepEqual(backend.restoreWrites, [{ sha: hash(5), path: "src/app.js", force: false }]);
     assert.match(client.lastMessage, /Restored src\/app\.js/);
 
-    // A dirty path asks first — the button says what it overwrites — and the
+    // A dirty path asks first - the button says what it overwrites - and the
     // write is forced only after that confirmation.
     backend.changeGroups = { unstaged: [{ key: "unstaged:src/app.js", group: "unstaged", side: "unstaged", path: "src/app.js", code: "M" }] };
     await client.refreshChanges(host.cx, { refresh: true });

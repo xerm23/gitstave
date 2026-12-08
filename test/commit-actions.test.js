@@ -10,7 +10,7 @@ import { chmodSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import "./app-home.mjs";
-import { writeCommitAction, writeChanges, detectOperation } from "../changes.js";
+import { mergeMessage, writeCommitAction, writeChanges, detectOperation } from "../changes.js";
 import { resolveRepo } from "../history.js";
 import { cleanup, commit, initRepo, remove, temp, write } from "./helpers.js";
 
@@ -84,6 +84,8 @@ test("writeCommitAction() merges a named ref into the current branch", async () 
   assert.equal(result.ok, true);
   assert.ok(existsSync(join(dir, "feature.txt")), "the merge brought the file in");
   assert.equal(sh(dir, ["log", "-1", "--format=%P"]).trim().split(" ").length, 2, "a merge commit was made");
+  assert.equal(sh(dir, ["log", "-1", "--format=%s"]).trim(), "Merge branch 'feature'",
+    "the message names the branch, and Git leaves out \"into main\"");
 
   // A moved source ref is refused as stale before any merge runs.
   sh(dir, ["update-ref", "refs/heads/feature", sh(dir, ["rev-parse", "main"]).trim()]);
@@ -93,6 +95,49 @@ test("writeCommitAction() merges a named ref into the current branch", async () 
   assert.equal(stale.ok, false);
   assert.equal(stale.code, "stale");
   assert.match(stale.message, /no longer points at/);
+});
+
+test("a merge of a remote-tracking ref is worded as Git words it, with into and merge.suppressDest", async () => {
+  const { dir, repo, tip2 } = await fresh();
+  sh(dir, ["update-ref", "refs/remotes/origin/feature", tip2]);
+  sh(dir, ["checkout", "-q", "-b", "work"]);
+  const plan = () => ({ sha: tip2, ref: "refs/remotes/origin/feature", head: headOf(dir), branch: "work" });
+  const result = await writeCommitAction(repo, "merge", plan());
+  assert.equal(result.ok, true, result.message);
+  assert.equal(sh(dir, ["log", "-1", "--format=%s"]).trim(), "Merge remote-tracking branch 'origin/feature' into work");
+
+  assert.equal(await mergeMessage(dir, "refs/heads/x", "work"), "Merge branch 'x' into work");
+  assert.equal(await mergeMessage(dir, "refs/heads/x", "master"), "Merge branch 'x'");
+  assert.equal(await mergeMessage(dir, "refs/tags/v1", "work"), null, "a ref Git does not name keeps Git's wording");
+  sh(dir, ["config", "merge.suppressDest", "w*"]);
+  assert.equal(await mergeMessage(dir, "refs/heads/x", "work"), "Merge branch 'x'");
+  assert.equal(await mergeMessage(dir, "refs/heads/x", "main"), "Merge branch 'x' into main");
+  sh(dir, ["config", "--add", "merge.suppressDest", ""]);
+  assert.equal(await mergeMessage(dir, "refs/heads/x", "work"), "Merge branch 'x' into work", "an empty value clears the list");
+});
+
+test("merge.suppressDest patterns match the way Git's own merge reads them", async () => {
+  const { dir, tip1 } = await fresh();
+  const cases = [
+    ["rel*", "rel/x"], ["rel/*", "rel/x"], ["rel/*", "rel/x/y"], ["rel?x", "rel/x"],
+    ["**/x", "rel/x"], ["**/x", "x"], ["rel/**", "rel/a/b"], ["a/**/b", "a/b"], ["a/**/b", "a/c/d/b"],
+    ["a**b", "a/b"], ["**", "rel/x"], ["[r-t]el/[!a]", "rel/x"], ["[^r]el/x", "rel/x"],
+    ["v[[:digit:]]", "v7"],
+  ];
+  for (const [i, [pattern, branch]] of cases.entries()) {
+    sh(dir, ["checkout", "-q", "-B", branch, tip1]);
+    sh(dir, ["config", "--replace-all", "merge.suppressDest", pattern]);
+    sh(dir, ["merge", "-q", "--no-ff", "--no-edit", "feature"]);
+    const expected = sh(dir, ["log", "-1", "--format=%s"]).trim();
+    assert.equal(await mergeMessage(dir, "refs/heads/feature", branch), expected, `case ${i}: ${pattern} vs ${branch}`);
+    sh(dir, ["checkout", "-q", "--detach"]);
+    sh(dir, ["branch", "-q", "-D", branch]);
+  }
+  // Spot checks of the expected wording, so the comparison cannot pass vacuously.
+  sh(dir, ["config", "--replace-all", "merge.suppressDest", "rel*"]);
+  assert.equal(await mergeMessage(dir, "refs/heads/feat", "rel/x"), "Merge branch 'feat' into rel/x");
+  sh(dir, ["config", "--replace-all", "merge.suppressDest", "rel/*"]);
+  assert.equal(await mergeMessage(dir, "refs/heads/feat", "rel/x"), "Merge branch 'feat'");
 });
 
 test("writeCommitAction() refuses a merge whose HEAD moved", async () => {
@@ -412,7 +457,7 @@ test("rebase of a range holding a merge replays it only as it is", async () => {
 
 // ---- hooks and the host's timeout -------------------------------------------
 //
-// A command the host rejects — a timeout while a hook still runs — is not a
+// A command the host rejects - a timeout while a hook still runs - is not a
 // failure: the write re-reads the repository and reports what actually
 // happened, with its own code so no caller retries it by itself. The tests
 // lower the stub host's exec cap (Herdr's own rejection comes at ten minutes)
@@ -421,8 +466,8 @@ test("rebase of a range holding a merge replays it only as it is", async () => {
 function slowHook(dir, name, seconds, fail = false) {
   const file = join(dir, ".git", "hooks", name);
   // `fail` makes the hook refuse the action once its sleep ends, so a Git
-  // process the host cut off mid-hook — which on Windows then finishes and
-  // resumes — can never make the commit or the push the test says was not
+  // process the host cut off mid-hook - which on Windows then finishes and
+  // resumes - can never make the commit or the push the test says was not
   // made.
   writeFileSync(file, `#!/bin/sh\nsleep ${seconds}${fail ? "\nexit 1" : ""}\n`);
   chmodSync(file, 0o755);

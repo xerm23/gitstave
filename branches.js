@@ -1,12 +1,12 @@
 // Branches, tags and remotes for the Gitstave: the grouped list the header
-// popup draws, and the writes behind its actions — switch (local, tracking,
+// popup draws, and the writes behind its actions - switch (local, tracking,
 // new), rename, delete, upstream, fast-forward, rebase onto, tag create/delete/
 // push, and remote add/edit/rename/remove/fetch/delete-ref. Reads pass the
 // READ flags like every other read; writes serialize on the same queues the
 // other modules use, with the same discipline: the state the dialog captured
 // is rechecked inside the queue, `isCurrent` again just before the mutating
 // command, hook-running commands take the host's maximum timeout, and a host
-// rejection is never a plain failure — the fresh repository decides between
+// rejection is never a plain failure - the fresh repository decides between
 // "ok" and "unknown", whose wording says Git may still be running.
 //
 // Shapes
@@ -351,7 +351,7 @@ export async function writeSwitch(repo, plan = {}, isCurrent) {
       if (held) {
         return result("switch", "checked-out", `${name} is checked out in another worktree.`, changes, { worktree: held.path });
       }
-      if (/would be overwritten by checkout|Please commit your changes or stash them/i.test(message)) {
+      if (/would be overwritten by checkout|Please commit your changes or stash them/i.test(outcome.stderr || message)) {
         return result("switch", "blocked", "Local changes would be overwritten by the switch.", changes);
       }
       return result("switch", "git-error", message, changes, { stderr: outcome.stderr });
@@ -565,7 +565,8 @@ async function discardAndSwitch(repo, { plan, name, mode, args, targetRef, befor
     if (held) {
       return result("switch", "checked-out", `${name} is checked out in another worktree.${gone}`, changes, { worktree: held.path });
     }
-    if (SWITCH_REFUSED.test(message)) return result("switch", "blocked", `${message}${gone}`, changes, { stderr: outcome.stderr });
+    // The whole stderr decides: the message is shortened for display.
+    if (SWITCH_REFUSED.test(outcome.stderr || message)) return result("switch", "blocked", `${message}${gone}`, changes, { stderr: outcome.stderr });
     return result("switch", "git-error", `${message}${gone}`, changes, { stderr: outcome.stderr });
   }
   return result("switch", "ok", "", await refresh(repo));
@@ -675,7 +676,7 @@ export async function writeBranch(repo, action, plan = {}, isCurrent) {
       // write cannot be told from HEAD at all, and a rebase cut mid-hook
       // proves nothing either way.
       return result("branch", "unknown",
-        `The ${act} result is unknown. Git may still be running — check the repository before trying again.`, changes);
+        `The ${act} result is unknown. Git may still be running; check the repository before trying again.`, changes);
     }
     const changes = await refresh(repo);
     if (act === "rebase") await recordHeadUndo(repo, "rebase", before, changes, outcome.code === 0, onto);
