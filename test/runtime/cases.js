@@ -70,32 +70,15 @@ const conflicted = (app) => {
   Object.assign(app.changes, { operation, conflictCount: 1, conflicts: [conflictFile], canCommit: false });
   app.changes.groups.conflicts = [conflictFile];
 };
-const manual = (app, preview, resolved = false) => {
+// The workspace's file list: the conflict, and a file resolved earlier in
+// the step that Undo can bring back.
+const resolvedFile = { path: "src/removed.js", stages: [{ stage: 1 }, { stage: 3 }], resolved: true, undo: true };
+const manual = (app, resolved = false) => {
   if (resolved) changes(app);
   else conflicted(app);
-  const item = resolved ? { ...conflictFile, resolved, undo: true } : conflictFile;
-  app.conflict.manual = { key: app.conflict.key(), paths: [path], selected: path, list: [item],
-    files: new Map([[path, item]]), fileHeights: [24], preview };
-};
-// Two conflicts in the shape the workspace lays out: the second has no B
-// lines, and both carry a base (a diff3 conflict style).
-const conflictPreview = (showBase) => {
-  const line = (text) => ({ text, runs: [{ kind: "text", text }] });
-  const blocks = [
-    { index: 0, block: { a: ["const value = 1;\n"], b: ["const value = 2;\n"], base: ["const value = 0;\n"] },
-      a: [line("const value = 1;")], base: [line("const value = 0;")], b: [line("const value = 2;")] },
-    { index: 1, block: { a: ["one\n", "two\n"], b: [], base: ["one\n"] },
-      a: [line("one"), line("two")], base: [line("one")], b: [] },
-  ];
-  const rows = [], heights = [], heads = [];
-  for (const entry of blocks) {
-    heads.push(rows.length); rows.push({ head: entry.index }); heights.push(24);
-    for (let i = 0; i < Math.max(entry.a.length, entry.b.length, showBase ? entry.base.length : 0, 1); i++) {
-      rows.push({ pair: entry.index, line: i, a: entry.a[i], b: entry.b[i], base: showBase ? entry.base[i] ?? null : undefined });
-      heights.push(20);
-    }
-  }
-  return { path, digest: "d", text: "conflict text", blocks, rows, heights, heads, showBase, hasBase: true };
+  const list = [resolved ? { ...conflictFile, resolved, undo: true } : conflictFile, resolvedFile];
+  app.conflict.manual = { key: app.conflict.key(), paths: list.map((file) => file.path), list,
+    files: new Map(list.map((file) => [file.path, file])), sides: ["main", "feature/a-rather-long-branch-name"] };
 };
 const agentJob = (app, { setShared, packPaths }, fields) => {
   conflicted(app);
@@ -264,18 +247,10 @@ export const cases = {
   "Recent messages menu": overlay("renderCommitMenu", "gcc-recent-0", (app) => {
     changes(app); app.commitMenu = { recent: true, messages: [{ subject: "Update example", body: details.message }] };
   }),
-  "Conflict files without a preview": view(["runtime-rows-gc-conflict-files"], (app) => manual(app, null)),
-  "Conflict blocks": view(["runtime-rows-gc-conflict-preview", "gc-conflict-block-ba", "Conflict 1 of 2"], (app) => {
-    manual(app, conflictPreview(false));
-  }),
-  "Conflict blocks with the base": view(["runtime-rows-gc-conflict-preview", "gc-conflict-base", "(nothing)"], (app) => {
-    manual(app, conflictPreview(true));
-    app.conflict.manual.block = 1;
-  }, { narrow: true }),
-  "Conflict staged review": view(["Review staged result", "runtime-rows-gc-conflict-preview"], (app, _cx, h) => {
-    const rows = withDiff(h).rows;
-    manual(app, { rows, heights: rows.map(() => 20) }, true);
-  }, { narrow: true }),
+  "Conflict file list": view(["runtime-rows-gc-conflict-files", "gc-conflict-merge-0", "gc-conflict-mark-0",
+    "gc-conflict-undo-1", "1/2 resolved", "feature/a-rather-long-branch-name"], (app) => manual(app)),
+  "Conflict file list, all resolved": view(["runtime-rows-gc-conflict-files", "All conflicts resolved", "2/2 resolved"],
+    (app) => manual(app, true), { narrow: true }),
   "Stash list, files and diff": view(["runtime-rows-gc-stashes-", "runtime-rows-gc-stash-files-", "runtime-rows-gc-stash-diff-"], (app, _cx, h) => {
     app.view = "stashes";
     Object.assign(app.stashes, { loaded: true, list: [entry], selected: entry.oid, files: [file], diff: withDiff(h) });
@@ -404,7 +379,7 @@ export const cases = {
     app.agentJob.catalog = { selected: agent, options: [agent] };
   }),
   "Sequencer workspace with Leave": view(["gc-conflict-leave"], (app) => {
-    manual(app, null);
+    manual(app);
     app.changes.operation = { name: "sequencer" };
   }),
   "Agent card for an unsubmitted task, many files": view(["gc-agent-card", "1 of 5000 files resolved"], (app, _cx, h) => {
@@ -593,8 +568,8 @@ for (const [outcome, extra] of Object.entries({
 })) cases[`Agent result ${outcome}`] = view(["gc-agent-result"], agentCase("done", outcome, extra));
 
 cases["Agent result continued without new commits"] = view(["Review the current step"], agentCase("done", "continued"));
-cases["Conflict blocks while a newer index is read"] = view(["gc-conflict-block-ba", "Resolving "], (app, cx, h) => {
-  cases["Conflict blocks"].setup(app, cx, h);
+cases["Conflict file list while a newer index is read"] = view(["gc-conflict-head-0", "Resolving ", "1/2 resolved"], (app, cx, h) => {
+  cases["Conflict file list"].setup(app, cx, h);
   Object.assign(app.conflict.manual, { changes: app.changes, review: { staged: "older" }, loading: true });
   app.changes = { ...app.changes, conflictCount: 0 };
 });

@@ -223,8 +223,8 @@ node --test test/runtime-render.test.mjs
   name prompts with Git's own duplicate error surfacing, the merge source
   picker, Reset's explicit Hard confirmation, the merge mainline picker -
   the stale HEAD/worktree refusals
-  before any write, the conflicted outcome keeping the dialog open pointing
-  at the operation state, the rebase dialog's plan (rows selected by click
+  before any write, a conflicted outcome closing the dialog for the conflict
+  prompt, the rebase dialog's plan (rows selected by click
   and Up/Down, actions set from the bar and by P, S, F and D, Alt+Up/Down
   moving a commit, an unchanged plan after an ancestor and a squashed first
   commit refused, the written todo, HEAD moved refused, the onto mode running
@@ -309,9 +309,7 @@ Fixtures live in the system temp folder and are removed when each file ends.
 - `conflicts.test.mjs` uses real Git for all seven unmerged codes, literal-path
   side choices and Undo, branch names during merge and rebase, externally
   resolved paths, marker confirmation, CRLF block patches and stale writes,
-  submodule and queue guards, and Merge tool launch checks and queue release,
-  the tool choice (merge.tool first, else VS Code's merge editor) and a VS Code
-  merge that leaves no temporary or backup file in the worktree.
+  and submodule and queue guards.
   It also covers obstructed side choices and Undo, edits behind an open Undo
   confirmation, Undo's post-checkout hook, slow index hooks, changed text, binary
   and oversized previews, and replacing Git's own conflict files without asking, and the merge tool's
@@ -319,16 +317,17 @@ Fixtures live in the system temp folder and are removed when each file ends.
   whole-result write, which refuses changed text and leaves the stages alone.
 - `ui-conflicts.test.js` uses real Git with the UI harness to exercise prompt
   visibility and persistence across copies, restarts and operation steps,
-  retrying a merge, the working-agent note and disabled handoff, worktree
-  write locks, Fetch during manual resolution, Merge tool launching a terminal
-  and refreshing through the watch, keyboard focus and background tabs, Leave
-  (also on a bare sequencer), staged review, marker confirmation,
-  edited-file overwrite confirmation and Undo. It also covers what stays drawn
-  during a reload and that held rows cannot write to a changed file or index,
-  the conflict toolbar (side-by-side rows, Previous and Next wrapping, a click
-  picking a conflict without writing, the Base toggle, resolving the picked
-  conflict and landing on the next), and the Merge tool label per tool,
-  hidden without one. The Merge dialog is opened as a second copy of the mod:
+  retrying a merge, the agent chosen from the first frame and manual only
+  once none is found, the working-agent note and disabled handoff, worktree
+  write locks, Fetch during manual resolution, keyboard focus and background
+  tabs, and Leave (also on a bare sequencer). The file list is driven through
+  recorded presses on its rows: the HEAD and Incoming header and the N/M
+  count, Use HEAD and Use incoming (deleting a file the taken side deleted),
+  Merge tool only for text files with both sides, marker confirmation, the
+  check and Undo with its confirmation, edited-file overwrite confirmation,
+  the fixed button positions, an unchanged list kept across a reload, rows
+  refusing while Changes has moved on and a click on an older list dropped.
+  The Merge dialog is opened as a second copy of the mod:
   its count and pane titles, a pick drawn at once and written through the
   workspace, a refused write after an edit behind its back, a hand edit read
   as a resolution, Mark resolved staging the file and closing it, and

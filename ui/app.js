@@ -4,7 +4,7 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, v_virtual_list, VirtualListScrollHandle, InputState, TextareaState, Input } from "gpui-base";
 import {
-  checking, closeOverlay, focused, nextCommand, notify, openOverlay, shared, setShared, panes, pickFolder, props, settings, spaces, run, commands,
+  checking, closeOverlay, focused, nextCommand, notify, openOverlay, shared, setShared, panes, pickFolder, props, settings, spaces, run,
   window as hostWindow,
 } from "herdr";
 import {
@@ -2574,12 +2574,6 @@ export default class Gitstave extends View {
     cx.notify();
   }
 
-  // Only a host that can start a terminal may open the merge tool.
-  canLaunchTerminal() {
-    return commands().some((command) => command.name === "terminal.open"
-      && ["folder", "argv", "place"].every((key) => command.args.some((arg) => arg.name === key)));
-  }
-
   dismissCommitDialog() {
     this.rowInput?.release();
     this.rowInput = null;
@@ -2632,7 +2626,7 @@ export default class Gitstave extends View {
   openRefAction(kind, target, cx) {
     const { hash, short, subject, gen, root, head, branch } = target;
     if (this.worktreeLocked() || !this.current(gen, root)) return;
-    const base = { kind, hash, short, subject, gen, root, head, branch, error: null, busy: false, conflicted: false };
+    const base = { kind, hash, short, subject, gen, root, head, branch, error: null, busy: false };
     if (kind === "reset") {
       this.rowAsk = { ...base, mode: "mixed", hardAsk: false };
     } else {
@@ -2678,7 +2672,7 @@ export default class Gitstave extends View {
       kind: id, hash: m.hash, short: m.short, subject: m.subject,
       gen: m.gen, root: m.root, head: m.head, branch: m.branch,
       merge: m.merge,
-      error: null, busy: false, conflicted: false,
+      error: null, busy: false,
     };
     if (id === "copysha" || id === "copysubject" || id === "copymessage") {
       this.copyCommitField(cx, id.slice(4), m.hash, m.subject);
@@ -2753,7 +2747,7 @@ export default class Gitstave extends View {
   commitAskExec(cx) {
     if (this.worktreeLocked()) return;
     const ask = this.rowAsk;
-    if (!ask || ask.busy || ask.conflicted) return;
+    if (!ask || ask.busy) return;
     if (ask.kind === "reset" && ask.mode === "hard" && !ask.hardAsk) return;
     if ((ask.kind === "cherry" || ask.kind === "revert") && !ask.shas && ask.merge && !ask.mainline) return;
     const repo = this.repo;
@@ -2825,18 +2819,11 @@ export default class Gitstave extends View {
           revert: ask.shas ? `Reverted ${ask.shas.length} commits, newest first.` : `Reverted ${ask.short}.`,
           rebase: ask.rebaseMode === "onto" ? `Rebased ${ask.branch} onto ${ask.short}.` : `Rewrote ${ask.branch} after ${ask.short}.`,
         })[action] ?? "Done.");
-      } else if (result?.code === "conflict" && action === "rebase") {
-        // The rebase stopped: the dialog gives way to the conflict prompt,
-        // which asks whether to resolve by hand or with an agent.
-        if (this.rowAsk === ask) this.dismissCommitDialog();
-        this.lastMessage = `The rebase stopped on a conflict. ${result.message}`;
       } else if (result?.code === "conflict") {
-        // Git stopped on conflicts and left its operation state behind: say
-        // so, and leave the dialog open pointing at the worktree.
-        ask.busy = false;
-        ask.conflicted = true;
-        ask.error = `${result.message} (${result.changes?.operation?.label ?? "Git operation"} in progress). Resolve, continue or abort it in the worktree — the Changes tab shows its state.`;
-        this.lastMessage = result.message;
+        // Git stopped on conflicts: the dialog gives way to the conflict
+        // prompt, which asks how to resolve them or offers to abort.
+        if (this.rowAsk === ask) this.dismissCommitDialog();
+        this.lastMessage = action === "rebase" ? `The rebase stopped on a conflict. ${result.message}` : result.message;
       } else {
         ask.busy = false;
         ask.error = result?.message ?? "The action failed.";
@@ -4672,20 +4659,15 @@ export default class Gitstave extends View {
   // The dialog one of the row menu's actions opened: a name prompt, the
   // merge's source and destination, the rebase's replay list, the reset
   // modes with Hard's explicit second confirmation, a merge commit's
-  // mainline picker. A failure
-  // or a conflict says so in place; a conflict also points at the operation
-  // state the Changes tab now shows.
+  // mainline picker. A failure says so in place; a conflict closes it for
+  // the conflict prompt.
   rowAskDialog(t) {
     const ask = this.rowAsk;
     if (!ask) return null;
     const mono = settings().font_family ?? "JetBrains Mono";
-    const cancel = () => actionButton("gch-ask-cancel", ask.conflicted ? "Close" : "Cancel",
+    const cancel = () => actionButton("gch-ask-cancel", "Cancel",
       (cx) => { this.dismissCommitDialog(); cx.notify(); }, t, { compact: true });
-    // Once Git stopped on conflicts the dialog only points at the operation
-    // state; the action itself is closed until it is resolved in the worktree.
-    const run = (label, fn, opts = {}) => ask.conflicted
-      ? null
-      : actionButton("gch-ask-ok", label, (cx) => fn(cx), t, { primary: true, compact: true, ...opts, disabled: ask.busy || opts.disabled });
+    const run = (label, fn, opts = {}) => actionButton("gch-ask-ok", label, (cx) => fn(cx), t, { primary: true, compact: true, ...opts, disabled: ask.busy || opts.disabled });
     // A commit can carry any number of refs and a range any number of commits.
     const list = (id, items, rowH, key, row, onClick = null) => v_virtual_list(id, items.length, rowH, (i) => key(items[i]),
       ({ start, end }) => items.slice(start, end).map((item, i) => row(item, start + i)))
@@ -6300,7 +6282,7 @@ export default class Gitstave extends View {
       if (key === "escape") { this.dismissCommitDialog(); this.handle.focus(); cx.stop_propagation(); cx.notify(); return; }
       // The rebase plan's keys: select, move, set the action, run.
       const ask = this.rowAsk;
-      if (ask.kind === "rebase" && !ask.busy && !ask.conflicted) {
+      if (ask.kind === "rebase" && !ask.busy) {
         const alt = e.modifiers?.alt;
         const plain = !e.modifiers?.control && !e.modifiers?.platform && !alt && !e.modifiers?.shift;
         const action = { p: "pick", s: "squash", f: "fixup", d: "drop" }[key];
@@ -6634,7 +6616,6 @@ export default class Gitstave extends View {
     try { this.worktreeInput?.release(); } catch {}
     try { this.searchScroll.release(); } catch {}
     try { this.searchBranchScroll.release(); } catch {}
-    try { this.conflict.previewScroll.release(); } catch {}
     if (this.menuToken) setShared("gitstave.menu." + this.menuToken, null);
     this.writeQueues.clear();
     await this.messageAgent.close();

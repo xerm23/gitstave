@@ -1,8 +1,8 @@
 import { div, image, svg } from "gpui-kit";
 import { h_flex, v_flex, v_virtual_list, Popover, Radio, RadioGroup, Scrollbar } from "gpui-base";
 import { actionButton, dialogCard } from "./chrome.js";
-import { diffText } from "./diff-chrome.js";
-import { syntaxColors } from "./syntax.js";
+import { fileIcon, isLight } from "./file-icons.js";
+import { icon } from "./icons.js";
 
 const button = (id, label, click, t, opts) => actionButton(`gc-conflict-${id}`, label, click, t, { compact: true, ...opts });
 const note = (label, t) => div().text_size(11).text_color(t.muted).child(label);
@@ -76,7 +76,10 @@ function choiceRow(id, { label, detail, checked, disabled, pick, extra }, t) {
 
 export function conflictPrompt(app, t) {
   const workspace = app.conflict, { prompt } = workspace, op = prompt.operation;
-  const catalog = app.agentJob.catalog, agentEnabled = Boolean(catalog?.selected);
+  const catalog = app.agentJob.catalog, agentReady = Boolean(catalog?.selected);
+  // The agent is the choice from the first frame; it is greyed out only once
+  // the check found none.
+  const agentMissing = Boolean(catalog && !catalog.loading && !catalog.selected);
   const pick = (choice) => (cx) => {
     prompt.choice = choice;
     prompt.choiceTouched = true;
@@ -91,12 +94,12 @@ export function conflictPrompt(app, t) {
       .child(choiceRow("agent", {
         label: "Let an agent resolve them",
         detail: catalog?.error ? `Could not check for agents. ${catalog.error}` : "It works in a terminal; you review what it did.",
-        checked: prompt.choice === "agent", disabled: !agentEnabled, pick: pick("agent"),
+        checked: prompt.choice === "agent", disabled: agentMissing, pick: pick("agent"),
         extra: agentPicker(app, prompt, t),
       }, t))
       .child(choiceRow("manual", {
         label: "Resolve them manually",
-        detail: "Pick sides conflict by conflict, or open a merge tool.",
+        detail: "Go through the files: take a side, open them, or use the merge tool.",
         checked: prompt.choice === "manual", disabled: false, pick: pick("manual"),
       }, t)),
     ...(prompt.working ? [note(`${prompt.working} is working in this folder.`, t)] : []),
@@ -105,7 +108,7 @@ export function conflictPrompt(app, t) {
       .child(div().flex_1())
       .child(button("later", "Decide later", (cx) => workspace.choose("later", cx), t, { primary: Boolean(prompt.working) }))
       .child(button("start", "Start", (cx) => workspace.choose(prompt.choice, cx), t, {
-        primary: !prompt.working, disabled: prompt.choice === "agent" && (!agentEnabled || app.writing),
+        primary: !prompt.working, disabled: prompt.choice === "agent" && (!agentReady || app.writing),
       })),
   ], t, app);
 }
@@ -113,7 +116,7 @@ export function conflictPrompt(app, t) {
 export function conflictConfirmation(app, t) {
   const workspace = app.conflict, { action, file } = workspace.ask, undo = action === "undo";
   const overwrite = action === "side2" || action === "side3" || action === "delete";
-  const title = undo ? "Undo this resolution?" : overwrite ? `Overwrite changes to ${file.path}?` : "Mark resolved with conflict markers?";
+  const title = undo ? `Undo the resolution of ${file.path}?` : overwrite ? `Overwrite changes to ${file.path}?` : "Mark resolved with conflict markers?";
   const description = undo ? `Git will overwrite ${file.path} when it restores the conflict.`
     : overwrite ? "The working copy differs from Git's original conflict."
       : `${file.path} still contains conflict markers.`;
@@ -127,152 +130,123 @@ export function conflictConfirmation(app, t) {
   ], t, app);
 }
 
-// One conflict at a time is acted on: the toolbar names it and resolves it,
-// a click in the preview picks another. Its sides sit side by side.
-function blockToolbar(app, preview, t) {
-  const workspace = app.conflict, manual = workspace.manual, count = preview.blocks.length;
-  const index = Math.min(manual.block ?? 0, count - 1);
-  const off = app.writing || workspace.outdated();
-  const use = (choice, label, primary) => button(`block-${choice}`, label,
-    (cx) => workspace.useBlock(preview, index, choice, cx), t, { disabled: off, primary });
-  return h_flex().id("gc-conflict-blocks").flex_none().px(6).py(4).gap(4).items_center().flex_wrap()
-    .border_t(1).border_color(t.border)
-    .child(div().id("gc-conflict-block-count").text_size(11).font_semibold().text_color(t.foreground)
-      .child(`Conflict ${index + 1} of ${count}`))
-    .child(button("block-prev", "\u2039", (cx) => workspace.stepBlock(-1, cx), t, { disabled: count < 2 }))
-    .child(button("block-next", "\u203a", (cx) => workspace.stepBlock(1, cx), t, { disabled: count < 2 }))
-    .child(div().w(6))
-    .child(use("a", "Use A"))
-    .child(use("b", "Use B"))
-    .child(use("ab", "A then B"))
-    .child(use("ba", "B then A"))
-    .child(div().flex_1())
-    .when(Boolean(preview.hasBase), (e) => e.child(button("base", "Base", (cx) => workspace.toggleBase(cx), t,
-      { active: Boolean(preview.showBase) })));
-}
+// A file's row: its name, then buttons at fixed widths, so the workspace can
+// tell from a press on the list which one it hit (rows hold no handlers).
+// From the right: the scrollbar's gutter, the resolved check, Mark resolved
+// (Undo on a resolved file) set apart, then the buttons below, right to left.
+export const CONFLICT_ROW = 34;
+export const ROW_BUTTONS = [
+  { id: "head", label: "Use HEAD", width: 76 },
+  { id: "incoming", label: "Use incoming", width: 92 },
+  { id: "open", label: "Open", width: 54 },
+  { id: "merge", label: "Merge tool", width: 84 },
+];
+const ROW_PAD_R = 12, CHECK_W = 16, CHECK_GAP = 8, MARK_W = 104, MARK_GAP = 18, BUTTON_GAP = 4;
 
-function codePreview(app, t, mono) {
-  const workspace = app.conflict, preview = workspace.manual.preview;
-  if (!preview) return null;
-  if (preview.unsupported) return note("Use a whole-file action or open the file to edit it.", t);
-  const rows = preview.rows, syntax = syntaxColors(t), sides = workspace.sideNames();
-  if (!rows.length) return note(preview.note ?? "No staged differences.", t);
-  if (!preview.blocks) {
-    // The staged result: a plain diff.
-    return v_virtual_list("gc-conflict-preview", rows.length, preview.heights, (i) => String(i),
-      ({ start, end }) => rows.slice(start, end).map((row) => line(row, t, mono, syntax)))
-      .track_scroll(workspace.previewScroll).flex_1().min_h(0);
+/** The button of a file's row at `x` in a row `width` wide (logical pixels):
+ *  a `ROW_BUTTONS` id, "mark", or null. */
+export function rowButtonAt(x, width) {
+  if (!Number.isFinite(x) || !Number.isFinite(width) || width <= 0) return null;
+  let right = width - ROW_PAD_R - CHECK_W - CHECK_GAP;
+  if (x >= right - MARK_W && x <= right) return "mark";
+  right -= MARK_W + MARK_GAP;
+  for (let i = ROW_BUTTONS.length - 1; i >= 0; i--) {
+    const left = right - ROW_BUTTONS[i].width;
+    if (x >= left && x <= right) return ROW_BUTTONS[i].id;
+    right = left - BUTTON_GAP;
   }
-  const picked = Math.min(workspace.manual.block ?? 0, preview.blocks.length - 1);
-  const showBase = Boolean(preview.showBase && preview.hasBase);
-  const cell = (text, kind, first, empty) => h_flex().flex_1().min_w(0).h_full().px(7).items_center().overflow_hidden()
-    .when(Boolean(kind), (e) => e.bg(kind))
-    .when(!first, (e) => e.border_l(1).border_color(t.border))
-    .child(text ? diffText({ text: text.text, kind: " " }, { runs: text.runs }, t, mono, syntax)
-      : div().text_size(10).text_color(t.dim).child(empty ? "(nothing)" : " "));
-  const title = (label, first) => div().flex_1().min_w(0).px(7).truncate().text_size(10).text_color(t.muted)
-    .when(!first, (e) => e.border_l(1).border_color(t.border)).child(label);
-  const renderRow = (row) => {
-    const selected = (row.head ?? row.pair) === picked;
-    if (row.head !== undefined) {
-      return h_flex().id(`gc-conflict-head-${row.head}`).h(24).items_center().bg(selected ? t.selected : t.raised)
-        .border_t(1).border_color(t.border)
-        .child(div().w(3).h_full().flex_none().when(selected, (e) => e.bg(t.accent)))
-        .child(title(`${row.head + 1} \u00b7 A \u00b7 ${sides[0]}`, true))
-        .when(showBase, (e) => e.child(title("Base", false)))
-        .child(title(`B \u00b7 ${sides[1]}`, false));
-    }
-    const entry = preview.blocks[row.pair], first = row.line === 0;
-    return h_flex().h(20).items_center()
-      .child(div().w(3).h_full().flex_none().when(selected, (e) => e.bg(t.accent)))
-      .child(cell(row.a, row.a ? t.diffRemoved : null, true, first && !entry.a.length))
-      .when(showBase, (e) => e.child(cell(row.base, null, false, first && !entry.base?.length)))
-      .child(cell(row.b, row.b ? t.diffAdded : null, false, first && !entry.b.length));
-  };
-  return v_flex().flex_1().min_h(0)
-    .child(blockToolbar(app, preview, t))
-    .child(v_virtual_list("gc-conflict-preview", rows.length, preview.heights, (i) => String(i),
-      ({ start, end }) => rows.slice(start, end).map(renderRow))
-      .on_item_click((key, cx) => {
-        const row = rows[Number(key)];
-        if (!row || workspace.manual?.preview !== preview) return;
-        workspace.pickBlock(row.head ?? row.pair, cx);
-      }).track_scroll(workspace.previewScroll).flex_1().min_h(0));
+  return null;
 }
 
-function line(row, t, mono, syntax) {
-  return h_flex().h(20).px(7).items_center().overflow_hidden()
-    .when(row.kind === "+" || row.kind === "-", (e) => e.bg(row.kind === "+" ? t.diffAdded : t.diffRemoved))
-    .child(diffText(row.kind === undefined ? { ...row, kind: " " } : row, row.runs ? { runs: row.runs } : null, t, mono, syntax));
+// What happened to the file on each side, read from the stages Git keeps
+// (1 base, 2 HEAD, 3 incoming), when it is more than an edit on both: Use
+// HEAD or Use incoming may delete it then.
+function stageNote(file) {
+  const [base, head, incoming] = [1, 2, 3].map((n) => file.stages.some(({ stage }) => stage === n));
+  if (file.resolved || (base && head && incoming)) return null;
+  if (base) return head ? "Deleted on incoming" : incoming ? "Deleted on HEAD" : "Deleted on both";
+  return head && incoming ? "Added on both" : head ? "Added on HEAD" : incoming ? "Added on incoming" : null;
 }
 
-export function conflictView(app, t, mono) {
+function fileRow(app, file, i, blocked, t) {
+  const can = app.conflict.actions(file);
+  const slash = file.path.lastIndexOf("/");
+  const name = file.path.slice(slash + 1), dir = slash < 0 ? "" : file.path.slice(0, slash);
+  const picture = fileIcon(app.fileIcons, file.path, { light: isLight(t.background) });
+  const pill = (id, label, width, enabled, opts = {}) => actionButton(`gc-conflict-${id}-${i}`, label, null, t,
+    { compact: true, disabled: blocked || !enabled, ...opts }).w(width).justify_center();
+  const gap = (w) => div().w(w).flex_none();
+  const note = file.submodule ? "Submodule" : stageNote(file);
+  return h_flex().id(`gc-conflict-row-${i}`).h(CONFLICT_ROW).pl(10).pr(ROW_PAD_R).items_center()
+    .border_b(1).border_color(t.border).hover((s) => s.bg(t.hover))
+    .child(h_flex().flex_1().min_w(0).gap(7).items_center().overflow_hidden()
+      .child(picture ? image(picture).size(13).flex_none() : svg(icon("file")).size(12).flex_none().text_color(t.dim))
+      .child(div().flex_none().text_size(12).text_color(file.resolved ? t.muted : t.foreground).child(name))
+      .when(Boolean(dir), (e) => e.child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(dir)))
+      .when(Boolean(note), (e) => e.child(div().flex_none().text_size(10).text_color(t.muted).child(note))))
+    .child(gap(8))
+    .children(ROW_BUTTONS.flatMap((button, n) => [
+      ...(n ? [gap(BUTTON_GAP)] : []),
+      pill(button.id, button.label, button.width, can[button.id]),
+    ]))
+    .child(gap(MARK_GAP))
+    .child(file.resolved
+      ? pill("undo", "Undo\u2026", MARK_W, can.undo)
+      : pill("mark", "Mark resolved", MARK_W, can.mark, { primary: !blocked && can.mark }))
+    .child(gap(CHECK_GAP))
+    .child(div().id(`gc-conflict-check-${i}`).w(CHECK_W).flex_none().text_size(13).text_color(t.ansi2)
+      .child(file.resolved ? "\u2713" : ""));
+}
+
+const badge = (label, t) => div().flex_none().px(6).py(1).rounded(4).bg(t.raised).border_1().border_color(t.border)
+  .text_size(10).text_color(t.muted).child(label);
+
+export function conflictView(app, t) {
   const workspace = app.conflict, manual = workspace.manual;
-  if (!manual) return v_flex().flex_1().child(note("Loading conflict workspace…", t));
+  if (!manual) return v_flex().flex_1().child(note("Loading conflict workspace\u2026", t));
   // The header belongs to the files below it, not to a newer read of Changes.
   const shown = manual.changes ?? app.changes;
   const op = shown.operation;
   const remaining = shown.conflictCount;
-  const staged = shown.groups.staged;
-  const file = workspace.selectedFile();
-  const sides = workspace.sideNames();
-  const isStaged = !remaining && staged.some((entry) => entry.path === manual.selected);
   const blocked = app.writing || Boolean(manual.loading && !manual.changes) || workspace.outdated();
-  const worktreeReviewed = manual.preview?.path === file?.path && manual.preview && "digest" in manual.preview;
-  const overwrites = { disabled: blocked || !worktreeReviewed };
-  const total = manual.paths.length, done = Math.max(0, total - remaining);
-  const run = (action, label, opts) => button(action, label, (cx) => workspace.run(action, cx), t, {
-    disabled: blocked, ...opts,
-  });
-  const side2 = file?.stages.some(({ stage }) => stage === 2);
-  const side3 = file?.stages.some(({ stage }) => stage === 3);
-  const files = manual.list ?? [];
+  const files = manual.list;
+  const total = files ? files.length : manual.paths.length;
+  const done = files ? files.filter((file) => file.resolved).length : Math.max(0, total - remaining);
+  const [head, incoming] = workspace.sideNames();
+  const opName = op?.name === "am" ? "Git am" : op?.name;
   return v_flex().id("gc-conflict-workspace").flex_1().min_h(0)
     .child(h_flex().flex_none().px(8).py(5).gap(6).items_center().flex_wrap().bg(t.raised)
-      .child(header(remaining ? `Resolving ${op?.name ?? "conflicts"} · ${done} of ${total} resolved` : "Review staged result", t))
+      .child(header(remaining ? `Resolving ${opName ?? "conflicts"}` : "All conflicts resolved", t))
       .child(div().flex_1())
       .when(Boolean(remaining), (e) => e.child(button("hand", "Hand to agent", (cx) => workspace.openPrompt(cx), t,
         { disabled: blocked || Boolean(app.agentJob.catalog && !app.agentJob.catalog.error && !app.agentJob.catalog.options.length) })))
-      .when(Boolean(op && op.name !== "sequencer"), (e) => e.child(button("workspace-abort", "Abort…", (cx) =>
+      .when(Boolean(op && op.name !== "sequencer"), (e) => e.child(button("workspace-abort", "Abort\u2026", (cx) =>
         app.requestOperation("abort", cx, true), t, { disabled: blocked })))
       .when(!op || op.name === "sequencer", (e) => e.child(button("leave", "Leave", (cx) => workspace.leave(cx), t, { disabled: app.writing })))
       .when(Boolean(!remaining && op && op.name !== "sequencer"), (e) => e.child(button("continue", "Continue", (cx) =>
         app.requestOperation("continue", cx, true), t, { primary: true, disabled: blocked })))
       .when(Boolean(!remaining && app.operationEmpty), (e) => e.child(button("skip", "Skip", (cx) =>
         app.requestOperation("skip", cx, true), t, { disabled: blocked }))))
+    // Which side is which, so the rows can say HEAD and incoming.
+    .child(h_flex().id("gc-conflict-sides").flex_none().px(10).py(6).gap(6).items_center().border_b(1).border_color(t.border)
+      .child(badge("HEAD", t))
+      .child(div().min_w(0).truncate().text_size(12).text_color(t.foreground).child(head))
+      .child(div().w(10).flex_none())
+      .child(badge("Incoming", t))
+      .child(div().min_w(0).truncate().text_size(12).text_color(t.foreground).child(incoming))
+      .child(div().flex_1())
+      .child(div().id("gc-conflict-count").flex_none().text_size(12).font_semibold()
+        .text_color(total && done === total ? t.ansi2 : t.foreground).child(`${done}/${total} resolved`)))
     .when(Boolean(manual.message || manual.error), (e) =>
-      e.child(div().px(8).text_color(t.ansi1).child(manual.message || manual.error)))
-    .child(h_flex().flex_1().min_h(0).overflow_hidden()
-      .child(v_flex().w(app.narrow ? 130 : 210).flex_none().min_h(0).border_r(1).border_color(t.border)
-        .child(div().px(8).py(4).text_color(t.muted).child(remaining ? "Files" : "Staged files"))
-        .when(files.length > 0, (e) => e.child(v_virtual_list("gc-conflict-files", files.length, manual.fileHeights,
-          (i) => files[i].path, ({ start, end }) => files.slice(start, end).map((item, i) =>
-            h_flex().id(`gc-conflict-file-${start + i}`).h(24).px(6).gap(4).items_center()
-              .when(item.path === manual.selected, (row) => row.bg(t.selected))
-              .child(div().text_color(item.resolved ? t.ansi2 : t.ansi1).child(item.resolved ? "✓" : "!"))
-              .child(div().min_w(0).truncate().child(item.path))
-              .when(item.submodule, (row) => row.child(note("Submodule", t)))
-              .when(item.undo && !item.submodule, (row) => row.child(note("Undo", t)))))
-          .on_item_click((path, cx) => {
-            if (workspace.manual === manual && manual.list === files) workspace.select(path, cx);
-          }).flex_1().min_h(0))))
-      .child(v_flex().flex_1().min_w(0).min_h(0)
-        .child(h_flex().flex_none().px(6).py(4).gap(4).items_center().flex_wrap()
-          .when(Boolean(manual.selected), (e) => e.child(div().min_w(0).truncate().child(manual.selected)))
-          .when(Boolean(file?.submodule), (e) => e.child(note("Resolve this submodule in the terminal.", t)))
-          .when(Boolean(file?.resolved && file.undo && !file.submodule), (e) => e.child(run("undo", "Undo…")))
-          .when(Boolean(file && !file.resolved && !file.submodule), (e) => e
-            .when(Boolean(side2 && side3), (b) => b.child(run("side2", `Use ${sides[0]}`, overwrites))
-              .child(run("side3", `Use ${sides[1]}`, overwrites)))
-            .when(side2 !== side3, (b) => b.child(run("keep", "Keep file", file.fileMode === "000000" ? overwrites : undefined)))
-            .when(!(side2 && side3), (b) => b.child(run("delete", "Delete file", overwrites)))
-            .when(Boolean(file.fileMode && file.fileMode !== "000000"), (b) => b.child(run("open", "Open")))
-            // Gitstave's own three-pane merge, for a text file with both sides.
-            .when(Boolean(side2 && side3 && /^100/.test(file.fileMode ?? "")), (b) => b.child(button("merge", "Merge\u2026",
-              (cx) => workspace.openMerge(cx), t, { glyph: "merge", disabled: blocked || !worktreeReviewed })))
-            .when(Boolean(manual.mergeTool), (b) => b.child(run("tool", manual.mergeTool.kind === "code" ? "VS Code" : "External tool",
-              { disabled: blocked || !app.canLaunchTerminal() })))
-            .child(run("mark", "Mark resolved", { primary: true })))
-          .when(!remaining && !isStaged && !file?.undo, (e) => e.child(note("No staged differences for this file.", t))))
-        .when(Boolean(manual.preview), (e) => e.child(codePreview(app, t, mono)))));
+      e.child(div().px(10).py(4).text_color(t.ansi1).child(manual.message || manual.error)))
+    .child(!files
+      ? v_flex().flex_1().p(10).child(note("Reading the conflicted files\u2026", t))
+      : !files.length
+        ? v_flex().flex_1().p(10).child(note("No conflicted files.", t))
+        : v_flex().relative().flex_1().min_h(0)
+          .on_mouse_down("left", (e) => { workspace.press = e; app.handle.focus(); })
+          .child(v_virtual_list("gc-conflict-files", files.length, CONFLICT_ROW, (i) => files[i].path,
+            ({ start, end }) => files.slice(start, end).map((file, i) => fileRow(app, file, start + i, blocked, t)))
+            .on_item_click((path, cx) => workspace.rowClick(path, files, cx))
+            .flex_1().min_h(0)));
 }

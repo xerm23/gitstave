@@ -12,34 +12,6 @@ const flags = [...READ, "--literal-pathspecs"];
 const undoAlias = 'alias.gitstave-undo=!f() { printf "%s\\0" "$@" | git update-index -z --index-info; }; f';
 const markerPattern = "^(<{3,}|[|]{3,}|={3,}|>{3,})([[:space:]]|$)";
 const moved = new Error("The conflict workspace changed before the write.");
-// Finds VS Code's command for the merge editor: on PATH, or in the macOS app.
-const codeAlias = 'alias.gitstave-code=!f() { command -v code 2>/dev/null && return; '
-  + 'p="/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"; test -x "$p" && echo "$p"; }; f';
-const shellQuote = (value) => "'" + String(value).replace(/'/g, "'\\''") + "'";
-
-/** The merge tool Merge tool opens: the configured `merge.tool`, else VS
- *  Code's merge editor when its command is found, else null (Git would fall
- *  back to vimdiff in a terminal). `{ kind: "configured", name }` or
- *  `{ kind: "code", exe }`. */
-export async function mergeToolChoice(repo) {
-  const configured = await git(repo.root, [...READ, "config", "--get", "merge.tool"]);
-  const name = configured.code === 0 ? configured.stdout.trim() : "";
-  if (name) return { kind: "configured", name };
-  const found = await git(repo.root, ["-c", codeAlias, "gitstave-code"]);
-  const exe = found.code === 0 ? found.stdout.split(/\r?\n/)[0].trim() : "";
-  return exe ? { kind: "code", exe } : null;
-}
-
-/** The terminal command for one path. Git writes the three versions to a
- *  temporary folder rather than beside the file and keeps no backup, so an
- *  operation aborted while the tool is open leaves nothing in the worktree. */
-export function mergeToolArgv(choice, path) {
-  const common = ["-c", "mergetool.keepBackup=false", "-c", "mergetool.writeToTemp=true"];
-  const code = choice.kind === "code" ? ["-c", `mergetool.gitstave-code.cmd=${shellQuote(choice.exe)} --wait --merge "$REMOTE" "$LOCAL" "$BASE" "$MERGED"`,
-    "-c", "mergetool.gitstave-code.trustExitCode=false"] : [];
-  return ["git", ...common, ...code, "--literal-pathspecs", "mergetool", "--no-prompt",
-    ...(choice.kind === "code" ? ["--tool=gitstave-code"] : []), "--", path];
-}
 
 function safePath(path) {
   return validPath(path) && (window()?.platform !== "windows" || !/[\\:]/.test(path));
@@ -230,7 +202,6 @@ async function conflictMarkers(repo, path) {
  *  asks, and takes the digest its confirmation was about.
  *  A block or merge write changes the worktree alone and refuses a changed
  *  worktree file.
- *  For Merge tool, the queue covers review and terminal launch only.
  */
 export function writeConflict(repo, reviewed, path, action, options, isCurrent) {
   const result = (code, message, changes, extra) => ({ ok: code === "ok", code, message, changes, ...extra });
@@ -238,7 +209,7 @@ export function writeConflict(repo, reviewed, path, action, options, isCurrent) 
   return enqueueGit(gitQueueKey(repo), async () => {
     const stale = (changes, reason) => result("stale", reason ?? "The conflict changed. Review the file again.", changes);
     if (!current()) return stale(null);
-    if (!safePath(path) || !reviewed || !["side2", "side3", "keep", "delete", "mark", "undo", "block", "merge", "tool"].includes(action)) {
+    if (!safePath(path) || !reviewed || !["side2", "side3", "keep", "delete", "mark", "undo", "block", "merge"].includes(action)) {
       return result("invalid", "Select a reviewed conflict and action.", null);
     }
     const before = await readChanges(repo).catch(() => null);
@@ -312,14 +283,6 @@ export function writeConflict(repo, reviewed, path, action, options, isCurrent) 
         const text = await readConflictText(repo, file);
         if (text === null || text !== options?.text || typeof options.result !== "string") return stale(before);
         if (options.result !== text && !await applyBlock(repo, path, text, options.result, current)) return stale(before);
-      } else if (action === "tool") {
-        if (typeof options?.openTool !== "function") return result("invalid", "A Herdr terminal is needed to open Merge tool.", before);
-        await checkPath();
-        const choice = await mergeToolChoice(repo);
-        if (!choice) return result("invalid", "No merge tool is set up: set merge.tool in Git or install VS Code.", before);
-        if (!current()) throw moved;
-        options.openTool(mergeToolArgv(choice, path));
-        return result("ok", "", null);
       } else if (action === "delete" && !(side2 && side3)) {
         await remove();
       } else if (action === "keep" && side2 !== side3) {

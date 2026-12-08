@@ -187,7 +187,9 @@ export class AgentJob {
       }
       catalog.loading = false;
       if (this.catalog !== catalog || this.app.conflict.prompt !== prompt) return;
-      if (catalog.selected && !prompt.choiceTouched) prompt.choice = "agent";
+      // The prompt opens on the agent; only a check that finds none moves
+      // it, and a retry that finds one moves it back, unless a row was picked.
+      if (!prompt.choiceTouched) prompt.choice = catalog.selected ? "agent" : "manual";
       cx.notify();
     });
   }

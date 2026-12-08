@@ -802,7 +802,7 @@ function ok_buttonLabel(root) {
   return button._children.find((child) => typeof child === "string");
 }
 
-test("a conflicted action keeps the dialog open pointing at the operation state", async () => {
+test("a conflicted action closes its dialog for the conflict prompt", async () => {
   const { client, host, bench, backend } = newClient();
   try {
     assert.equal(await host.settle(), true);
@@ -810,18 +810,10 @@ test("a conflicted action keeps the dialog open pointing at the operation state"
     secondaryClick(client, host, hash(7), menuEvent(100, 0, 200, 174));
     await host.settle();
     clickListRow(bodyOf(client, host), "gch-menu-cherry", host.cx);
-    const root = () => client.render(host.cx);
-    findById(root(), "gch-ask-ok").attrs.on_click({}, host.cx);
+    findById(client.render(host.cx), "gch-ask-ok").attrs.on_click({}, host.cx);
     assert.equal(await host.settle(), true);
-    assert.equal(client.rowAsk?.conflicted, true);
-    assert.match(client.rowAsk.error, /could not apply/);
-    assert.match(client.rowAsk.error, /Changes tab/);
-    // The dialog stays, with Close as the only way out — the action button is
-    // closed until the operation is resolved in the worktree.
-    assert.equal(findById(root(), "gch-ask-cancel")._children.includes("Close"), true);
-    assert.equal(findById(root(), "gch-ask-ok"), null);
-    findById(root(), "gch-ask-cancel").attrs.on_click({}, host.cx);
     assert.equal(client.rowAsk, null);
+    assert.match(client.lastMessage, /could not apply/);
     assert.deepEqual(bench.errors, []);
   } finally {
     host.shutdown();
