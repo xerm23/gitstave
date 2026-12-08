@@ -326,3 +326,23 @@ test("a conflict write whose index hook outlives the host is reported as unknown
   }
 });
 
+
+test("a write given its file's stages lands over an index another file's write moved, and only with those stages", async () => {
+  const fixture = divergent({ steps: 2 });
+  startOperation(fixture, "merge");
+  const repo = await resolveRepo(fixture.dir);
+  const changes = await readChanges(repo);
+  const files = await readConflicts(repo, changes, []);
+  const one = files.find((file) => file.path === "one.txt"), two = files.find((file) => file.path === "two.txt");
+  const confirmed = async (file) => readConflictDigest(repo, file);
+  const first = await writeConflict(repo, changes.review, "one.txt", "side2", { confirmed: await confirmed(one), stages: one.stages });
+  assert.equal(first.code, "ok", first.message);
+  const strict = await writeConflict(repo, changes.review, "two.txt", "side3", { confirmed: await confirmed(two) });
+  assert.equal(strict.code, "stale", "without stages the whole index counts");
+  const other = await writeConflict(repo, changes.review, "two.txt", "side3", { confirmed: await confirmed(two), stages: two.stages.slice(1) });
+  assert.equal(other.code, "stale", "stages that are not the file's");
+  const scoped = await writeConflict(repo, changes.review, "two.txt", "side3", { confirmed: await confirmed(two), stages: two.stages });
+  assert.equal(scoped.code, "ok", scoped.message);
+  assert.equal(scoped.changes.conflictCount, 0);
+  assert.equal(output(fixture.dir, "show", ":two.txt"), "topic\n");
+});

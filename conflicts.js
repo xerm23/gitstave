@@ -193,6 +193,10 @@ async function conflictMarkers(repo, path) {
   return res.code === 0;
 }
 
+function sameStages(a, b) {
+  return a.length === b.length && a.every((stage, i) => stage.stage === b[i]?.stage && stage.id === b[i]?.id && stage.mode === b[i]?.mode);
+}
+
 /** Writes only the reviewed path, and only while the workspace still owns it.
  *  File writes refuse obstructed parents, directory targets, and a file on
  *  disk whose name differs in case and belongs to another path. Undo checks
@@ -201,7 +205,9 @@ async function conflictMarkers(repo, path) {
  *  overwriting content that differs from Git's generated file. Undo always
  *  asks, and takes the digest its confirmation was about.
  *  A block or merge write changes the worktree alone and refuses a changed
- *  worktree file.
+ *  worktree file. Given `options.stages`, the stages the caller drew, any
+ *  write but Undo checks HEAD, the operation and those stages instead of the
+ *  whole index, so writes to other conflicted files can land in between.
  */
 export function writeConflict(repo, reviewed, path, action, options, isCurrent) {
   const result = (code, message, changes, extra) => ({ ok: code === "ok", code, message, changes, ...extra });
@@ -214,13 +220,18 @@ export function writeConflict(repo, reviewed, path, action, options, isCurrent) 
     }
     const before = await readChanges(repo).catch(() => null);
     if (!before) return result("git-error", "Could not read the worktree.", null);
-    const reason = staleReason(repo, reviewed, before, action === "undo" ? [] : [`conflict:${path}`]);
+    // With the stages the caller drew, a write is about this path alone: an
+    // index another row's write moved meanwhile does not make it stale.
+    const scoped = action !== "undo" && Array.isArray(options?.stages);
+    const checked = scoped && reviewed && typeof reviewed === "object" ? { ...reviewed, staged: before.review.staged } : reviewed;
+    const reason = staleReason(repo, checked, before, action === "undo" ? [] : [`conflict:${path}`]);
     if (reason || operationKey(reviewed.operation) !== operationKey(before.operation)) return stale(before, reason);
     const files = await readConflicts(repo, before, [path]).catch((error) => error);
     if (!Array.isArray(files)) return result("git-error", String(files?.message ?? files), before);
     const file = files.find((entry) => entry.path === path);
     if (file.submodule) return result("invalid", "Resolve this submodule in the terminal.", before);
     if (action === "undo" ? !file.undo : file.resolved) return stale(before);
+    if (scoped && !sameStages(file.stages, options.stages)) return stale(before);
     const side2 = file.stages.some(({ stage }) => stage === 2);
     const side3 = file.stages.some(({ stage }) => stage === 3);
     const checkout = (side) => exec(["checkout-index", "-f", `--stage=${side}`, "--", path], { fileWrite: true });

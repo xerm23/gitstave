@@ -254,7 +254,9 @@ export class ConflictWorkspace {
   }
 
   enterManual(record, cx) {
-    this.manual = { ...record, key: this.key(), files: new Map(), sides: null, loading: true };
+    // `pending` holds the paths a write is running for ("writing") or whose
+    // write landed while the list still shows them before it ("landed").
+    this.manual = { ...record, key: this.key(), files: new Map(), sides: null, loading: true, pending: new Map() };
     const app = this.app;
     app.fileHistory = app.commitMenu = app.recentCommitAsk = null;
     app.discardAsk = app.discardRowsAsk = app.restoreAsk = app.stashAsk = app.dropAsk = app.operationAsk = null;
@@ -298,6 +300,8 @@ export class ConflictWorkspace {
     manual.read = read;
     manual.loadedStaged = review.staged;
     manual.loadedStep = step;
+    const landed = [...manual.pending].filter(([, state]) => state === "landed").map(([path]) => path);
+    const settle = () => { for (const path of landed) if (manual.pending.get(path) === "landed") manual.pending.delete(path); };
     cx.spawn(async (cx) => {
       const current = () => this.manual === manual && manual.read === read && app.current(gen, root);
       try {
@@ -315,10 +319,12 @@ export class ConflictWorkspace {
           sides: app.stashConflict ? [sides?.[0], "Stashed changes"] : sides, namesStep: step,
           list: same ? old : list, landedStep: step, error: null,
         });
+        settle();
       } catch (error) {
         if (current()) {
           manual.error = String(error?.message ?? error);
           manual.loadedStep = null;
+          settle();
         }
       } finally {
         read.busy = false;
@@ -338,6 +344,27 @@ export class ConflictWorkspace {
   outdated() {
     const { manual } = this, { changes } = this.app;
     return Boolean(manual?.changes && (manual.review?.staged !== changes.review?.staged || manual.landedStep !== stepKey(changes)));
+  }
+
+  // Whether HEAD or the operation's step moved past the drawn list. Rows
+  // stay usable while only the index moved: their writes check their own
+  // file's stages, not the whole index.
+  stepMoved() {
+    const { manual } = this, { changes } = this.app;
+    return Boolean(manual?.changes && manual.landedStep !== stepKey(changes));
+  }
+
+  // Whether the rows may act. A newer index that one of their own writes
+  // made keeps them usable while the list catches up, since each row's write
+  // checks its own file's stages; any other newer state does not.
+  rowsOutdated() {
+    return this.stepMoved() || (this.outdated() && !this.busy());
+  }
+
+  // Whether a row's write is still running or has not reached the list yet.
+  busy(path) {
+    const pending = this.manual?.pending;
+    return Boolean(pending && (path === undefined ? pending.size : pending.has(path)));
   }
 
   actions(file) {
@@ -366,7 +393,7 @@ export class ConflictWorkspace {
   // on a resolved file.
   act(path, button, cx) {
     const { app, manual } = this, file = manual?.files.get(path);
-    if (!file || app.writing || this.outdated()) return;
+    if (!file || app.writing || this.rowsOutdated() || this.busy(path)) return;
     if (!fileActions(file)[button]) return;
     if (button === "merge") return this.openMerge(file, cx);
     this.run(button === "head" || button === "incoming" ? sideAction(file, button) : button, file, cx);
@@ -377,7 +404,8 @@ export class ConflictWorkspace {
   run(action, file, cx, options, { review: given, done } = {}) {
     const { app, manual } = this;
     const refuse = () => done?.({ ok: false, code: "busy", message: "Gitstave is busy or locked. Try again." });
-    if (!manual || !file || file.submodule || app.writing || app.branches.locked() || app.agentJob.locked() || app.syncSpace(cx)) return refuse();
+    if (!manual || !file || file.submodule || app.writing || this.busy(file.path) || app.branches.locked()
+      || app.agentJob.locked() || app.syncSpace(cx)) return refuse();
     const { repo, gen } = app, root = repo.root;
     const review = given ?? manual.review;
     if (!review) return refuse();
@@ -393,7 +421,7 @@ export class ConflictWorkspace {
       const ticket = manual.undoTicket = {};
       cx.spawn(async (cx) => {
         const current = () => this.manual === manual && manual.undoTicket === ticket && app.current(gen, root)
-          && !this.ask && !app.writing;
+          && !this.ask && !app.writing && !this.busy(file.path);
         try {
           const confirmed = await readConflictDigest(repo, file);
           if (!current()) return;
@@ -407,8 +435,9 @@ export class ConflictWorkspace {
       });
       return;
     }
-    app.pendingWrites++;
-    app.writing = true;
+    // Only this row waits: the other rows, and the merge tool over another
+    // file, write on the same queue after it.
+    manual.pending.set(file.path, "writing");
     manual.message = null;
     const current = () => app.current(gen, root) && this.manual === manual && this.locked()
       && !app.agentJob.locked() && !app.branches.locked();
@@ -416,12 +445,14 @@ export class ConflictWorkspace {
     cx.spawn(async (cx) => {
       let result;
       try {
-        // The write asks before it replaces a conflict edited since Git wrote it.
-        if (!options && replaces(action, file)) options = { digest: await readConflictDigest(repo, file) };
+        // A row's side takes the bytes on disk when it was pressed, edited or not.
+        if (!options && replaces(action, file)) options = { confirmed: await readConflictDigest(repo, file) };
+        if (action !== "undo") options = { ...options, stages: file.stages };
         result = await writeConflict(repo, review, file.path, action, options, current);
       } catch (error) { result = { message: String(error?.message ?? error) }; }
-      app.pendingWrites = Math.max(0, app.pendingWrites - 1);
-      app.writing = app.pendingWrites > 0;
+      // A write that changed Git keeps the row waiting until the list shows it.
+      if (result.ok && result.changes && current()) manual.pending.set(file.path, "landed");
+      else manual.pending.delete(file.path);
       done?.(current() ? result : { ok: false, code: "stale", message: "The conflict workspace changed before the write." });
       if (!current()) { cx.notify(); return; }
       if (done && result.code === "markers") {
@@ -446,7 +477,7 @@ export class ConflictWorkspace {
   // workspace it was opened over.
   openMerge(file, cx) {
     const { app, manual } = this;
-    if (!manual || !file || !fileActions(file).merge || !app.validated || app.writing || this.outdated()) return;
+    if (!manual || !file || !fileActions(file).merge || !app.validated || app.writing || this.rowsOutdated() || this.busy(file.path)) return;
     const token = `gcmerge-${app.gen}-${Math.random().toString(36).slice(2, 8)}`;
     if (this.mergeOwner) setShared(mergeCommandKey(this.mergeOwner.token), null);
     this.mergeOwner = { token, gen: app.gen, root: app.repo.root, key: this.key(), path: file.path };

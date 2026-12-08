@@ -4082,7 +4082,7 @@ export default class Gitstave extends View {
   requestOperation(action, cx, manual = false) {
     const c = this.changes;
     if (this.branches.locked() || this.agentJob.locked() || this.conflict.locked() !== manual) return;
-    if (!this.repo || !this.validated || this.writing || this.operationAsk || !c.review) return;
+    if (!this.repo || !this.validated || this.writing || this.conflict.busy() || this.operationAsk || !c.review) return;
     if (this.syncSpace(cx)) return;
     if (action === "bisect-reset" && (!c.bisect || c.operation || c.conflictCount)) return;
     if (action !== "bisect-reset" && !c.operation) return;

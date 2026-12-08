@@ -13,27 +13,50 @@ import { syntaxColors } from "./syntax.js";
 
 export const MERGE_ROW = 20;
 export const MERGE_HEAD_ROW = 30;
-// The head row: the picked conflict's bar, then three panes of equal width.
-// A pane's buttons start HEAD_PAD into it; Reset ends HEAD_PAD before the
-// middle pane's right edge.
-const BAR_W = 3, HEAD_PAD = 8, HEAD_GAP = 4, RESET_W = 52;
+// Every row, the titles included: the picked conflict's bar, then three
+// panes of equal width with a 1px divider between them. Panes carry no
+// padding or border, which would make flex give them different widths, so
+// the dividers run straight down. The side panes' buttons sit toward the
+// middle, "Use this" nearest it: the left pane's end HEAD_PAD before its
+// right edge, the right pane's start HEAD_PAD into it. Reset ends HEAD_PAD
+// before the middle pane's right edge.
+const BAR_W = 3, DIVIDER_W = 1, HEAD_PAD = 8, HEAD_GAP = 4, RESET_W = 52;
+// In drawing order, left to right.
 export const HEAD_BUTTONS = {
-  left: [{ choice: "a", label: "Use this", width: 62 }, { choice: "ab", label: "Both, HEAD first", width: 108 }],
+  left: [{ choice: "ab", label: "Both, HEAD first", width: 108 }, { choice: "a", label: "Use this", width: 62 }],
   right: [{ choice: "b", label: "Use this", width: 62 }, { choice: "ba", label: "Both, incoming first", width: 124 }],
 };
+
+function spans(buttons, start) {
+  let left = start;
+  return buttons.map((button) => {
+    const span = { choice: button.choice, left, right: left + button.width };
+    left = span.right + HEAD_GAP;
+    return span;
+  });
+}
 
 /** The button of a conflict's head row at `x` in a list `width` wide
  *  (logical pixels): a pick ("a", "ab", "b", "ba"), "reset", or null. */
 export function headButtonAt(x, width) {
-  if (!Number.isFinite(x) || !Number.isFinite(width) || width <= BAR_W || x < BAR_W) return null;
-  const pane = (width - BAR_W) / 3, at = x - BAR_W, index = Math.floor(at / pane), local = at - index * pane;
+  if (!Number.isFinite(x) || !Number.isFinite(width) || width <= BAR_W + 2 * DIVIDER_W || x < BAR_W) return null;
+  const pane = (width - BAR_W - 2 * DIVIDER_W) / 3, at = x - BAR_W;
+  const index = Math.min(2, Math.floor(at / (pane + DIVIDER_W))), local = at - index * (pane + DIVIDER_W);
+  if (local > pane) return null;
   if (index === 1) return local >= pane - HEAD_PAD - RESET_W && local <= pane - HEAD_PAD ? "reset" : null;
-  let left = HEAD_PAD;
-  for (const button of HEAD_BUTTONS[index === 0 ? "left" : "right"] ?? []) {
-    if (local >= left && local <= left + button.width) return button.choice;
-    left += button.width + HEAD_GAP;
-  }
-  return null;
+  const buttons = HEAD_BUTTONS[index === 0 ? "left" : "right"];
+  const total = buttons.reduce((sum, button) => sum + button.width, 0) + HEAD_GAP * (buttons.length - 1);
+  const hit = spans(buttons, index === 0 ? pane - HEAD_PAD - total : HEAD_PAD)
+    .find((span) => local >= span.left && local <= span.right);
+  return hit?.choice ?? null;
+}
+
+// The bar, then the three panes with dividers between.
+const divider = (t) => div().w(DIVIDER_W).h_full().flex_none().bg(t.border);
+const pane = () => h_flex().flex_1().min_w(0).h_full().items_center().overflow_hidden();
+function panes(row, bar, left, mid, right, t) {
+  return row.child(div().w(BAR_W).h_full().flex_none().when(Boolean(bar), (e) => e.bg(bar)))
+    .child(left).child(divider(t)).child(mid).child(divider(t)).child(right);
 }
 
 const button = (id, label, click, t, opts) => actionButton(`gm-${id}`, label, click, t, { compact: true, ...opts });
@@ -74,31 +97,30 @@ function header(tool, t) {
 }
 
 // Each pane's title. The side panes' buttons take that side's whole file,
-// like the workspace row's Use HEAD and Use incoming.
+// like the workspace row's Use HEAD and Use incoming, and sit nearest the
+// middle pane.
 function titles(tool, t) {
   const sides = tool.sides(), pick = tool.picks[tool.current], off = Boolean(tool.pending) || tool.loading;
-  const column = (first) => h_flex().flex_1().min_w(0).h_full().px(10).gap(6).items_center()
-    .when(!first, (e) => e.border_l(1).border_color(t.border));
+  const column = () => h_flex().size_full().px(10).gap(6).items_center();
   const count = tool.model?.count ?? 0;
-  return h_flex().id("gm-titles").h(34).flex_none().bg(t.surface).border_b(1).border_color(t.border)
-    .child(column(true)
+  return panes(h_flex().id("gm-titles").h(34).flex_none().bg(t.surface).border_b(1).border_color(t.border), null,
+    pane().child(column()
       .child(badge("HEAD", t, t.accent))
       .child(div().min_w(0).flex_1().truncate().text_color(t.foreground).child(sides[0]))
-      .child(button("use-head", "Use HEAD", (cx) => tool.useSide("head", cx), t, { disabled: off })))
-    .child(column(false)
+      .child(button("use-head", "Use HEAD", (cx) => tool.useSide("head", cx), t, { disabled: off }))),
+    pane().child(column()
       .child(badge("Result", t, t.ansi2))
       .child(div().min_w(0).flex_1().truncate().text_size(10.5).text_color(t.muted)
-        .child(count ? `Conflict ${tool.current + 1} of ${count} \u00b7 ${pickLabel(pick, sides)}` : "")))
-    .child(column(false)
+        .child(count ? `Conflict ${tool.current + 1} of ${count} \u00b7 ${pickLabel(pick, sides)}` : ""))),
+    pane().child(column()
+      .child(button("use-incoming", "Use incoming", (cx) => tool.useSide("incoming", cx), t, { disabled: off }))
       .child(badge("Incoming", t, t.ansi5))
-      .child(div().min_w(0).flex_1().truncate().text_color(t.foreground).child(sides[1]))
-      .child(button("use-incoming", "Use incoming", (cx) => tool.useSide("incoming", cx), t, { disabled: off })));
+      .child(div().min_w(0).flex_1().truncate().text_color(t.foreground).child(sides[1]))), t);
 }
 
-function cell(entry, t, mono, syntax, { first = false, bg = null, faded = false, empty = null } = {}) {
-  return h_flex().flex_1().min_w(0).h_full().items_center().overflow_hidden()
+function cell(entry, t, mono, syntax, { bg = null, faded = false, empty = null } = {}) {
+  return pane()
     .when(Boolean(bg), (e) => e.bg(bg))
-    .when(!first, (e) => e.border_l(1).border_color(t.border))
     .child(div().w(38).flex_none().pr(6).text_right().text_size(9.5).font_family(mono).text_color(t.dim)
       .child(entry?.n ? String(entry.n) : ""))
     .child(entry
@@ -114,20 +136,20 @@ function headRow(tool, row, t) {
   const off = Boolean(tool.pending);
   const pill = (id, label, width, opts) => actionButton(`gm-${id}-${row.conflict}`, label, null, t,
     { compact: true, ...opts }).w(width).flex_none().justify_center();
-  const side = (key, first) => h_flex().flex_1().min_w(0).h_full().pl(HEAD_PAD).gap(HEAD_GAP).items_center().overflow_hidden()
-    .when(!first, (e) => e.border_l(1).border_color(t.border))
+  const side = (key) => pane().child(h_flex().size_full().gap(HEAD_GAP).items_center()
+    .when(key === "left", (e) => e.justify_end().pr(HEAD_PAD))
+    .when(key === "right", (e) => e.pl(HEAD_PAD))
     .children(HEAD_BUTTONS[key].map(({ choice, label, width }) =>
-      pill(`pick-${choice}`, label, width, { active: pick === choice, disabled: off || pick === choice })));
-  return h_flex().h(MERGE_HEAD_ROW).items_center().bg(picked ? t.selected : t.raised).border_t(1).border_color(t.border)
-    .child(div().w(BAR_W).h_full().flex_none().when(picked, (e) => e.bg(t.accent)))
-    .child(side("left", true))
-    .child(h_flex().flex_1().min_w(0).h_full().pl(10).pr(HEAD_PAD).gap(8).items_center().overflow_hidden()
-      .border_l(1).border_color(t.border)
+      pill(`pick-${choice}`, label, width, { active: pick === choice, disabled: off || pick === choice }))));
+  return panes(h_flex().h(MERGE_HEAD_ROW).items_center().bg(picked ? t.selected : t.raised).border_t(1).border_color(t.border),
+    picked ? t.accent : null,
+    side("left"),
+    pane().child(h_flex().size_full().pl(10).pr(HEAD_PAD).gap(8).items_center()
       .child(div().flex_none().text_size(10.5).font_semibold().text_color(t.foreground).child(`Conflict ${row.conflict + 1}`))
       .child(div().min_w(0).flex_1().truncate().text_size(10.5).text_color(pick === null ? t.ansi3 : t.ansi2)
         .child(pickLabel(pick, sides)))
-      .child(pill("reset", "Reset", RESET_W, { disabled: off || pick === null })))
-    .child(side("right", false));
+      .child(pill("reset", "Reset", RESET_W, { disabled: off || pick === null }))),
+    side("right"), t);
 }
 
 function mergeRow(tool, row, t, mono, syntax) {
@@ -144,11 +166,10 @@ function mergeRow(tool, row, t, mono, syntax) {
     || Boolean(row[side]?.dropped);
   const midBg = conflict ? (row.mid ? t.diffAdded : pick === null ? tint("1c") : null)
     : row.from ? `${t.accent}1a` : null;
-  return h_flex().h(MERGE_ROW).items_center()
-    .child(div().w(BAR_W).h_full().flex_none().when(conflict && row.conflict === tool.current, (e) => e.bg(t.accent)))
-    .child(cell(row.left, t, mono, syntax, { first: true, bg: sideBg("left"), faded: sideFaded("left") }))
-    .child(cell(row.mid, t, mono, syntax, { bg: midBg, empty: row.open ? "Unresolved: pick a side" : null }))
-    .child(cell(row.right, t, mono, syntax, { bg: sideBg("right"), faded: sideFaded("right") }));
+  return panes(h_flex().h(MERGE_ROW).items_center(), conflict && row.conflict === tool.current ? t.accent : null,
+    cell(row.left, t, mono, syntax, { bg: sideBg("left"), faded: sideFaded("left") }),
+    cell(row.mid, t, mono, syntax, { bg: midBg, empty: row.open ? "Unresolved: pick a side" : null }),
+    cell(row.right, t, mono, syntax, { bg: sideBg("right"), faded: sideFaded("right") }), t);
 }
 
 // Use HEAD or Use incoming over a file with picks made: they would be lost.

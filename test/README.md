@@ -309,7 +309,8 @@ Fixtures live in the system temp folder and are removed when each file ends.
 - `conflicts.test.mjs` uses real Git for all seven unmerged codes, literal-path
   side choices and Undo, branch names during merge and rebase, externally
   resolved paths, marker confirmation, CRLF block patches and stale writes,
-  and submodule and queue guards.
+  and submodule and queue guards, and a write given its file's stages landing
+  over an index another file's write moved.
   It also covers obstructed side choices and Undo, edits behind an open Undo
   confirmation, Undo's post-checkout hook, slow index hooks, changed text, binary
   and oversized previews, and replacing Git's own conflict files without asking, and the merge tool's
@@ -325,7 +326,8 @@ Fixtures live in the system temp folder and are removed when each file ends.
   count, full paths with the stage note on a second line, Use HEAD and Use
   incoming (deleting a file the taken side deleted), Merge tool only for text
   files with both sides, a resolved row trading its buttons for the check and
-  Undo with its confirmation, edited-file overwrite confirmation, the fixed
+  Undo with its confirmation, an edited file replaced without asking, a
+  write holding only its own row while another row writes after it, the fixed
   button positions with Open in one place, an unchanged list kept across a
   reload, rows refusing while Changes has moved on and a click on an older
   list dropped.
@@ -336,8 +338,8 @@ Fixtures live in the system temp folder and are removed when each file ends.
   staging the file and closing it, the titles' Use HEAD and Use incoming for
   the whole file (at once when nothing was picked, after a question
   otherwise, refused over text the tool did not show), a conflict Undo
-  restored shown open, and refusals for another file or a workspace that was
-  left.
+  restored shown open, refusals for another file or a workspace that was
+  left, and the head rows' button positions, Use this nearest the result.
 - `ui-agent-job.test.js` uses real Git and replaces only the Herdr terminal
   calls. It covers agent discovery and selection (radio rows, a floating
   agent list that Escape closes first), launch and tab fallback, an

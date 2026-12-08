@@ -212,7 +212,9 @@ export function conflictView(app, t) {
   const shown = manual.changes ?? app.changes;
   const op = shown.operation;
   const remaining = shown.conflictCount;
-  const blocked = app.writing || Boolean(manual.loading && !manual.changes) || workspace.outdated();
+  // Rows wait only for their own write; the header's actions for all of them.
+  const rowsBlocked = app.writing || Boolean(manual.loading && !manual.changes) || workspace.rowsOutdated();
+  const blocked = rowsBlocked || workspace.outdated() || workspace.busy();
   const files = manual.list;
   const total = files ? files.length : manual.paths.length;
   const done = files ? files.filter((file) => file.resolved).length : Math.max(0, total - remaining);
@@ -226,7 +228,7 @@ export function conflictView(app, t) {
         { disabled: blocked || Boolean(app.agentJob.catalog && !app.agentJob.catalog.error && !app.agentJob.catalog.options.length) })))
       .when(Boolean(op && op.name !== "sequencer"), (e) => e.child(button("workspace-abort", "Abort\u2026", (cx) =>
         app.requestOperation("abort", cx, true), t, { disabled: blocked })))
-      .when(!op || op.name === "sequencer", (e) => e.child(button("leave", "Leave", (cx) => workspace.leave(cx), t, { disabled: app.writing })))
+      .when(!op || op.name === "sequencer", (e) => e.child(button("leave", "Leave", (cx) => workspace.leave(cx), t, { disabled: app.writing || workspace.busy() })))
       .when(Boolean(!remaining && op && op.name !== "sequencer"), (e) => e.child(button("continue", "Continue", (cx) =>
         app.requestOperation("continue", cx, true), t, { primary: true, disabled: blocked })))
       .when(Boolean(!remaining && app.operationEmpty), (e) => e.child(button("skip", "Skip", (cx) =>
@@ -250,7 +252,7 @@ export function conflictView(app, t) {
         : v_flex().relative().flex_1().min_h(0)
           .on_mouse_down("left", (e) => { workspace.press = e; app.handle.focus(); })
           .child(v_virtual_list("gc-conflict-files", files.length, CONFLICT_ROW, (i) => files[i].path,
-            ({ start, end }) => files.slice(start, end).map((file, i) => fileRow(app, file, start + i, blocked, t)))
+            ({ start, end }) => files.slice(start, end).map((file, i) => fileRow(app, file, start + i, rowsBlocked || workspace.busy(file.path), t)))
             .on_item_click((path, cx) => workspace.rowClick(path, files, cx))
             .flex_1().min_h(0)));
 }
