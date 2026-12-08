@@ -101,3 +101,15 @@ test("lines each side lost line up in pairs before the line both keep", () => {
     "common tail tail tail",
   ]);
 });
+
+test("a conflict Undo wrote again with other labels is still open, not a hand edit", () => {
+  const { model } = build();
+  // `git checkout -m` restores the conflict as "ours" and "theirs".
+  const relabelled = "one\nTWO\n<<<<<<< ours\nOURS\n=======\nTHEIRS\n>>>>>>> theirs\nfour\nfive\nsix\n";
+  assert.deepEqual(repick(model, relabelled), [null]);
+  const { rows } = layoutMerge(model, [null]);
+  assert.deepEqual(cells(rows).slice(2, 4), ["head 0", "conflict OURS - THEIRS"]);
+  // A marker block with other sides stays a hand edit.
+  const other = "one\nTWO\n<<<<<<< ours\nOURS\n=======\nELSE\n>>>>>>> theirs\nfour\nfive\nsix\n";
+  assert.equal(typeof repick(model, other)[0], "object");
+});

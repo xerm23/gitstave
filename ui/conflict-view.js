@@ -130,26 +130,28 @@ export function conflictConfirmation(app, t) {
   ], t, app);
 }
 
-// A file's row: its name, then buttons at fixed widths, so the workspace can
-// tell from a press on the list which one it hit (rows hold no handlers).
-// From the right: the scrollbar's gutter, the resolved check, Mark resolved
-// (Undo on a resolved file) set apart, then the buttons below, right to left.
-export const CONFLICT_ROW = 34;
+// A file's row: its path, a note under it, then buttons at fixed widths, so
+// the workspace can tell from a press on the list which one it hit (rows hold
+// no handlers). From the right: the scrollbar's gutter, the resolved check,
+// Open, then the side and merge buttons, right to left, which a resolved file
+// trades for Undo in the same slot. Open stays put on every row.
+export const CONFLICT_ROW = 40;
 export const ROW_BUTTONS = [
   { id: "head", label: "Use HEAD", width: 76 },
   { id: "incoming", label: "Use incoming", width: 92 },
-  { id: "open", label: "Open", width: 54 },
   { id: "merge", label: "Merge tool", width: 84 },
 ];
-const ROW_PAD_R = 12, CHECK_W = 16, CHECK_GAP = 8, MARK_W = 104, MARK_GAP = 18, BUTTON_GAP = 4;
+const ROW_PAD_R = 12, CHECK_W = 16, CHECK_GAP = 8, OPEN_W = 54, OPEN_GAP = 14, UNDO_W = 64, BUTTON_GAP = 4;
+const GROUP_W = ROW_BUTTONS.reduce((sum, button) => sum + button.width, 0) + BUTTON_GAP * (ROW_BUTTONS.length - 1);
 
 /** The button of a file's row at `x` in a row `width` wide (logical pixels):
- *  a `ROW_BUTTONS` id, "mark", or null. */
-export function rowButtonAt(x, width) {
+ *  a `ROW_BUTTONS` id, "open", "undo" (on a resolved file), or null. */
+export function rowButtonAt(x, width, resolved = false) {
   if (!Number.isFinite(x) || !Number.isFinite(width) || width <= 0) return null;
   let right = width - ROW_PAD_R - CHECK_W - CHECK_GAP;
-  if (x >= right - MARK_W && x <= right) return "mark";
-  right -= MARK_W + MARK_GAP;
+  if (x >= right - OPEN_W && x <= right) return "open";
+  right -= OPEN_W + OPEN_GAP;
+  if (resolved) return x >= right - UNDO_W && x <= right ? "undo" : null;
   for (let i = ROW_BUTTONS.length - 1; i >= 0; i--) {
     const left = right - ROW_BUTTONS[i].width;
     if (x >= left && x <= right) return ROW_BUTTONS[i].id;
@@ -161,7 +163,8 @@ export function rowButtonAt(x, width) {
 // What happened to the file on each side, read from the stages Git keeps
 // (1 base, 2 HEAD, 3 incoming), when it is more than an edit on both: Use
 // HEAD or Use incoming may delete it then.
-function stageNote(file) {
+export function stageNote(file) {
+  if (file.submodule) return "Submodule";
   const [base, head, incoming] = [1, 2, 3].map((n) => file.stages.some(({ stage }) => stage === n));
   if (file.resolved || (base && head && incoming)) return null;
   if (base) return head ? "Deleted on incoming" : incoming ? "Deleted on HEAD" : "Deleted on both";
@@ -170,29 +173,30 @@ function stageNote(file) {
 
 function fileRow(app, file, i, blocked, t) {
   const can = app.conflict.actions(file);
-  const slash = file.path.lastIndexOf("/");
-  const name = file.path.slice(slash + 1), dir = slash < 0 ? "" : file.path.slice(0, slash);
   const picture = fileIcon(app.fileIcons, file.path, { light: isLight(t.background) });
-  const pill = (id, label, width, enabled, opts = {}) => actionButton(`gc-conflict-${id}-${i}`, label, null, t,
-    { compact: true, disabled: blocked || !enabled, ...opts }).w(width).justify_center();
+  const pill = (id, label, width, enabled) => actionButton(`gc-conflict-${id}-${i}`, label, null, t,
+    { compact: true, disabled: blocked || !enabled }).w(width).justify_center();
   const gap = (w) => div().w(w).flex_none();
-  const note = file.submodule ? "Submodule" : stageNote(file);
+  const note = stageNote(file);
   return h_flex().id(`gc-conflict-row-${i}`).h(CONFLICT_ROW).pl(10).pr(ROW_PAD_R).items_center()
     .border_b(1).border_color(t.border).hover((s) => s.bg(t.hover))
     .child(h_flex().flex_1().min_w(0).gap(7).items_center().overflow_hidden()
       .child(picture ? image(picture).size(13).flex_none() : svg(icon("file")).size(12).flex_none().text_color(t.dim))
-      .child(div().flex_none().text_size(12).text_color(file.resolved ? t.muted : t.foreground).child(name))
-      .when(Boolean(dir), (e) => e.child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(dir)))
-      .when(Boolean(note), (e) => e.child(div().flex_none().text_size(10).text_color(t.muted).child(note))))
+      .child(v_flex().min_w(0).flex_1().gap(1)
+        .child(div().id(`gc-conflict-path-${i}`).min_w(0).truncate().text_size(12)
+          .text_color(file.resolved ? t.muted : t.foreground).child(file.path))
+        .when(Boolean(note), (e) => e.child(div().id(`gc-conflict-note-${i}`).min_w(0).truncate()
+          .text_size(10).text_color(t.muted).child(note)))))
     .child(gap(8))
-    .children(ROW_BUTTONS.flatMap((button, n) => [
-      ...(n ? [gap(BUTTON_GAP)] : []),
-      pill(button.id, button.label, button.width, can[button.id]),
-    ]))
-    .child(gap(MARK_GAP))
-    .child(file.resolved
-      ? pill("undo", "Undo\u2026", MARK_W, can.undo)
-      : pill("mark", "Mark resolved", MARK_W, can.mark, { primary: !blocked && can.mark }))
+    .child(h_flex().w(GROUP_W).flex_none().items_center().justify_end()
+      .children(file.resolved
+        ? [pill("undo", "Undo\u2026", UNDO_W, can.undo)]
+        : ROW_BUTTONS.flatMap((button, n) => [
+          ...(n ? [gap(BUTTON_GAP)] : []),
+          pill(button.id, button.label, button.width, can[button.id]),
+        ])))
+    .child(gap(OPEN_GAP))
+    .child(pill("open", "Open", OPEN_W, can.open))
     .child(gap(CHECK_GAP))
     .child(div().id(`gc-conflict-check-${i}`).w(CHECK_W).flex_none().text_size(13).text_color(t.ansi2)
       .child(file.resolved ? "\u2713" : ""));

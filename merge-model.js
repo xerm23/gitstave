@@ -49,9 +49,20 @@ export function pickResolved(pick) {
   return pick !== null && pick !== undefined && (typeof pick !== "object" || !markerLine.test(pick.text));
 }
 
+// Whether `text` is the conflict itself, written again with other marker
+// labels: Git's `checkout -m`, which restores a conflict for Undo, says
+// "ours" and "theirs" where the merge said HEAD and the branch.
+function sameConflict(segment, text) {
+  const blocks = parseBlocks(text, { maxBytes: Infinity, maxLines: Infinity });
+  const block = blocks?.length === 1 ? blocks[0] : null;
+  return Boolean(block && block.start === 0 && block.end === text.length
+    && block.a.join("") === segment.a.join("") && block.b.join("") === segment.b.join(""));
+}
+
 /** Which pick each conflict has in `working`, or null when text outside the
  *  conflicts was edited (or the search ran too long). Git's block is tried
- *  first, then the sides; what is left between two common texts is an edit. */
+ *  first, then the sides; what is left between two common texts is an edit,
+ *  unless it is the same conflict under other labels (still open). */
 export function inferPicks(segments, working) {
   const picks = new Array((segments.length - 1) / 2).fill(null);
   let budget = SEARCH_LIMIT;
@@ -73,7 +84,8 @@ export function inferPicks(segments, working) {
     const end = last ? (working.endsWith(next) ? working.length - next.length : -1)
       : next ? working.indexOf(next, at) : -1;
     if (end >= at && walk(s + 1, end)) {
-      picks[segment.conflict] = { text: working.slice(at, end) };
+      const text = working.slice(at, end);
+      picks[segment.conflict] = sameConflict(segment, text) ? null : { text };
       return true;
     }
     return false;

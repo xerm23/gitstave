@@ -70,13 +70,31 @@ const conflicted = (app) => {
   Object.assign(app.changes, { operation, conflictCount: 1, conflicts: [conflictFile], canCommit: false });
   app.changes.groups.conflicts = [conflictFile];
 };
-// The workspace's file list: the conflict, and a file resolved earlier in
-// the step that Undo can bring back.
+// The workspace's file list: the conflict, a file resolved earlier in the
+// step that Undo can bring back, and one HEAD deleted, with its note.
 const resolvedFile = { path: "src/removed.js", stages: [{ stage: 1 }, { stage: 3 }], resolved: true, undo: true };
+const deletedFile = { path: "lib/deep/legacy.js", stages: [{ stage: 1 }, { stage: 3 }], fileMode: "100644" };
+// The merge tool's own copy: three panes over 3,000 lines, one conflict
+// resolved and one open, with a line each side lost.
+const mergeTool = (app, h) => {
+  const lines = Array.from({ length: 3000 }, (_, i) => `const line${i} = ${i};\n`).join("");
+  const block = (a, b) => `<<<<<<< HEAD\n${a}\n=======\n${b}\n>>>>>>> topic\n`;
+  const original = "import a from 'a';\n" + block("let x = 1;", "let x = 2;") + "shared();\n" + block("one();", "two();") + lines;
+  const working = original.replace(block("let x = 1;", "let x = 2;"), "let x = 2;\n");
+  app.mergeMode = true;
+  const tool = app.mergeTool = new h.MergeTool(app, { owner: "case", repo: app.repo, sides: ["main", "topic"],
+    file: { path, stages: [], fileMode: "100644" } });
+  const built = h.buildMergeModel({ original, working, ours: "import a from 'a';\nlet x = 1;\nold();\nshared();\none();\n" + lines,
+    theirs: "import a from 'a';\nlet x = 2;\nshared();\ntwo();\n" + lines }, { maxBytes: 1 << 20, maxLines: 4000 });
+  Object.assign(tool, { loading: false, model: built.model, picks: built.picks, text: working, current: 1 });
+  tool.relayout();
+  return tool;
+};
 const manual = (app, resolved = false) => {
   if (resolved) changes(app);
   else conflicted(app);
-  const list = [resolved ? { ...conflictFile, resolved, undo: true } : conflictFile, resolvedFile];
+  const list = resolved ? [{ ...conflictFile, resolved, undo: true }, resolvedFile]
+    : [conflictFile, resolvedFile, deletedFile];
   app.conflict.manual = { key: app.conflict.key(), paths: list.map((file) => file.path), list,
     files: new Map(list.map((file) => [file.path, file])), sides: ["main", "feature/a-rather-long-branch-name"] };
 };
@@ -247,8 +265,9 @@ export const cases = {
   "Recent messages menu": overlay("renderCommitMenu", "gcc-recent-0", (app) => {
     changes(app); app.commitMenu = { recent: true, messages: [{ subject: "Update example", body: details.message }] };
   }),
-  "Conflict file list": view(["runtime-rows-gc-conflict-files", "gc-conflict-merge-0", "gc-conflict-mark-0",
-    "gc-conflict-undo-1", "1/2 resolved", "feature/a-rather-long-branch-name"], (app) => manual(app)),
+  "Conflict file list": view(["runtime-rows-gc-conflict-files", "gc-conflict-merge-0", "gc-conflict-open-0",
+    "gc-conflict-undo-1", "gc-conflict-open-1", "src/removed.js", "gc-conflict-note-2", "Deleted on HEAD", "lib/deep/legacy.js",
+    "1/3 resolved", "feature/a-rather-long-branch-name"], (app) => manual(app)),
   "Conflict file list, all resolved": view(["runtime-rows-gc-conflict-files", "All conflicts resolved", "2/2 resolved"],
     (app) => manual(app, true), { narrow: true }),
   "Stash list, files and diff": view(["runtime-rows-gc-stashes-", "runtime-rows-gc-stash-files-", "runtime-rows-gc-stash-diff-"], (app, _cx, h) => {
@@ -393,21 +412,12 @@ export const cases = {
     agentJob(app, h, { state: "review", outcome: "markers", markers: Array.from({ length: 100 }, (_, i) => `file${i}.txt`) });
     Object.assign(app.changes, { conflicts: [], conflictCount: 0 });
   }, { narrow: true }),
-  // The merge tool's own copy: three panes over 3,000 lines, one conflict
-  // resolved and one open, with a line each side lost.
-  "Merge tool with three panes": overlay("renderMergeTool", "gm-rows", (app, _cx, h) => {
-    const lines = Array.from({ length: 3000 }, (_, i) => `const line${i} = ${i};\n`).join("");
-    const block = (a, b) => `<<<<<<< HEAD\n${a}\n=======\n${b}\n>>>>>>> topic\n`;
-    const original = "import a from 'a';\n" + block("let x = 1;", "let x = 2;") + "shared();\n" + block("one();", "two();") + lines;
-    const working = original.replace(block("let x = 1;", "let x = 2;"), "let x = 2;\n");
-    app.mergeMode = true;
-    const tool = app.mergeTool = new h.MergeTool(app, { owner: "case", repo: app.repo, sides: ["main", "topic"],
-      file: { path, stages: [], fileMode: "100644" } });
-    const built = h.buildMergeModel({ original, working, ours: "import a from 'a';\nlet x = 1;\nold();\nshared();\none();\n" + lines,
-      theirs: "import a from 'a';\nlet x = 2;\nshared();\ntwo();\n" + lines }, { maxBytes: 1 << 20, maxLines: 4000 });
-    Object.assign(tool, { loading: false, model: built.model, picks: built.picks, text: working, current: 1 });
-    tool.relayout();
-  }, { expect: ["gm-rows", "1/2 resolved", "Unresolved: pick a side above", "Incoming", "Conflict 2 of 2", "old();"] }),
+  "Merge tool with three panes": overlay("renderMergeTool", "gm-rows", (app, _cx, h) => mergeTool(app, h),
+    { expect: ["gm-rows", "1/2 resolved", "Unresolved: pick a side", "Incoming", "Conflict 2 of 2", "old();",
+      "gm-use-head", "gm-use-incoming", "gm-pick-ab-1", "Both, incoming first", "gm-reset-0"] }),
+  "Merge tool asking before a whole-file side": overlay("renderMergeTool", "gm-side-ask", (app, _cx, h) => {
+    mergeTool(app, h).sideAsk = "incoming";
+  }, { expect: ["Use incoming for the whole file?", "gm-side-confirm"] }),
   "Agent confirmation": overlay("agentConfirmation", "gc-agent-confirmation", (app) => {
     app.agentJob.ask = { action: "replace" };
   }),
@@ -568,7 +578,7 @@ for (const [outcome, extra] of Object.entries({
 })) cases[`Agent result ${outcome}`] = view(["gc-agent-result"], agentCase("done", outcome, extra));
 
 cases["Agent result continued without new commits"] = view(["Review the current step"], agentCase("done", "continued"));
-cases["Conflict file list while a newer index is read"] = view(["gc-conflict-head-0", "Resolving ", "1/2 resolved"], (app, cx, h) => {
+cases["Conflict file list while a newer index is read"] = view(["gc-conflict-head-0", "Resolving ", "1/3 resolved"], (app, cx, h) => {
   cases["Conflict file list"].setup(app, cx, h);
   Object.assign(app.conflict.manual, { changes: app.changes, review: { staged: "older" }, loading: true });
   app.changes = { ...app.changes, conflictCount: 0 };

@@ -20,6 +20,7 @@ registerHooks({
 globalThis.__gcAppHome = temp("gitstave-ui-conflict-patches-");
 const { default: Gitstave } = await import("../ui/app.js");
 const { rowButtonAt } = await import("../ui/conflict-view.js");
+const { headButtonAt } = await import("../ui/merge-view.js");
 after(cleanup);
 
 const promptKey = "gitstave.prompted";
@@ -94,13 +95,25 @@ const ROW_WIDTH = 900;
 const CHECK = "\u2713";
 function pressRow(client, ui, path, button, tree = client.render(ui.host.cx)) {
   const list = find(tree, "gc-conflict-files");
+  const resolved = Boolean(client.conflict.manual.files.get(path)?.resolved);
   let x = 0;
-  while (x < ROW_WIDTH && rowButtonAt(x, ROW_WIDTH) !== button) x++;
+  while (x < ROW_WIDTH && rowButtonAt(x, ROW_WIDTH, resolved) !== button) x++;
   assert.ok(x < ROW_WIDTH, button);
   parentOf(tree, list).attrs["on_mouse_down:left"]({ local_position: { x: x + 3, y: 10 }, bounds: { width: ROW_WIDTH, height: 400 } }, ui.host.cx);
   const index = list.attrs.keys.indexOf(path);
   assert.ok(index >= 0, path);
   clickListItem(list, list._children[index], ui.host.cx);
+}
+// A press on a button of conflict `index`'s head row in the merge tool.
+function pressHead(copy, ui, index, button) {
+  const tree = copy.render(ui.host.cx), list = find(tree, "gm-rows");
+  let x = 0;
+  while (x < ROW_WIDTH && headButtonAt(x, ROW_WIDTH) !== button) x++;
+  assert.ok(x < ROW_WIDTH, button);
+  parentOf(tree, list).attrs["on_mouse_down:left"]({ local_position: { x: x + 2, y: 5 }, bounds: { width: ROW_WIDTH, height: 400 } }, ui.host.cx);
+  const key = String(copy.mergeTool.layout.heads[index]), at = list.attrs.keys.indexOf(key);
+  assert.ok(at >= 0, key);
+  clickListItem(list, list._children[at], ui.host.cx);
 }
 const disabled = (client, ui, id) => element(client, ui, `gc-conflict-${id}`)?.attrs.opacity === 0.45;
 
@@ -279,29 +292,28 @@ test("operation-less conflicts offer Leave and keep their identity as files are 
   assert.equal(element(client, ui, "gc-conflict-prompt"), null);
 });
 
-test("a file's row marks it resolved, takes a side, and undoes it after a confirmation", async (t) => {
+test("a file's row takes a side, trades its buttons for Undo, and undoes it after a confirmation", async (t) => {
   const fixture = divergent();
   startOperation(fixture, "merge");
   const ui = await harness(t, fixture.dir);
   const client = await ui.open();
   click(client, ui, "gc-conflict-start");
   await ui.settled();
-  for (const id of ["head", "incoming", "open", "merge", "mark"]) assert.equal(disabled(client, ui, `${id}-0`), false, id);
-  pressRow(client, ui, "one.txt", "mark");
-  await ui.settled();
-  assert.match(content(element(client, ui, "gc-conflict-confirm")), /still contains conflict markers/);
-  click(client, ui, "gc-conflict-cancel");
+  for (const id of ["head", "incoming", "open", "merge"]) assert.equal(disabled(client, ui, `${id}-0`), false, id);
+  assert.equal(element(client, ui, "gc-conflict-mark-0"), null, "no Mark resolved on the row");
+  assert.equal(content(element(client, ui, "gc-conflict-path-0")), "one.txt");
+  assert.equal(element(client, ui, "gc-conflict-note-0"), null, "an edit on both sides needs no note");
   pressRow(client, ui, "one.txt", "incoming");
   await ui.settled();
   assert.match(runGit(fixture.dir, ["status", "--short"]), /^M  one.txt/m);
   assert.equal(runGit(fixture.dir, ["show", ":one.txt"]), "topic\n");
   assert.equal(content(element(client, ui, "gc-conflict-check-0")), CHECK);
   assert.equal(content(element(client, ui, "gc-conflict-count")), "1/1 resolved");
-  assert.equal(element(client, ui, "gc-conflict-mark-0"), null, "Mark resolved turned into Undo");
-  for (const id of ["head", "incoming", "merge"]) assert.equal(disabled(client, ui, `${id}-0`), true, id);
+  for (const id of ["head", "incoming", "merge"]) assert.equal(element(client, ui, `gc-conflict-${id}-0`), null, id);
+  assert.equal(disabled(client, ui, "undo-0"), false);
   assert.equal(disabled(client, ui, "open-0"), false);
-  // Its place on the row is Undo now, and Undo asks first.
-  pressRow(client, ui, "one.txt", "mark");
+  // The side buttons' place on the row is Undo now, and Undo asks first.
+  pressRow(client, ui, "one.txt", "undo");
   await ui.settled();
   assert.match(content(element(client, ui, "gc-conflict-confirm")), /Undo the resolution of one.txt\?.*Git will overwrite one.txt/);
   assert.match(runGit(fixture.dir, ["status", "--short"]), /^M  one.txt/m, "nothing happens before the confirmation");
@@ -325,7 +337,8 @@ test("Use HEAD and Use incoming delete a file the other side deleted, and Merge 
   click(client, ui, "gc-conflict-start");
   await ui.settled();
   assert.deepEqual(client.conflict.manual.list.map((file) => file.path), ["gone.txt", "kept.txt"]);
-  assert.match(content(element(client, ui, "gc-conflict-row-0")), /gone\.txt.*Deleted on HEAD/);
+  assert.equal(content(element(client, ui, "gc-conflict-path-0")), "gone.txt");
+  assert.equal(content(element(client, ui, "gc-conflict-note-0")), "Deleted on HEAD");
   assert.equal(disabled(client, ui, "merge-0"), true);
   assert.equal(disabled(client, ui, "merge-1"), false);
   pressRow(client, ui, "gone.txt", "merge");
@@ -480,7 +493,7 @@ test("an idle reload keeps the drawn list and its buttons usable", async (t) => 
   await refresh(client, ui);
   await ui.settled();
   assert.equal(client.conflict.manual.list, list);
-  for (const id of ["head", "incoming", "open", "merge", "mark"]) assert.equal(disabled(client, ui, `${id}-0`), false, id);
+  for (const id of ["head", "incoming", "open", "merge"]) assert.equal(disabled(client, ui, `${id}-0`), false, id);
 });
 
 test("rows refuse while Changes has moved on, then land in one step, and a click on an older list is dropped", async (t) => {
@@ -503,7 +516,7 @@ test("rows refuse while Changes has moved on, then land in one step, and a click
     assert.equal(content(find(tree, "gc-conflict-count")), "0/1 resolved");
     assert.equal(find(tree, "gc-conflict-continue"), null);
     // Nothing drawn can act on the newer index.
-    for (const id of ["head-0", "mark-0", "workspace-abort"]) assert.equal(disabled(client, ui, id), true, id);
+    for (const id of ["head-0", "merge-0", "workspace-abort"]) assert.equal(disabled(client, ui, id), true, id);
     pressRow(client, ui, "one.txt", "head");
     assert.equal(client.writing, false);
   } finally { held.release(); }
@@ -511,22 +524,39 @@ test("rows refuse while Changes has moved on, then land in one step, and a click
   assert.match(content(element(client, ui, "gc-conflict-workspace")), /All conflicts resolved/);
   assert.equal(content(element(client, ui, "gc-conflict-count")), "1/1 resolved");
   assert.equal(element(client, ui, "gc-conflict-continue").attrs.opacity, undefined);
-  pressRow(client, ui, "one.txt", "mark", tree);
-  assert.equal(client.conflict.ask, null, "the older frame's Mark resolved slot is not Undo");
+  pressRow(client, ui, "one.txt", "undo", tree);
+  assert.equal(client.conflict.ask, null, "a click on the older frame's list is dropped");
   const { list } = client.conflict.manual;
   await refresh(client, ui);
   await ui.settled();
   assert.equal(client.conflict.manual.list, list);
 });
 
-test("a row's buttons sit at fixed places from its right edge", () => {
+test("a row's buttons sit at fixed places from its right edge, Open in the same place on every row", () => {
   const at = (x) => rowButtonAt(x, 900);
-  // The check, Mark resolved, the gap before it, then the four buttons.
-  assert.deepEqual([at(890), at(870), at(800), at(750), at(700), at(620), at(550), at(450), at(300)],
-    [null, null, "mark", null, "merge", "open", "incoming", "head", null]);
+  // The check, Open, the gap before it, then the side and merge buttons.
+  assert.deepEqual([at(890), at(870), at(840), at(800), at(750), at(710), at(650), at(560), at(300)],
+    [null, null, "open", null, "merge", null, "incoming", "head", null]);
+  // A resolved file has Undo in the buttons' place, at its right end.
+  const done = (x) => rowButtonAt(x, 900, true);
+  assert.deepEqual([done(840), done(760), done(700), done(650)], ["open", "undo", null, null]);
   assert.equal(rowButtonAt(Number.NaN, 900), null);
   assert.equal(rowButtonAt(500, 0), null);
 });
+
+// Herdr opens the merge tool as another copy of the mod with the props the
+// workspace gave the overlay.
+async function openTool(owner, ui, path = "one.txt") {
+  pressRow(owner, ui, path, "merge");
+  const spec = ui.host.bench.overlays.at(-1);
+  const saved = ui.host.bench.props;
+  ui.host.bench.props = spec.props;
+  const copy = await ui.open();
+  ui.host.bench.props = saved;
+  const tool = copy.mergeTool;
+  await until(ui, () => tool.model && !tool.reading, "the tool read its file");
+  return { copy, tool };
+}
 
 async function until(ui, check, what) {
   const deadline = Date.now() + 30_000;
@@ -544,28 +574,24 @@ test("Merge opens Gitstave's three-pane tool, whose picks and Mark resolved run 
   const owner = await ui.open();
   click(owner, ui, "gc-conflict-start");
   await ui.settled();
-  pressRow(owner, ui, "one.txt", "merge");
+  const { copy, tool } = await openTool(owner, ui);
   const spec = ui.host.bench.overlays.at(-1);
   assert.deepEqual([spec.mod, spec.kind, spec.width, spec.height, spec.props.mode], ["gitstave", "dialog", 0.92, 0.9, "merge"]);
   assert.equal(spec.props.merge.file.path, "one.txt");
   assert.deepEqual(spec.props.merge.sides, ["main", "topic"]);
-
-  // Herdr opens the tool as another copy of the mod with those props.
-  const saved = ui.host.bench.props;
-  ui.host.bench.props = spec.props;
-  const copy = await ui.open();
-  ui.host.bench.props = saved;
-  const tool = copy.mergeTool;
-  await until(ui, () => tool.model, "the tool read its file");
   assert.equal(tool.model.source, "original");
   assert.equal(content(element(copy, ui, "gm-count")), "0/1 resolved");
-  assert.match(content(element(copy, ui, "gm-titles")), /HEAD main .*Result .*Incoming topic/);
-  assert.match(content(element(copy, ui, "gm-rows")), /Unresolved: pick a side above/);
+  assert.match(content(element(copy, ui, "gm-titles")), /HEAD main Use HEAD .*Result .*Incoming topic Use incoming/);
+  assert.match(content(element(copy, ui, "gm-rows")), /Use this Both, HEAD first .*Conflict 1 .*Use this Both, incoming first/);
+  assert.match(content(element(copy, ui, "gm-rows")), /Unresolved: pick a side/);
   assert.equal(element(copy, ui, "gm-mark").attrs.opacity, 0.45);
+  assert.equal(element(copy, ui, "gm-reset-0").attrs.opacity, 0.45, "nothing to reset yet");
 
-  click(copy, ui, "gm-use-b");
+  // The conflict's own buttons, over the incoming pane.
+  pressHead(copy, ui, 0, "b");
   assert.equal(content(element(copy, ui, "gm-count")), "1/1 resolved", "the pick shows at once");
-  assert.equal(element(copy, ui, "gm-use-a").attrs.opacity, 0.45, "one write at a time");
+  assert.equal(element(copy, ui, "gm-pick-a-0").attrs.opacity, 0.45, "one write at a time");
+  assert.equal(element(copy, ui, "gm-use-head").attrs.opacity, 0.45);
   assert.ok(ui.host.bench.runs.some(([command]) => command === "gitstave.merge"));
   owner.conflict.receiveMerge(ui.host.cx);
   await until(ui, () => !tool.pending && !tool.reading && tool.text === readFileSync(join(fixture.dir, "one.txt"), "utf8"),
@@ -578,7 +604,7 @@ test("Merge opens Gitstave's three-pane tool, whose picks and Mark resolved run 
   // A file changed behind the tool's back refuses the write; the tool reads
   // it again and starts from what it holds.
   write(fixture.dir, "one.txt", "edited by hand" + "\n");
-  click(copy, ui, "gm-reset");
+  pressHead(copy, ui, 0, "reset");
   owner.conflict.receiveMerge(ui.host.cx);
   await until(ui, () => !tool.pending && !tool.reading && tool.text?.startsWith("edited"), "the refused write was read again");
   assert.match(tool.message, /changed/i);
@@ -609,4 +635,69 @@ test("the workspace answers a merge tool command for another file or an older wo
   client.conflict.receiveMerge(ui.host.cx);
   assert.equal(ui.host.bench.shared[`${key}.reply`].code, "stale");
   assert.match(runGit(client.repo.root, ["status", "--short"]), /UU one.txt/);
+});
+
+test("the merge tool's Use incoming takes the whole file at once while nothing was picked", async (t) => {
+  const { ui, client } = await manualMode(t, divergent());
+  const { copy, tool } = await openTool(client, ui);
+  click(copy, ui, "gm-use-incoming");
+  assert.equal(tool.sideAsk, null, "an untouched conflict needs no question");
+  assert.equal(tool.pending?.action, "side");
+  client.conflict.receiveMerge(ui.host.cx);
+  await until(ui, () => tool.closed, "taking a side closes the tool");
+  assert.match(runGit(client.repo.root, ["status", "--short"]), /^M  one.txt/m);
+  assert.equal(runGit(client.repo.root, ["show", ":one.txt"]), "topic\n");
+  assert.equal(content(element(client, ui, "gc-conflict-check-0")), CHECK);
+});
+
+test("the merge tool asks before Use HEAD replaces picks made in it", async (t) => {
+  const { ui, client } = await manualMode(t, divergent());
+  const root = client.repo.root, head = runGit(root, ["show", "HEAD:one.txt"]);
+  const { copy, tool } = await openTool(client, ui);
+  pressHead(copy, ui, 0, "b");
+  client.conflict.receiveMerge(ui.host.cx);
+  await until(ui, () => !tool.pending && !tool.reading && tool.picks[0] === "b", "the pick landed");
+  click(copy, ui, "gm-use-head");
+  assert.match(content(element(copy, ui, "gm-side-ask")), /Use HEAD for the whole file\?/);
+  assert.equal(tool.pending, null, "nothing is sent before the answer");
+  tool.keyDown({ key: "escape" }, ui.host.cx);
+  assert.equal(element(copy, ui, "gm-side-ask"), null);
+  assert.equal(tool.closed, false, "Escape answers the question, not the dialog");
+  click(copy, ui, "gm-use-head");
+  click(copy, ui, "gm-side-confirm");
+  client.conflict.receiveMerge(ui.host.cx);
+  await until(ui, () => tool.closed, "taking a side closes the tool");
+  assert.equal(runGit(root, ["show", ":one.txt"]), head);
+  // HEAD's own file: nothing left to commit for it.
+  assert.doesNotMatch(runGit(root, ["status", "--short"]), /one\.txt/);
+});
+
+test("the workspace refuses a whole-file side from the merge tool over text it did not show", async (t) => {
+  const { ui, client } = await manualMode(t, divergent());
+  pressRow(client, ui, "one.txt", "merge");
+  const { owner } = ui.host.bench.overlays.at(-1).props.merge;
+  const key = `gitstave.merge.${owner}`;
+  ui.host.bench.shared[key] = { id: "1", action: "side", side: "head", path: "one.txt", text: "not what is on disk\n" };
+  client.conflict.receiveMerge(ui.host.cx);
+  await until(ui, () => ui.host.bench.shared[`${key}.reply`], "the workspace answered");
+  assert.equal(ui.host.bench.shared[`${key}.reply`].code, "stale");
+  assert.match(runGit(client.repo.root, ["status", "--short"]), /UU one.txt/);
+});
+
+test("after Undo the merge tool shows the restored conflict open, without its markers", async (t) => {
+  const { ui, client } = await manualMode(t, divergent());
+  pressRow(client, ui, "one.txt", "incoming");
+  await ui.settled();
+  pressRow(client, ui, "one.txt", "undo");
+  await ui.settled();
+  click(client, ui, "gc-conflict-confirm-write");
+  await ui.settled();
+  // Git restores it as "ours" and "theirs", not as the merge labelled it.
+  assert.match(readFileSync(join(client.repo.root, "one.txt"), "utf8"), /^<<<<<<< ours/m);
+  const { copy, tool } = await openTool(client, ui);
+  assert.equal(tool.model.source, "original");
+  assert.deepEqual(tool.picks, [null]);
+  const rows = content(element(copy, ui, "gm-rows"));
+  assert.match(rows, /Unresolved: pick a side/);
+  assert.doesNotMatch(rows, /<<<<<<<|=======/);
 });

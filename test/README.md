@@ -322,16 +322,22 @@ Fixtures live in the system temp folder and are removed when each file ends.
   write locks, Fetch during manual resolution, keyboard focus and background
   tabs, and Leave (also on a bare sequencer). The file list is driven through
   recorded presses on its rows: the HEAD and Incoming header and the N/M
-  count, Use HEAD and Use incoming (deleting a file the taken side deleted),
-  Merge tool only for text files with both sides, marker confirmation, the
-  check and Undo with its confirmation, edited-file overwrite confirmation,
-  the fixed button positions, an unchanged list kept across a reload, rows
-  refusing while Changes has moved on and a click on an older list dropped.
+  count, full paths with the stage note on a second line, Use HEAD and Use
+  incoming (deleting a file the taken side deleted), Merge tool only for text
+  files with both sides, a resolved row trading its buttons for the check and
+  Undo with its confirmation, edited-file overwrite confirmation, the fixed
+  button positions with Open in one place, an unchanged list kept across a
+  reload, rows refusing while Changes has moved on and a click on an older
+  list dropped.
   The Merge dialog is opened as a second copy of the mod:
-  its count and pane titles, a pick drawn at once and written through the
-  workspace, a refused write after an edit behind its back, a hand edit read
-  as a resolution, Mark resolved staging the file and closing it, and
-  refusals for another file or a workspace that was left.
+  its count and pane titles, a pick from a conflict's own head-row buttons
+  drawn at once and written through the workspace, a refused write after an
+  edit behind its back, Reset, a hand edit read as a resolution, Mark resolved
+  staging the file and closing it, the titles' Use HEAD and Use incoming for
+  the whole file (at once when nothing was picked, after a question
+  otherwise, refused over text the tool did not show), a conflict Undo
+  restored shown open, and refusals for another file or a workspace that was
+  left.
 - `ui-agent-job.test.js` uses real Git and replaces only the Herdr terminal
   calls. It covers agent discovery and selection (radio rows, a floating
   agent list that Escape closes first), launch and tab fallback, an
@@ -347,7 +353,8 @@ Fixtures live in the system temp folder and are removed when each file ends.
   lines a side lost, line numbers), every pick and Reset round-tripping through
   the working file, hand edits with and without markers, the fallback to the
   working file's conflicts, CRLF, back-to-back conflicts and a missing last
-  newline.
+  newline, and a conflict Undo wrote again under other marker labels read as
+  still open.
 
 - `search.test.mjs` exercises all five search modes with real Git, including
   literal paths, option-like queries, branch scope, commit IDs and pagination.

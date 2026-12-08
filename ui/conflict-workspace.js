@@ -1,7 +1,7 @@
 // Owns the prompt and workspace for the current worktree. The shared record
 // is claimed in one script turn, before painting the prompt in its owner.
 import { openOverlay, panes, settings, shared, setShared } from "herdr";
-import { readConflicts, conflictSideNames, readConflictDigest, writeConflict } from "../conflicts.js";
+import { readConflicts, conflictSideNames, readConflictDigest, readConflictText, writeConflict } from "../conflicts.js";
 import { asPath } from "../git.js";
 import { rowButtonAt } from "./conflict-view.js";
 import { openWithDefault } from "./outside.js";
@@ -67,11 +67,12 @@ function workingAgent(root, worktrees) {
 
 // What each button of a file's row can do for that file. Use HEAD and Use
 // incoming take a side, which is a deletion when that side deleted the file.
+// Marking a file resolved as it is lives in the merge tool.
 export function fileActions(file) {
   const has = (stage) => file.stages.some((entry) => entry.stage === stage);
   const open = !file.resolved && !file.submodule;
   return {
-    head: open, incoming: open, mark: open,
+    head: open, incoming: open,
     open: !file.submodule && file.fileMode !== "000000",
     merge: open && has(2) && has(3) && /^100/.test(file.fileMode ?? ""),
     undo: Boolean(file.resolved && file.undo && !file.submodule),
@@ -356,16 +357,16 @@ export class ConflictWorkspace {
     this.press = null;
     if (!this.manual || this.manual.list !== list) return;
     const zoom = Number(settings()?.zoom) || 1;
-    const button = rowButtonAt(Number(press?.local_position?.x) / zoom, Number(press?.bounds?.width) / zoom);
+    const file = this.manual.files.get(path);
+    const button = rowButtonAt(Number(press?.local_position?.x) / zoom, Number(press?.bounds?.width) / zoom, Boolean(file?.resolved));
     if (button) this.act(path, button, cx);
   }
 
-  // One of a row's buttons: "head", "incoming", "open", "merge" or "mark",
-  // which is Undo on a resolved file.
+  // One of a row's buttons: "head", "incoming", "merge", "open", or "undo"
+  // on a resolved file.
   act(path, button, cx) {
     const { app, manual } = this, file = manual?.files.get(path);
     if (!file || app.writing || this.outdated()) return;
-    if (button === "mark" && file.resolved) button = "undo";
     if (!fileActions(file)[button]) return;
     if (button === "merge") return this.openMerge(file, cx);
     this.run(button === "head" || button === "incoming" ? sideAction(file, button) : button, file, cx);
@@ -425,6 +426,8 @@ export class ConflictWorkspace {
       if (!current()) { cx.notify(); return; }
       if (done && result.code === "markers") {
         if (result.changes) app.applyConflictResult(result.changes, cx);
+      } else if (done && result.code === "overwrite") {
+        if (result.changes) app.applyConflictResult(result.changes, cx);
       } else if (result.code === "markers" || result.code === "overwrite") {
         this.ask = { action, review: result.changes.review, file, confirmed: result.digest };
         if (keyboardHere(app)) app.handle.focus();
@@ -482,9 +485,32 @@ export class ConflictWorkspace {
       this.run("merge", file, cx, { text: command.text, result: command.result }, checked);
     } else if (command.action === "mark") {
       this.run("mark", file, cx, undefined, checked);
+    } else if ((command.side === "head" || command.side === "incoming") && command.action === "side"
+      && typeof command.text === "string") {
+      this.useSide(file, command, checked, cx);
     } else {
       reply({ code: "invalid", message: "Unknown merge tool command." });
     }
+  }
+
+  // The merge tool's Use HEAD or Use incoming, for the whole file. The tool
+  // asked before replacing an edited file, so the write takes the bytes on
+  // disk now, once they are still the text the tool showed.
+  useSide(file, command, checked, cx) {
+    const { app, manual } = this, { repo, gen } = app, root = repo.root;
+    cx.spawn(async (cx) => {
+      let confirmed;
+      try {
+        if (await readConflictText(repo, file) !== command.text) throw new Error("stale");
+        confirmed = await readConflictDigest(repo, file);
+      } catch {
+        return checked.done({ ok: false, code: "stale", message: "The file changed. Look at it again before taking a side." });
+      }
+      if (this.manual !== manual || !app.current(gen, root) || manual.files.get(file.path) !== file) {
+        return checked.done({ ok: false, code: "stale", message: "The conflict workspace moved on. Open the merge tool again." });
+      }
+      this.run(sideAction(file, command.side), file, cx, { confirmed }, checked);
+    });
   }
 
   confirm(yes, cx) {

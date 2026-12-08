@@ -4,19 +4,17 @@
 // the workspace that opened it (`receiveMerge`), which runs it on the
 // Changes queue and answers. Nothing is written here.
 import { VirtualListScrollHandle } from "gpui-base";
-import { closeOverlay, props, run, setShared, shared } from "herdr";
+import { closeOverlay, props, run, settings, setShared, shared } from "herdr";
 import { MERGE_LIMITS, readConflictPreview, readConflictText, readMergeSources } from "../conflicts.js";
 import { buildMergeModel, layoutMerge, pickResolved, repick, resolvedCount, resultText } from "../merge-model.js";
 import { mergeCommandKey } from "./conflict-workspace.js";
+import { headButtonAt, MERGE_HEAD_ROW, MERGE_ROW } from "./merge-view.js";
 import { languageOf, tokenizeLine } from "./syntax.js";
 
 const TICK_MS = 250;
 const REREAD_MS = 1500;
 const REPLY_LIMIT_MS = 15_000;
 const nextTurn = (cx) => new Promise((resolve) => cx.timer.after(1, resolve));
-
-export const MERGE_ROW = 20;
-export const MERGE_HEAD_ROW = 24;
 
 export class MergeTool {
   constructor(app, spec) {
@@ -34,6 +32,8 @@ export class MergeTool {
     this.error = this.spec ? null : "The merge tool was opened without a file.";
     this.message = null;
     this.pending = null;
+    this.press = null;
+    this.sideAsk = null;
     this.readAt = 0;
     this.reading = false;
     this.seq = 0;
@@ -141,7 +141,7 @@ export class MergeTool {
         setShared(key, null);
         this.pending = null;
         this.message = reply.ok ? null : reply.message || "The write was refused.";
-        if (reply.ok && pending.action === "mark") {
+        if (reply.ok && (pending.action === "mark" || pending.action === "side")) {
           this.closed = true;
           closeOverlay(props()?.overlay);
           return;
@@ -206,14 +206,30 @@ export class MergeTool {
     cx.notify();
   }
 
-  // Resolves the picked conflict (`choice` null puts Git's block back) and
-  // moves on to the next unresolved one. The panes show the pick at once; the
-  // read after the answer shows what the file really holds.
-  pick(choice, cx) {
+  // A click in the rows: a head row's button resolves its conflict, anywhere
+  // else picks the conflict. The list's container recorded the press; a click
+  // on rows an older frame drew is dropped.
+  rowClick(rows, index, cx) {
+    const press = this.press;
+    this.press = null;
+    const row = this.layout?.rows === rows ? rows[index] : null;
+    if (row?.conflict === undefined) return;
+    const zoom = Number(settings()?.zoom) || 1;
+    const button = row.kind === "head"
+      ? headButtonAt(Number(press?.local_position?.x) / zoom, Number(press?.bounds?.width) / zoom) : null;
+    this.select(row.conflict, cx, { scroll: false });
+    if (button) this.pick(button === "reset" ? null : button, cx, row.conflict);
+  }
+
+  // Resolves conflict `index` (`choice` null puts Git's block back) and moves
+  // on to the next unresolved one. The panes show the pick at once; the read
+  // after the answer shows what the file really holds.
+  pick(choice, cx, index = this.current) {
     const { model } = this;
-    if (!model || this.pending) return;
+    if (!model || this.pending || index < 0 || index >= model.count) return;
+    this.current = index;
     const picks = [...this.picks];
-    picks[this.current] = choice;
+    picks[index] = choice;
     const result = resultText(model, picks);
     if (result === this.text) return;
     if (!this.send({ action: "merge", text: this.text, result })) return;
@@ -223,6 +239,26 @@ export class MergeTool {
     const next = picks.findIndex((pick, i) => i > this.current && !pickResolved(pick));
     const wrapped = next >= 0 ? next : picks.findIndex((pick) => !pickResolved(pick));
     if (choice !== null && wrapped >= 0) this.select(wrapped, cx);
+    cx.notify();
+  }
+
+  // Use HEAD or Use incoming for the whole file, through the workspace's
+  // row action; it asks first when picks made here would be lost.
+  useSide(side, cx) {
+    if (!this.spec || this.pending || this.loading || typeof this.text !== "string") return;
+    if (!this.model || this.picks.some((pick) => pick !== null)) {
+      this.sideAsk = side;
+      cx.notify();
+      return;
+    }
+    this.send({ action: "side", side, text: this.text });
+    cx.notify();
+  }
+
+  answerSide(yes, cx) {
+    const side = this.sideAsk;
+    this.sideAsk = null;
+    if (yes && side && !this.pending && typeof this.text === "string") this.send({ action: "side", side, text: this.text });
     cx.notify();
   }
 
@@ -253,7 +289,9 @@ export class MergeTool {
 
   keyDown(e, cx) {
     const key = String(e.key ?? "").toLowerCase(), mods = e.modifiers ?? {};
-    if (key === "escape") this.close();
+    if (this.sideAsk && (key === "escape" || key === "enter")) this.answerSide(key === "enter", cx);
+    else if (this.sideAsk) return;
+    else if (key === "escape") this.close();
     else if (mods.alt && (key === "down" || key === "arrowdown")) this.step(1, cx);
     else if (mods.alt && (key === "up" || key === "arrowup")) this.step(-1, cx);
     else return;
