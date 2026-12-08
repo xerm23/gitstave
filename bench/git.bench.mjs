@@ -54,7 +54,7 @@ export async function run({ quick }) {
     const quiet = ["-c", "core.warnAmbiguousRefs=false"];
     add(n("raw: log first page, warnAmbiguousRefs=false"), raw(dir, ...quiet, "log", "-z", LOG, "-n101", "--date-order", ...snap.tips, "--"));
     add(n("raw: log first page, --branches --tags --remotes"), raw(dir, "log", "-z", LOG, "-n101", "--date-order", "--branches", "--tags", "--remotes", "HEAD", "--"));
-    // candidate: rows are the rewrites performance-plan.md proposes.
+    // candidate: rows are rewrites under consideration.
     const unmerged = async () => (await raw(dir, "for-each-ref", "--no-merged=HEAD", "--format=%(objectname) %(*objectname)", "refs/heads", "refs/tags", "refs/remotes")())
       .stdout.split(String.fromCharCode(10)).filter(Boolean).map((line) => line.trim().split(" ")).map(([sha, peeled]) => peeled || sha);
     const snapshot = async () => {

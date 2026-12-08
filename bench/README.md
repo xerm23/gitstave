@@ -26,8 +26,8 @@ here is deployed, and the real Herdr app home is never read or written.
   layout's own budget is unknown and render's is assumed.
 - `git`: every read in the Git layer on real repositories, with the processes
   it starts and its sequential rounds. "raw:" rows are single commands a
-  rewrite could use instead. "candidate:" rows are the rewrites
-  `performance-plan.md` proposes. A fixture's rows are timed round-robin, so compare
+  rewrite could use instead. "candidate:" rows are rewrites
+  under consideration. A fixture's rows are timed round-robin, so compare
   rows within a fixture; across runs, check the process floor first.
 - `controller`: the real controller, views and Git layer on the stub host of
   `test/stubs/ui`. What opening, polling, selecting, saving, staging and
