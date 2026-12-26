@@ -22,8 +22,11 @@ test("All refs pages include a detached worktree's private commit and Current br
   const { commits } = await readAll(repo, all);
   assert.deepEqual(commits.find((c) => c.hash === privateTip)?.refs, [{
     kind: "worktree", name: "private checkout", path: wt.replaceAll("\\", "/"),
-    sha: privateTip, branch: null, locked: null, prunable: null,
+    sha: privateTip, branch: null, locked: null, prunable: null, main: false,
   }]);
+  const mainLabel = commits[0].refs.find((ref) => ref.kind === "worktree");
+  assert.equal(mainLabel?.main, true, "the main checkout's label says so");
+  assert.equal(mainLabel?.branch, repo.branch);
   const current = await historySnapshot(repo, "current");
   assert.ok(!current.commits.some((c) => c.hash === privateTip));
 });

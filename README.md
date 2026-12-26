@@ -14,7 +14,7 @@ Gitstave follows the terminal you work in. When it moves to another worktree, sp
 
 A check after a label in the graph marks the active branch: the branch HEAD is on, or, in repositories with linked worktrees, the label of the worktree on screen. A detached HEAD has none.
 
-In repositories with linked worktrees, a folder icon marks checked-out branches, and detached worktrees have their own labels. **All refs** includes commits reachable only from a detached worktree. The current worktree's label is bold, locked or missing worktrees are dimmed, and the commit drawer shows their paths and states. Right-click a labeled commit to switch worktrees in Gitstave or open one in a new Herdr space.
+In repositories with linked worktrees, a folder icon marks branches checked out in a linked worktree (the main checkout's branch keeps its branch icon), and detached worktrees have their own labels. **All refs** includes commits reachable only from a detached worktree. The current worktree's label is bold, locked or missing worktrees are dimmed, and the commit drawer shows their paths and states. Right-click a labeled commit to switch worktrees in Gitstave or open one in a new Herdr space.
 
 ## History sections
 

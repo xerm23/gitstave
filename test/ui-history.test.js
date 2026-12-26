@@ -619,6 +619,28 @@ test("a check marks the active branch: the head branch or the displayed root's w
 
     row.refs = [{ name: "try", kind: "worktree", path: "D:/fixture/topic", branch: null, locked: null, prunable: null }];
     assert.deepEqual(checked(), [], "a detached worktree has no branch to mark");
+
+    // The main checkout's branch stays a branch chip; linked checkouts keep
+    // their worktree labels.
+    client.repo = { ...client.repo, root };
+    const glyphOf = (name) => collectChips(findById(bodyOf(client, host), `hc-${row.hash}`))
+      .filter((node) => label(node) === name).map((node) => node._children[0].attrs.path.split("/").at(-1));
+    row.refs = [
+      { name: "main", kind: "branch", head: true }, { name: "topic", kind: "branch" },
+      { name: "main", kind: "worktree", path: root, branch: "main", locked: null, prunable: null, main: true },
+      { name: "topic", kind: "worktree", path: "D:/fixture/topic", branch: "topic", locked: null, prunable: null, main: false },
+    ];
+    assert.deepEqual(glyphOf("main"), ["branch.svg"], "the main checkout's branch, once, as a branch");
+    assert.deepEqual(glyphOf("topic"), ["folder.svg"], "a linked checkout's branch as its worktree");
+    assert.deepEqual(checked(), ["main"], "the head branch carries the check");
+    client.repo = { ...client.repo, root: "D:/fixture/topic" };
+    row.refs = row.refs.map((ref) => ref.kind === "branch" ? { ...ref, head: false } : ref);
+    assert.deepEqual(glyphOf("main"), ["branch.svg"], "also seen from a linked checkout");
+    assert.deepEqual(checked(), ["topic"]);
+    client.repo = { ...client.repo, root };
+    row.refs = [{ name: "HEAD", kind: "detached", head: true },
+      { name: "main", kind: "worktree", path: root, branch: null, locked: null, prunable: null, main: true }];
+    assert.deepEqual(glyphOf("main"), ["folder.svg"], "a detached main checkout keeps its label");
   } finally { host.shutdown(); }
 });
 

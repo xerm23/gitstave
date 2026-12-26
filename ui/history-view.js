@@ -58,7 +58,9 @@ function refOrder(refs, root) {
   if (kept?.root === root) return kept.list;
   let list = refs;
   if (refs.some((ref) => ref.kind === "worktree")) {
-    const worktrees = refs.filter((ref) => ref.kind === "worktree");
+    // The main checkout's branch keeps its branch chip; only linked
+    // checkouts, and a detached main checkout, draw as worktree labels.
+    const worktrees = refs.filter((ref) => ref.kind === "worktree" && !(ref.main && ref.branch != null));
     const branches = new Set(worktrees.map((ref) => ref.branch));
     const ordinary = refs.filter((ref) => ref.kind !== "worktree" && !(ref.kind === "branch" && branches.has(ref.name)));
     const current = worktrees.find((ref) => samePath(ref.path, root));

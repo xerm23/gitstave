@@ -68,8 +68,10 @@
 //     commit = { hash, short, parents: [sha], author, email, time,
 //                subject, refs: Ref[], head }
 //     Ref = { name, kind, sha, head } (ordinary commit labels omit sha),
-//       or { kind: "worktree", name, path, sha, branch, locked, prunable }.
-//     Worktree labels are present in repositories with linked checkouts.
+//       or { kind: "worktree", name, path, sha, branch, locked, prunable, main }.
+//     Worktree labels are present in repositories with linked checkouts, the
+//     main checkout's included (main: true); the view draws a branch chip for
+//     the main checkout's branch instead of its label.
 //     The view decides which worktree label is current.
 //     row    = { lane, segments: [[fromLane, fromY, toLane, toY,
 //                                  colorLane, dashed], ...] }
@@ -398,7 +400,7 @@ export async function historySnapshot(repo, scope, options = {}) {
   if (!branch && head) refs.push({ name: "HEAD", kind: "detached", sha: head, head: true });
 
   const refKey = refs.map((ref) => `${ref.kind}\0${ref.name}\0${ref.sha}\0${ref.head ? 1 : 0}`).sort().join("\n");
-  const worktreeKey = JSON.stringify(worktrees.map((wt) => [wt.path, wt.head, wt.branch, wt.locked, wt.prunable, wt.detached, wt.bare]));
+  const worktreeKey = JSON.stringify(worktrees.map((wt) => [wt.path, wt.head, wt.branch, wt.locked, wt.prunable, wt.detached, wt.bare, wt.main]));
   const signature = ["v2", scope, branch ?? "", head ?? "", refKey, worktreeKey].join("\0");
   if (typeof options?.known === "string" && options.known === signature) {
     return { unchanged: true, head, branch, signature, worktrees, ...(upstream && { upstream }) };
@@ -416,7 +418,7 @@ export async function historySnapshot(repo, scope, options = {}) {
     for (const wt of worktrees) {
       if (!wt.head || wt.bare) continue;
       refs.push({ kind: "worktree", name: wt.branch || wt.path.split("/").at(-1), path: wt.path,
-        sha: wt.head, branch: wt.branch, locked: wt.locked, prunable: wt.prunable });
+        sha: wt.head, branch: wt.branch, locked: wt.locked, prunable: wt.prunable, main: wt.main });
     }
   }
   const detachedHeads = new Set(detached.map((wt) => wt.head));

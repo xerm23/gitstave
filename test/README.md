@@ -247,7 +247,8 @@ node --test test/runtime-render.test.mjs
   a merged stretch takes one lane, and a row past 240 px is capped and marked
   at the edge. A check marks the active branch's label (the head branch, or in
   a repository with linked worktrees the displayed root's worktree label),
-  never a detached HEAD.
+  never a detached HEAD. The main checkout's branch stays a branch chip
+  beside linked worktree labels; a detached main checkout keeps its label.
 - `ui-recovery.test.js`: a read the host never finished (history, changes,
   worktrees, stashes) is freed by `recoverStuckReads` once it is older than the
   limit, with a stubbed clock; the next refresh runs, a late result or
