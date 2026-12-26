@@ -877,7 +877,8 @@ test("Rebase dialog edits the plan after an ancestor and runs it in Gitstave", a
     key("down");
     key("d");
     assert.equal(client.rowAsk.todo[2].action, "drop");
-    key("up", { alt: true });
+    // Ctrl moves the commit: Herdr keeps Alt+Up for its agents.
+    key("up", { control: true });
     assert.deepEqual(client.rowAsk.todo.map((s) => [s.sha, s.action]),
       [[hash(8), "pick"], [hash(10), "drop"], [hash(9), "fixup"]]);
     assert.equal(client.rowAsk.picked, 1, "the moved commit stays selected");
@@ -1576,7 +1577,7 @@ test("dialogs keep the keyboard: their input takes every key and Escape cancels 
           client.inputFocused = focused;
           let stopped = false;
           const cx = { ...host.cx, stop_propagation: () => { stopped = true; } };
-          for (const k of ["/", "end", "home", "c", "s", " ", "backspace", "ctrl-2"]) {
+          for (const k of ["/", "end", "home", "c", "s", "backspace", "2", "ctrl-shift-c", "[", "]"]) {
             client.keyDown({ key: k, keystroke: k, modifiers: {} }, cx);
             assert.equal(client.view, view, name + " lets " + k + " switch the view");
           }

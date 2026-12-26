@@ -37,7 +37,7 @@ import { undoRecord } from "../undo-record.js";
 import { laneColor } from "./lanes.js";
 import { renderHistory } from "./history-view.js";
 import { heldView } from "./held.js";
-import { isHistorySection, withSubheader } from "./history-sections.js";
+import { HISTORY_SECTIONS, isHistorySection, withSubheader } from "./history-sections.js";
 import { RefSections } from "./ref-sections.js";
 import { renderRefSection } from "./ref-sections-view.js";
 import { ROW, DETAIL_DIVIDER_H, DETAIL_MIN_H, GRAPH_MIN_ROWS, HISTORY_CHROME_H } from "./history-view.js";
@@ -3575,19 +3575,6 @@ export default class Gitstave extends View {
     try { this.filesScroll.scroll_to_item(index, "center"); } catch {}
   }
 
-  togglePrimarySelection(cx) {
-    const key = this.changes.primary;
-    if (!key) return;
-    // Replaced, not mutated: the selected-entries cache keys on identity.
-    const selected = new Set(this.changes.selected);
-    if (selected.has(key)) selected.delete(key);
-    else selected.add(key);
-    this.changes.selected = selected;
-    if (!this.changes.selected.has(key) && this.changes.selected.size === 0) this.changes.primary = null;
-    this.saveChangesSelection();
-    cx.notify();
-  }
-
   clearChangeSelection(cx) {
     this.changes.selected = new Set();
     this.changes.primary = null;
@@ -4899,7 +4886,7 @@ export default class Gitstave extends View {
           div().text_size(9.5).text_color(t.dim).child(ask.merges
             ? "This range holds a merge commit, so Git replays it as it is, merges kept."
             : "Squash and fixup fold a commit into the one above it; squash keeps both messages. "
-              + "Up and Down select a commit, Alt+Up and Alt+Down move it, P, S, F and D set its action."),
+              + "Up and Down select a commit, Ctrl+Up and Ctrl+Down move it, P, S, F and D set its action."),
           div().text_size(9.5).text_color(t.dim)
             .child("If Git stops on a conflict, Gitstave asks whether to resolve it yourself or with an agent."),
         ], [cancel(), run("Rebase", (cx) => this.commitAskExec(cx), { disabled: Boolean(problem) })]));
@@ -6439,11 +6426,13 @@ export default class Gitstave extends View {
       // The rebase plan's keys: select, move, set the action, run.
       const ask = this.rowAsk;
       if (ask.kind === "rebase" && !ask.busy) {
-        const alt = e.modifiers?.alt;
-        const plain = !e.modifiers?.control && !e.modifiers?.platform && !alt && !e.modifiers?.shift;
+        // Ctrl (Cmd on macOS) moves: Herdr binds Alt+Up and Alt+Down to the
+        // agent list, so they never reach a mod.
+        const move = e.modifiers?.control || e.modifiers?.platform;
+        const plain = !move && !e.modifiers?.alt && !e.modifiers?.shift;
         const action = { p: "pick", s: "squash", f: "fixup", d: "drop" }[key];
         if (key === "up" || key === "down") {
-          if (alt) this.rebaseMove(key === "up" ? -1 : 1, cx);
+          if (move) this.rebaseMove(key === "up" ? -1 : 1, cx);
           else this.rebaseSelect(ask.picked + (key === "up" ? -1 : 1), cx);
         } else if (action && plain) this.rebaseSet(action, cx);
         else if (key === "enter" && plain) this.commitAskExec(cx);
@@ -6567,10 +6556,20 @@ export default class Gitstave extends View {
       cx.stop_propagation();
       return;
     }
-    if (ks === "ctrl-1" || ks === "ctrl-shift-h") { this.setView(this.historySection, cx); cx.stop_propagation(); return; }
-    if (ks === "ctrl-2" || ks === "ctrl-shift-c") { this.setView("changes", cx); cx.stop_propagation(); return; }
-    if (ks === "ctrl-3" || ks === "ctrl-shift-s") { this.setView("stashes", cx); cx.stop_propagation(); return; }
-    if (ks === "ctrl-4") { this.setView("reflog", cx); cx.stop_propagation(); return; }
+    // The view keys are plain digits: Herdr binds Ctrl+1 to Ctrl+9 to its
+    // tabs, so those never reach a mod. A focused field returned above.
+    if (ks === "1" || ks === "ctrl-shift-h") { this.setView(this.historySection, cx); cx.stop_propagation(); return; }
+    if (ks === "2" || ks === "ctrl-shift-c") { this.setView("changes", cx); cx.stop_propagation(); return; }
+    // [ and ] cycle through History's sections, wrapping at the ends. The
+    // typed character counts, so a layout that types [ with AltGr works too;
+    // Cmd+[ stays the narrow pane's Back.
+    const bracket = !e.modifiers?.platform && ([key, e.key_char].includes("[") ? -1 : [key, e.key_char].includes("]") ? 1 : 0);
+    if (bracket && isHistorySection(this.view)) {
+      const at = HISTORY_SECTIONS.indexOf(this.view), n = HISTORY_SECTIONS.length;
+      this.setView(HISTORY_SECTIONS[(at + bracket + n) % n], cx);
+      cx.stop_propagation();
+      return;
+    }
     if (this.view === "reflog") return;
     // Branches and Remotes: the arrows, Enter (checkout), `/` and Escape
     // (clears the selection); other keys fall through to the shared ones.
@@ -6725,7 +6724,6 @@ export default class Gitstave extends View {
     if (key === "pageup") { this.moveChanges(-10, cx); cx.stop_propagation(); return; }
     if (key === "home") { this.firstChange(cx); cx.stop_propagation(); return; }
     if (key === "end") { this.lastChange(cx); cx.stop_propagation(); return; }
-    if (key === " " && plain) { this.togglePrimarySelection(cx); cx.stop_propagation(); return; }
     if (key === "enter") {
       if (this.changes.primary) {
         const entry = this.findChangeEntry(this.changes.primary);

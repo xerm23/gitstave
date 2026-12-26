@@ -317,8 +317,9 @@ export class MergeTool {
     if (this.sideAsk && (key === "escape" || key === "enter")) this.answerSide(key === "enter", cx);
     else if (this.sideAsk) return;
     else if (key === "escape") this.close();
-    else if (mods.alt && (key === "down" || key === "arrowdown")) this.step(1, cx);
-    else if (mods.alt && (key === "up" || key === "arrowup")) this.step(-1, cx);
+    // Ctrl (Cmd on macOS): Herdr binds Alt+Up and Alt+Down to its agents.
+    else if ((mods.control || mods.platform) && (key === "down" || key === "arrowdown")) this.step(1, cx);
+    else if ((mods.control || mods.platform) && (key === "up" || key === "arrowup")) this.step(-1, cx);
     else return;
     cx.stop_propagation();
   }

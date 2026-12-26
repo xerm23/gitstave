@@ -1,7 +1,7 @@
 // The History subheader: Branches, Remotes, Stashes, Commits and Reflog as
 // sections of the History tab. The main header keeps History and Changes; the
-// History tab and Ctrl+1 return to the last section used, Ctrl+3 opens
-// Stashes, Ctrl+4 Reflog, and the held graph keeps the subheader drawn above it.
+// History tab and the 1 key return to the last section used, [ and ]
+// step through the sections, and the held graph keeps the subheader drawn above it.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { register } from "node:module";
@@ -175,24 +175,54 @@ test("sections switch from the subheader and the History tab returns to the last
   assert.equal(await s.host.settle(), true);
 }));
 
-test("Ctrl+1 opens the last History section and Ctrl+3 opens Stashes", () => scenario(async (s) => {
+test("1 opens the last History section, 2 Changes, and [ and ] step through the sections", () => scenario(async (s) => {
 
   const { client } = s;
   client.inputFocused = false;
-  press(s, "ctrl-3");
+  press(s, "1");
+  assert.equal(client.view, "history");
+  // Herdr's Ctrl+digits and the dropped 3 and 4 switch nothing.
+  for (const k of ["ctrl-2", "3", "4"]) {
+    press(s, k);
+    assert.equal(client.view, "history", k + " switches nothing");
+  }
+  press(s, "[");
   assert.equal(client.view, "stashes");
-  press(s, "ctrl-2");
+  press(s, "2");
   assert.equal(client.view, "changes");
-  press(s, "ctrl-1");
+  press(s, "]");
+  assert.equal(client.view, "changes", "[ and ] only act in History");
+  press(s, "1");
   assert.equal(client.view, "stashes");
-  click(find(body(s), "gc-section-branches"), s);
-  press(s, "ctrl-4");
-  assert.equal(client.view, "reflog");
+  press(s, "ctrl-shift-c");
+  assert.equal(client.view, "changes");
+  press(s, "ctrl-shift-h");
+  assert.equal(client.view, "stashes");
+  const walked = [];
+  for (let i = 0; i < 5; i++) { press(s, "]"); walked.push(client.view); }
+  assert.deepEqual(walked, ["history", "reflog", "branches", "remotes", "stashes"], "] wraps after Reflog");
+  press(s, "[");
+  press(s, "[");
+  press(s, "[");
+  assert.equal(client.view, "reflog", "[ wraps before Branches");
   assert.equal(client.historySection, "reflog");
-  assert.ok(find(find(body(s), "gc-sections"), "gc-section-reflog"), "Ctrl+4 opens Reflog in the subheader");
-  press(s, "ctrl-2");
-  press(s, "ctrl-1");
-  assert.equal(client.view, "reflog");
+  assert.ok(find(find(body(s), "gc-sections"), "gc-section-reflog"), "the subheader follows");
+  // A layout that types [ with AltGr: the typed character counts.
+  s.client.keyDown({ key: "f", keystroke: "ctrl-alt-f", key_char: "[", modifiers: { control: true, alt: true } }, s.host.cx);
+  assert.equal(client.view, "history");
+  // Cmd+[ is the narrow pane's Back, not a section step.
+  s.client.keyDown({ key: "[", keystroke: "cmd-[", modifiers: { platform: true } }, s.host.cx);
+  assert.equal(client.view, "history");
+  press(s, "2");
+  press(s, "1");
+  assert.equal(client.view, "history");
+  // A focused field keeps its keys.
+  client.inputFocused = true;
+  for (const k of ["2", "]"]) {
+    press(s, k);
+    assert.equal(client.view, "history", k + " typed into a field switches nothing");
+  }
+  client.inputFocused = false;
   assert.equal(await s.host.settle(), true);
 }));
 

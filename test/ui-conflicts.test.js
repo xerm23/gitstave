@@ -825,3 +825,18 @@ test("a merge tool head row puts each side's Use this next to the result pane", 
   assert.equal(headButtonAt(3 + 2 * pane + 2 + 9, width), "b");
   assert.equal(headButtonAt(3 + 2 * pane + 2 + 5, width), null);
 });
+
+test("the merge tool steps between conflicts with Ctrl (or Cmd) and the arrows, not Alt", async () => {
+  const { MergeTool } = await import("../ui/merge-tool.js");
+  const tool = new MergeTool({ width: 1200, height: 800 }, { owner: "case", repo: { root: "/r" }, sides: ["main", "topic"],
+    file: { path: "a.js", stages: [], fileMode: "100644" } });
+  const steps = [];
+  tool.step = (dir) => steps.push(dir);
+  const cx = { notify: () => {}, stop_propagation: () => {} };
+  // Herdr binds Alt+Up and Alt+Down to its agents, so they never reach the tool.
+  tool.keyDown({ key: "down", keystroke: "alt-down", modifiers: { alt: true } }, cx);
+  tool.keyDown({ key: "down", keystroke: "ctrl-down", modifiers: { control: true } }, cx);
+  tool.keyDown({ key: "up", keystroke: "ctrl-up", modifiers: { control: true } }, cx);
+  tool.keyDown({ key: "up", keystroke: "cmd-up", modifiers: { platform: true } }, cx);
+  assert.deepEqual(steps, [1, -1, -1]);
+});

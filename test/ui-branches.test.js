@@ -561,8 +561,8 @@ test("every dialog and menu goes with the worktree it was opened for", async (t)
   assert.deepEqual(left(), []);
   await ui.settle();
   app.inputFocused = false;
-  app.keyDown({ key: "3", keystroke: "ctrl-3", modifiers: {} , stop_propagation() {} }, { ...cx, stop_propagation() {} });
-  assert.equal(app.view, "stashes");
+  app.keyDown({ key: "2", keystroke: "2", modifiers: {} , stop_propagation() {} }, { ...cx, stop_propagation() {} });
+  assert.equal(app.view, "changes");
   await ui.settle();
 });
 
