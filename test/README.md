@@ -360,6 +360,10 @@ Fixtures live in the system temp folder and are removed when each file ends.
   otherwise, refused over text the tool did not show), a conflict Undo
   restored shown open, refusals for another file or a workspace that was
   left, and the head rows' button positions, Use this nearest the result.
+  The panes' sideways scroll is driven on the tool itself: one offset for all
+  three panes (tabs measured as four columns), Shift with the wheel and a
+  sideways gesture, clamping, the strip's thumbs (a press beside one, a drag,
+  the release), and the strip gone once every line fits.
 - `ui-agent-job.test.js` uses real Git and replaces only the Herdr terminal
   calls. It covers agent discovery and selection (radio rows, a floating
   agent list that Escape closes first), launch and tab fallback, an

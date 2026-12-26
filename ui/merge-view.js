@@ -3,7 +3,10 @@
 // whole-file sides, and one virtual list whose rows hold all three panes, so
 // they scroll together. Each conflict's head row carries its own buttons over
 // the side panes; rows hold no handlers, so `headButtonAt` maps the press the
-// list's container recorded to one of them.
+// list's container recorded to one of them. Long lines scroll sideways, all
+// three panes together so lines that line up stay lined up: the controller
+// keeps the offset (`scrollX`), the cells shift their text by it, and a strip
+// under the rows draws each pane's thumb.
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, v_virtual_list } from "gpui-base";
 import { actionButton, dialogCard } from "./chrome.js";
@@ -26,6 +29,37 @@ export const HEAD_BUTTONS = {
   left: [{ choice: "ab", label: "Both, HEAD first", width: 108 }, { choice: "a", label: "Use this", width: 62 }],
   right: [{ choice: "b", label: "Use this", width: 62 }, { choice: "ba", label: "Both, incoming first", width: 124 }],
 };
+
+// The line number's column at the start of every cell, and what one
+// character of the panes' text (mono, 10.5) is taken to be wide when the
+// sideways scroll measures the longest line. MERGE_HBAR is the strip under
+// the rows that holds the thumbs.
+export const MERGE_NUMBER_W = 38;
+export const MERGE_CHAR_W = 6.4;
+export const MERGE_HBAR = 10;
+const TEXT_PAD = 12, THUMB_MIN = 24;
+
+/** The width one pane's text gets in a list `width` wide (logical pixels). */
+export function mergeTextWidth(width) {
+  if (!Number.isFinite(width) || width <= BAR_W + 2 * DIVIDER_W) return 0;
+  return Math.max(0, (width - BAR_W - 2 * DIVIDER_W) / 3 - MERGE_NUMBER_W);
+}
+
+/** How far the panes scroll sideways for lines `chars` columns long. */
+export function mergeScrollMax(width, chars) {
+  const text = mergeTextWidth(width);
+  if (!(text > 0) || !(chars > 0)) return 0;
+  return Math.max(0, Math.ceil(chars * MERGE_CHAR_W + TEXT_PAD - text));
+}
+
+/** The thumb on one pane's track at offset `x`: `{ track, size, left, max }`,
+ *  or null when no line overflows. */
+export function mergeThumb(width, chars, x) {
+  const track = mergeTextWidth(width), max = mergeScrollMax(width, chars);
+  if (!max || track <= THUMB_MIN) return null;
+  const size = Math.max(THUMB_MIN, track * track / (track + max));
+  return { track, size, left: (track - size) * Math.min(1, Math.max(0, x / max)), max };
+}
 
 function spans(buttons, start) {
   let left = start;
@@ -118,14 +152,17 @@ function titles(tool, t) {
       .child(div().min_w(0).flex_1().truncate().text_color(t.foreground).child(sides[1]))), t);
 }
 
-function cell(entry, t, mono, syntax, { bg = null, faded = false, empty = null } = {}) {
+// `shift` is the sideways scroll, `{ x, span }`, or null when every line fits:
+// the text is laid out `span` wide and moved `x` left inside its clip.
+function cell(entry, t, mono, syntax, { bg = null, faded = false, empty = null, shift = null } = {}) {
+  const text = () => diffText({ text: entry.line.text, kind: " " }, entry.line.runs ? { runs: entry.line.runs } : null, t, mono, syntax);
   return pane()
     .when(Boolean(bg), (e) => e.bg(bg))
-    .child(div().w(38).flex_none().pr(6).text_right().text_size(9.5).font_family(mono).text_color(t.dim)
+    .child(div().w(MERGE_NUMBER_W).flex_none().pr(6).text_right().text_size(9.5).font_family(mono).text_color(t.dim)
       .child(entry?.n ? String(entry.n) : ""))
     .child(entry
-      ? div().flex_1().min_w(0).overflow_hidden().when(faded, (e) => e.opacity(0.5))
-        .child(diffText({ text: entry.line.text, kind: " " }, entry.line.runs ? { runs: entry.line.runs } : null, t, mono, syntax))
+      ? h_flex().flex_1().min_w(0).h_full().items_center().overflow_hidden().when(faded, (e) => e.opacity(0.5))
+        .child(shift ? h_flex().flex_none().w(shift.span).ml(-shift.x).child(text()) : text())
       : div().flex_1().min_w(0).text_size(10).text_color(t.dim).child(empty ?? ""));
 }
 
@@ -152,7 +189,7 @@ function headRow(tool, row, t) {
     side("right"), t);
 }
 
-function mergeRow(tool, row, t, mono, syntax) {
+function mergeRow(tool, row, t, mono, syntax, shift) {
   if (row.kind === "head") return headRow(tool, row, t);
   const conflict = row.kind === "conflict";
   const pick = conflict ? tool.picks[row.conflict] : undefined;
@@ -167,9 +204,25 @@ function mergeRow(tool, row, t, mono, syntax) {
   const midBg = conflict ? (row.mid ? t.diffAdded : pick === null ? tint("1c") : null)
     : row.from ? `${t.accent}1a` : null;
   return panes(h_flex().h(MERGE_ROW).items_center(), conflict && row.conflict === tool.current ? t.accent : null,
-    cell(row.left, t, mono, syntax, { bg: sideBg("left"), faded: sideFaded("left") }),
-    cell(row.mid, t, mono, syntax, { bg: midBg, empty: row.open ? "Unresolved: pick a side" : null }),
-    cell(row.right, t, mono, syntax, { bg: sideBg("right"), faded: sideFaded("right") }), t);
+    cell(row.left, t, mono, syntax, { bg: sideBg("left"), faded: sideFaded("left"), shift }),
+    cell(row.mid, t, mono, syntax, { bg: midBg, empty: row.open ? "Unresolved: pick a side" : null, shift }),
+    cell(row.right, t, mono, syntax, { bg: sideBg("right"), faded: sideFaded("right"), shift }), t);
+}
+
+// The sideways scrollbar under the rows: a track under each pane's text, all
+// three thumbs at the same place. A press on a thumb drags it, one beside it
+// brings the thumb there first; the strip follows the pointer once it leaves.
+function hbar(tool, thumb, t) {
+  const dragging = Boolean(tool.hdrag);
+  const track = (key) => pane().child(div().w(MERGE_NUMBER_W).h_full().flex_none())
+    .child(div().id(`gm-hbar-${key}`).relative().flex_1().min_w(0).h_full()
+      .on_mouse_down("left", (e, cx) => tool.barPressed(e, cx))
+      .child(div().absolute().top(2).h(MERGE_HBAR - 4).left(thumb.left).w(thumb.size).rounded(3)
+        .bg(dragging ? t.muted : t.border)));
+  return panes(h_flex().id("gm-hbar").h(MERGE_HBAR).flex_none().bg(t.surface)
+    .on_window_mouse_move((e, cx) => tool.barDragged(e, cx))
+    .on_window_mouse_up("left", (_e, cx) => tool.barReleased(cx)),
+  null, track("left"), track("mid"), track("right"), t);
 }
 
 // Use HEAD or Use incoming over a file with picks made: they would be lost.
@@ -198,16 +251,19 @@ export function renderMergeTool(app, t, mono) {
   if (!tool.model) {
     return root.child(note("empty", "No conflict markers are left in this file. Mark it resolved when it is ready.", t));
   }
-  const rows = layout.rows;
+  const rows = layout.rows, shift = tool.hscroll(), thumb = shift ? mergeThumb(tool.listWidth, layout.chars, shift.x) : null;
   return root.child(titles(tool, t))
     .when(tool.model.source === "working", (e) => e.child(note("source",
       "Git's record of this conflict does not match the file, so conflicts resolved before show as plain text.", t)))
     .when(Boolean(tool.message), (e) => e.child(note("message", tool.message, t, t.ansi1)))
-    .child(v_flex().relative().flex_1().min_h(0)
+    .child(v_flex().id("gm-list").relative().flex_1().min_h(0)
+      .on_size_change((size, cx) => tool.measure(size, cx))
+      .on_scroll_wheel((e, cx) => tool.wheel(e, cx))
       .on_mouse_down("left", (e) => { tool.press = e; })
       .child(v_virtual_list("gm-rows", rows.length, layout.heights, (i) => String(i),
-        ({ start, end }) => rows.slice(start, end).map((row) => mergeRow(tool, row, t, mono, syntax)))
+        ({ start, end }) => rows.slice(start, end).map((row) => mergeRow(tool, row, t, mono, syntax, shift)))
         .on_item_click((key, cx) => tool.rowClick(rows, Number(key), cx))
         .track_scroll(tool.scroll).flex_1().min_h(0)))
+    .when(Boolean(thumb), (e) => e.child(hbar(tool, thumb, t)))
     .when(Boolean(tool.sideAsk), (e) => e.child(sideConfirmation(tool, t)));
 }

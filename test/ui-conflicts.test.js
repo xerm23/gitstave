@@ -826,6 +826,80 @@ test("a merge tool head row puts each side's Use this next to the result pane", 
   assert.equal(headButtonAt(3 + 2 * pane + 2 + 5, width), null);
 });
 
+test("the merge tool's panes scroll sideways together, by the wheel and by the strip's thumb", async () => {
+  const { MergeTool } = await import("../ui/merge-tool.js");
+  const { buildMergeModel } = await import("../merge-model.js");
+  const { renderMergeTool, mergeTextWidth, mergeThumb, mergeScrollMax } = await import("../ui/merge-view.js");
+  const long = "x".repeat(390) + "\t\t\t";
+  const block = "<<<<<<< HEAD\nleft();\n=======\nright();\n>>>>>>> topic\n";
+  const original = "import a;\n" + block + long + "\n";
+  const app = { width: 1200, height: 800 };
+  const tool = app.mergeTool = new MergeTool(app, { owner: "case", repo: { root: "/r" }, sides: ["main", "topic"],
+    file: { path: "a.js", stages: [], fileMode: "100644" } });
+  const built = buildMergeModel({ original, working: original, ours: "import a;\nleft();\n" + long + "\n",
+    theirs: "import a;\nright();\n" + long + "\n" }, { maxBytes: 1 << 20, maxLines: 4000 });
+  Object.assign(tool, { loading: false, model: built.model, picks: built.picks, text: original });
+  tool.relayout();
+  // Three tabs count four columns each.
+  assert.equal(tool.layout.chars, 402);
+  let notified = 0;
+  const cx = { notify: () => notified++, stop_propagation: () => {} };
+  const t = new Proxy({}, { get: (_t, key) => typeof key === "string" ? "#808080" : undefined });
+  const draw = () => renderMergeTool(app, t, "Consolas");
+  const zoom = 1.1;
+  const shifted = (tree) => {
+    const rows = find(tree, "gm-rows");
+    const walk = (node) => (node?.calls?.includes("ml") ? 1 : 0) + (node?._children ?? []).reduce((n, c) => n + walk(c), 0);
+    return walk(rows);
+  };
+  // Nothing is measured yet: nothing scrolls and no strip is drawn.
+  assert.equal(tool.hscroll(), null);
+  assert.equal(find(draw(), "gm-hbar"), null);
+  find(draw(), "gm-list").attrs.on_size_change({ width: 900 * zoom, height: 400 * zoom }, cx);
+  assert.equal(tool.listWidth, 900);
+  const max = mergeScrollMax(900, 402);
+  assert.equal(max, Math.ceil(402 * 6.4 + 12 - ((900 - 5) / 3 - 38)));
+  assert.deepEqual(tool.hscroll(), { x: 0, span: mergeTextWidth(900) + max, max });
+  let tree = draw();
+  assert.ok(find(tree, "gm-hbar-left") && find(tree, "gm-hbar-mid") && find(tree, "gm-hbar-right"));
+  // Every drawn line of every pane moves by the same offset.
+  assert.ok(shifted(tree) >= 3);
+  const wheel = find(tree, "gm-list").attrs.on_scroll_wheel;
+  wheel({ delta: { x: 0, y: -110 }, modifiers: { shift: false } }, cx);
+  assert.equal(tool.scrollX, 0, "a plain wheel scrolls the rows, not sideways");
+  wheel({ delta: { x: 0, y: -110 }, modifiers: { shift: true } }, cx);
+  const near = (value, expected) => assert.ok(Math.abs(value - expected) < 1e-6, `${value} is not ${expected}`);
+  near(tool.scrollX, 100);
+  wheel({ delta: { x: 55, y: 0 }, modifiers: {} }, cx);
+  near(tool.scrollX, 50);
+  wheel({ delta: { x: -1e6, y: 0 }, modifiers: {} }, cx);
+  assert.equal(tool.scrollX, max);
+  wheel({ delta: { x: 1e6, y: 0 }, modifiers: {} }, cx);
+  assert.equal(tool.scrollX, 0);
+  // A press beside the thumb brings it there, then the drag moves it.
+  const thumb = mergeThumb(900, 402, 0);
+  tree = draw();
+  find(tree, "gm-hbar-mid").attrs["on_mouse_down:left"](
+    { local_position: { x: (thumb.left + thumb.size / 2 + 100) * zoom, y: 4 }, position: { x: 500 * zoom, y: 700 } }, cx);
+  const jumped = 100 / (thumb.track - thumb.size) * max;
+  near(tool.scrollX, jumped);
+  assert.ok(tool.hdrag);
+  const strip = find(draw(), "gm-hbar");
+  strip.attrs.on_window_mouse_move({ pressed_button: "left", position: { x: 490 * zoom, y: 700 } }, cx);
+  near(tool.scrollX, jumped - 10 / (thumb.track - thumb.size) * max);
+  strip.attrs["on_window_mouse_up:left"]({}, cx);
+  assert.equal(tool.hdrag, null);
+  strip.attrs.on_window_mouse_move({ pressed_button: "left", position: { x: 0, y: 700 } }, cx);
+  assert.ok(tool.scrollX > 0, "a move after the release drags nothing");
+  // Wide enough for every line: the offset no longer applies and the strip goes.
+  find(draw(), "gm-list").attrs.on_size_change({ width: 10000 * zoom, height: 400 * zoom }, cx);
+  assert.equal(tool.hscroll(), null);
+  tree = draw();
+  assert.equal(find(tree, "gm-hbar"), null);
+  assert.equal(shifted(tree), 0);
+  assert.ok(notified > 0);
+});
+
 test("the merge tool steps between conflicts with Ctrl (or Cmd) and the arrows, not Alt", async () => {
   const { MergeTool } = await import("../ui/merge-tool.js");
   const tool = new MergeTool({ width: 1200, height: 800 }, { owner: "case", repo: { root: "/r" }, sides: ["main", "topic"],

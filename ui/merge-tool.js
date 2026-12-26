@@ -9,7 +9,7 @@ import { MERGE_LIMITS, readConflictPreview, readConflictText, readMergeSources }
 import { buildMergeModel, layoutMerge, pickResolved, repick, resolvedCount, resultText } from "../merge-model.js";
 import { HOOK_TIMEOUT_MS } from "../git.js";
 import { clearMergeKeys, mergeCommandKey } from "./conflict-workspace.js";
-import { headButtonAt, MERGE_HEAD_ROW, MERGE_ROW } from "./merge-view.js";
+import { headButtonAt, MERGE_HEAD_ROW, MERGE_ROW, mergeScrollMax, mergeTextWidth, mergeThumb } from "./merge-view.js";
 import { languageOf, tokenizeLine } from "./syntax.js";
 
 const TICK_MS = 250;
@@ -23,6 +23,15 @@ const REREAD_MS = 1500;
 const RECEIPT_LIMIT_MS = 15_000;
 const REPLY_LIMIT_MS = HOOK_TIMEOUT_MS + RECEIPT_LIMIT_MS;
 const nextTurn = (cx) => new Promise((resolve) => cx.timer.after(1, resolve));
+const zoom = () => Number(settings()?.zoom) || 1;
+// A line's width in columns for the sideways scroll: a tab counts as four.
+const columns = (entry) => {
+  const text = entry?.line?.text;
+  if (!text) return 0;
+  let tabs = 0;
+  for (let i = text.indexOf("\t"); i >= 0; i = text.indexOf("\t", i + 1)) tabs++;
+  return text.length + 3 * tabs;
+};
 
 export class MergeTool {
   constructor(app, spec) {
@@ -41,6 +50,11 @@ export class MergeTool {
     this.message = null;
     this.pending = null;
     this.press = null;
+    // The panes' sideways scroll: the offset, shared by all three, the rows'
+    // width it is measured against, and a dragged thumb.
+    this.scrollX = 0;
+    this.listWidth = 0;
+    this.hdrag = null;
     this.sideAsk = null;
     this.readAt = 0;
     this.reading = false;
@@ -115,7 +129,72 @@ export class MergeTool {
 
   relayout() {
     this.layout = this.model ? layoutMerge(this.model, this.picks) : null;
-    if (this.layout) this.layout.heights = this.layout.rows.map((row) => row.kind === "head" ? MERGE_HEAD_ROW : MERGE_ROW);
+    if (!this.layout) return;
+    this.layout.heights = this.layout.rows.map((row) => row.kind === "head" ? MERGE_HEAD_ROW : MERGE_ROW);
+    let chars = 0;
+    for (const row of this.layout.rows) chars = Math.max(chars, columns(row.left), columns(row.mid), columns(row.right));
+    this.layout.chars = chars;
+  }
+
+  // The sideways scroll the rows draw: `{ x, span, max }`, or null while
+  // every line fits. The offset is clamped here too, since the panes may
+  // have grown or the lines shrunk since it was set.
+  hscroll() {
+    const max = mergeScrollMax(this.listWidth, this.layout?.chars ?? 0);
+    if (!max) return null;
+    return { x: Math.min(Math.max(0, this.scrollX), max), span: mergeTextWidth(this.listWidth) + max, max };
+  }
+
+  scrollTo(x, cx) {
+    const max = mergeScrollMax(this.listWidth, this.layout?.chars ?? 0);
+    const next = Math.max(0, Math.min(max, Number.isFinite(x) ? x : 0));
+    if (next === this.scrollX) return;
+    this.scrollX = next;
+    cx.notify();
+  }
+
+  // The rows' container: its size (window pixels) and the wheel. A sideways
+  // gesture, or Shift with the wheel, scrolls the panes sideways.
+  measure(size, cx) {
+    const width = Number(size?.width) / zoom();
+    if (!Number.isFinite(width) || width === this.listWidth) return;
+    this.listWidth = width;
+    cx.notify();
+  }
+
+  wheel(e, cx) {
+    const dx = Number(e?.delta?.x) || 0, dy = Number(e?.delta?.y) || 0;
+    const delta = dx || (e?.modifiers?.shift ? dy : 0);
+    if (delta && this.hscroll()) this.scrollTo(Math.min(this.scrollX, this.hscroll().max) - delta / zoom(), cx);
+  }
+
+  // A press on a pane's track: on the thumb it starts a drag, beside it the
+  // thumb jumps there first. Each track is that pane's text width.
+  barPressed(e, cx) {
+    const thumb = mergeThumb(this.listWidth, this.layout?.chars ?? 0, this.hscroll()?.x ?? 0);
+    const x = Number(e?.local_position?.x) / zoom(), from = Number(e?.position?.x) / zoom();
+    if (!thumb || !Number.isFinite(x) || !Number.isFinite(from)) return;
+    if (x < thumb.left || x > thumb.left + thumb.size) {
+      this.scrollTo((x - thumb.size / 2) / (thumb.track - thumb.size) * thumb.max, cx);
+    }
+    this.hdrag = { from, start: Math.min(this.scrollX, thumb.max) };
+    cx.stop_propagation();
+    cx.notify();
+  }
+
+  barDragged(e, cx) {
+    const drag = this.hdrag;
+    if (!drag) return;
+    if (e?.pressed_button !== "left") { this.barReleased(cx); return; }
+    const thumb = mergeThumb(this.listWidth, this.layout?.chars ?? 0, 0), x = Number(e?.position?.x) / zoom();
+    if (!thumb || !Number.isFinite(x)) return;
+    this.scrollTo(drag.start + (x - drag.from) * thumb.max / (thumb.track - thumb.size), cx);
+  }
+
+  barReleased(cx) {
+    if (!this.hdrag) return;
+    this.hdrag = null;
+    cx.notify();
   }
 
   // Syntax colors for the model's lines, across timer turns; a line is drawn
@@ -238,9 +317,8 @@ export class MergeTool {
     this.press = null;
     const row = this.layout?.rows === rows ? rows[index] : null;
     if (row?.conflict === undefined) return;
-    const zoom = Number(settings()?.zoom) || 1;
     const button = row.kind === "head"
-      ? headButtonAt(Number(press?.local_position?.x) / zoom, Number(press?.bounds?.width) / zoom) : null;
+      ? headButtonAt(Number(press?.local_position?.x) / zoom(), Number(press?.bounds?.width) / zoom()) : null;
     this.select(row.conflict, cx, { scroll: false });
     if (button) this.pick(button === "reset" ? null : button, cx, row.conflict);
   }

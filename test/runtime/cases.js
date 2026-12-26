@@ -75,9 +75,10 @@ const conflicted = (app) => {
 const resolvedFile = { path: "src/removed.js", stages: [{ stage: 1 }, { stage: 3 }], resolved: true, undo: true };
 const deletedFile = { path: "lib/deep/legacy.js", stages: [{ stage: 1 }, { stage: 3 }], fileMode: "100644" };
 // The merge tool's own copy: three panes over 3,000 lines, one conflict
-// resolved and one open, with a line each side lost.
-const mergeTool = (app, h) => {
-  const lines = Array.from({ length: 3000 }, (_, i) => `const line${i} = ${i};\n`).join("");
+// resolved and one open, with a line each side lost. `tail` lengthens every
+// common line.
+const mergeTool = (app, h, tail = "") => {
+  const lines = Array.from({ length: 3000 }, (_, i) => `const line${i} = ${i};${tail}\n`).join("");
   const block = (a, b) => `<<<<<<< HEAD\n${a}\n=======\n${b}\n>>>>>>> topic\n`;
   const original = "import a from 'a';\n" + block("let x = 1;", "let x = 2;") + "shared();\n" + block("one();", "two();") + lines;
   const working = original.replace(block("let x = 1;", "let x = 2;"), "let x = 2;\n");
@@ -415,6 +416,10 @@ export const cases = {
   "Merge tool with three panes": overlay("renderMergeTool", "gm-rows", (app, _cx, h) => mergeTool(app, h),
     { expect: ["gm-rows", "1/2 resolved", "Unresolved: pick a side", "Incoming", "Conflict 2 of 2", "old();",
       "gm-use-head", "gm-use-incoming", "gm-pick-ab-1", "Both, incoming first", "gm-reset-0"] }),
+  "Merge tool scrolled sideways": overlay("renderMergeTool", "gm-hbar", (app, _cx, h) => {
+    const tool = mergeTool(app, h, ` // ${"a long comment that runs past the pane ".repeat(8)}`);
+    Object.assign(tool, { listWidth: 900, scrollX: 120 });
+  }, { expect: ["gm-hbar", "gm-hbar-left", "gm-hbar-mid", "gm-hbar-right", "gm-rows"] }),
   "Merge tool asking before a whole-file side": overlay("renderMergeTool", "gm-side-ask", (app, _cx, h) => {
     mergeTool(app, h).sideAsk = "incoming";
   }, { expect: ["Use incoming for the whole file?", "gm-side-confirm"] }),
