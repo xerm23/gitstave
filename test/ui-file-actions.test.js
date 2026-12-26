@@ -530,6 +530,36 @@ test("`/` focuses the search field and Escape in it clears the query first", asy
   }
 });
 
+test("a field keeps the keyboard when the field it came from blurs after it focused", async () => {
+  const { client, host } = newClient({ changeGroups: { staged: [row("staged:a.txt", "a.txt", { group: "staged", side: "staged" })] } });
+  try {
+    assert.equal(await host.settle(), true);
+    client.setView("changes", host.cx);
+    assert.equal(await host.settle(), true);
+    const fire = (field, name) => { for (const fn of field._events[name] ?? []) fn({}, host.cx); };
+    const ran = [];
+    client.stageSelected = () => ran.push("stage");
+    client.unstageSelected = () => ran.push("unstage");
+    const press = (k) => client.keyDown({ key: k, keystroke: k, modifiers: {} }, host.cx);
+
+    // GPUI tells the subject first, since it subscribed first.
+    for (const from of [client.searchField, client.commitBody]) {
+      fire(from, "focus");
+      fire(client.commitSubject, "focus");
+      fire(from, "blur");
+      assert.equal(client.inputFocused, true);
+      press("u"); press("s");
+      assert.deepEqual(ran, [], "typing in the subject after " + (from === client.searchField ? "the search" : "the description"));
+      fire(client.commitSubject, "blur");
+      assert.equal(client.inputFocused, false);
+    }
+    press("u");
+    assert.deepEqual(ran, ["unstage"]);
+  } finally {
+    host.shutdown();
+  }
+});
+
 // ---- amend -----------------------------------------------------------------
 
 test("Amend mode is one-shot, allows an empty index, and stays off in an unborn worktree", async () => {

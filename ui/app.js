@@ -532,19 +532,19 @@ export default class Gitstave extends View {
     this.diffFind = null;
     for (const field of [this.commitSubject, this.commitBody]) {
       field.on("focus", (_e, cx) => {
-        this.inputFocused = true;
+        this.fieldFocus(field, true);
         if (!this.commitPointer) this.setCommitShift(false, cx);
       });
-      field.on("blur", () => { this.inputFocused = false; });
+      field.on("blur", () => { this.fieldFocus(field, false); });
       field.on("change", () => {
         if (this.messageAgent.job) this.messageAgent.job.discarded = true;
       });
     }
     this.searchField.on("focus", (_e, cx) => {
-      this.searchFocused = true; this.inputFocused = true;
+      this.searchFocused = true; this.fieldFocus(this.searchField, true);
       if (!this.commitPointer) this.setCommitShift(false, cx);
     });
-    this.searchField.on("blur", () => { this.searchFocused = false; this.inputFocused = false; });
+    this.searchField.on("blur", () => { this.searchFocused = false; this.fieldFocus(this.searchField, false); });
     this.commitSubject.on("submit", (_e, _cx) => this.commitBody.focus());
     this.commitBody.on("submit", (_e, cx) => this.commit(cx));
     this.commitBranchField.on("submit", (_e, cx) => this.chooseCommitBranch(cx));
@@ -556,28 +556,28 @@ export default class Gitstave extends View {
     // The History search: a message, author, sha or path search runs once the
     // query rests; content walks every blob, so it waits for Enter. Enter
     // runs any mode at once.
-    this.commitSearch.on("focus", () => { this.commitSearchFocused = true; this.inputFocused = true; });
-    this.commitSearch.on("blur", () => { this.commitSearchFocused = false; this.inputFocused = false; });
+    this.commitSearch.on("focus", () => { this.commitSearchFocused = true; this.fieldFocus(this.commitSearch, true); });
+    this.commitSearch.on("blur", () => { this.commitSearchFocused = false; this.fieldFocus(this.commitSearch, false); });
     this.commitSearch.on("change", (_e, cx) => this.searchTextChanged(cx));
     this.commitSearch.on("submit", (_e, cx) => this.runSearchNow(cx));
-    this.searchBranchField.on("focus", () => { this.searchBranchFocused = true; this.inputFocused = true; });
-    this.searchBranchField.on("blur", () => { this.searchBranchFocused = false; this.inputFocused = false; });
+    this.searchBranchField.on("focus", () => { this.searchBranchFocused = true; this.fieldFocus(this.searchBranchField, true); });
+    this.searchBranchField.on("blur", () => { this.searchBranchFocused = false; this.fieldFocus(this.searchBranchField, false); });
     this.searchBranchField.on("change", (_e, cx) => {
       try { this.searchBranchScroll.scroll_to_item(0, "top"); } catch {}
       cx.notify();
     });
     this.diffFindField.on("focus", (_e, cx) => {
-      this.diffFindFocused = true; this.inputFocused = true;
+      this.diffFindFocused = true; this.fieldFocus(this.diffFindField, true);
       if (!this.commitPointer) this.setCommitShift(false, cx);
     });
-    this.diffFindField.on("blur", () => { this.diffFindFocused = false; this.inputFocused = false; });
+    this.diffFindField.on("blur", () => { this.diffFindFocused = false; this.fieldFocus(this.diffFindField, false); });
     this.diffFindField.on("change", (_e, cx) => {
       if (this.diffFind) { this.diffFind.query = String(this.diffFindField.value() ?? ""); this.diffFind.at = 0; }
       cx.notify();
     });
     this.diffFindField.on("submit", (e, cx) => this.diffFindJump(e?.modifiers?.shift ? -1 : 1, cx));
-    this.stashMessage.on("focus", () => { this.inputFocused = true; });
-    this.stashMessage.on("blur", () => { this.inputFocused = false; });
+    this.stashMessage.on("focus", () => { this.fieldFocus(this.stashMessage, true); });
+    this.stashMessage.on("blur", () => { this.fieldFocus(this.stashMessage, false); });
     this.inputFocused = false;
 
     if (this.checkingMode) return;
@@ -6353,6 +6353,27 @@ export default class Gitstave extends View {
   }
 
   // ---- keyboard --------------------------------------------------------
+
+  // Which text fields have the keyboard, one entry per field. GPUI reports a
+  // focus move to each field's listeners in the order they subscribed, so
+  // moving from the file search (or the description) to the subject delivers
+  // the subject's `focus` before the old field's `blur`. A single flag then
+  // read false while the subject had the keyboard, and typing `u` unstaged.
+  fieldFocus(field, on) {
+    this.focusedFields ??= new Set();
+    if (on) this.focusedFields.add(field);
+    else this.focusedFields.delete(field);
+  }
+
+  get inputFocused() { return Boolean(this.focusedFields?.size); }
+
+  // Assigning true claims the keyboard for a field without its own entry;
+  // false hands it back to the view, whatever field held it.
+  set inputFocused(on) {
+    this.focusedFields ??= new Set();
+    if (on) this.focusedFields.add("other");
+    else this.focusedFields.clear();
+  }
 
   keyDown(e, cx) {
     this.lastChangeClick = null;

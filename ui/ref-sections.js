@@ -47,8 +47,8 @@ export class RefSections {
         this.filter(section);
         cx.notify();
       });
-      field.on("focus", () => { this.focused = section; app.inputFocused = true; });
-      field.on("blur", () => { if (this.focused === section) this.focused = null; app.inputFocused = false; });
+      field.on("focus", () => { this.focused = section; app.fieldFocus(field, true); });
+      field.on("blur", () => { if (this.focused === section) this.focused = null; app.fieldFocus(field, false); });
     }
     this.seq = 0;
     this.pace = freshPace();
