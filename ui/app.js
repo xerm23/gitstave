@@ -5193,6 +5193,24 @@ export default class Gitstave extends View {
 
   // ---- discard rows -----------------------------------------------------
 
+  // The Delete key: the row menu's Discard on the selected rows, with the
+  // same rules (every row eligible, no write running) and the same
+  // confirmation, which rechecks the rows captured here.
+  discardSelected(cx) {
+    if (this.checkingMode || this.menuMode || !this.repo || !this.validated) return;
+    const entries = this.selectedChangeEntries();
+    if (!entries.length) return;
+    const item = this.menuItemsFor(entries).find((i) => i.id === "discard");
+    if (!item || item.disabled) {
+      if (!this.writing) {
+        this.lastMessage = "Discard works on unstaged files only. Unstage staged rows first.";
+        cx.notify();
+      }
+      return;
+    }
+    this.openDiscardRowsAsk(entries, cx);
+  }
+
   // The confirmation a row-level Discard opens: it captures the working-copy
   // digests of every affected path at the moment the person confirms seeing
   // them, and the write refuses as stale if anything moves before it runs -
@@ -6632,7 +6650,10 @@ export default class Gitstave extends View {
       if (key === "backspace") { this.closeCommitDiff(); cx.stop_propagation(); cx.notify(); }
       return;
     }
-    if (this.view !== "history" && this.narrow && (key === "backspace" || (e.modifiers.platform && key === "["))) {
+    // On macOS Backspace is the Delete key, so in the Changes list it
+    // discards (changesKey) instead; in the narrow detail pane it stays Back.
+    const macDiscard = key === "backspace" && this.view === "changes" && this.pane !== "detail" && this.discardKey(e);
+    if (!macDiscard && this.view !== "history" && this.narrow && (key === "backspace" || (e.modifiers.platform && key === "["))) {
       if (this.pane === "detail") { this.pane = "list"; cx.notify(); cx.stop_propagation(); }
       return;
     }
@@ -6735,6 +6756,17 @@ export default class Gitstave extends View {
     if (key === "s" && plain) { this.stageSelected(cx); cx.stop_propagation(); return; }
     if (key === "u" && plain) { this.unstageSelected(cx); cx.stop_propagation(); return; }
     if (key === "c" && plain) { this.commitSubject.focus(); cx.stop_propagation(); return; }
+    if (this.discardKey(e)) { this.discardSelected(cx); cx.stop_propagation(); return; }
+  }
+
+  // The key that discards the selected files: Delete, or Backspace on macOS,
+  // whose keyboards label it Delete. Unmodified only.
+  discardKey(e) {
+    const m = e.modifiers ?? {};
+    if (m.control || m.platform || m.alt || m.shift) return false;
+    if (e.key === "delete") return true;
+    if (e.key !== "backspace") return false;
+    try { return hostWindow()?.platform === "macos"; } catch { return false; }
   }
 
   async close(_cx) {

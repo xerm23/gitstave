@@ -362,6 +362,72 @@ test("the discard confirmation captures the working copies and writes with them"
   }
 });
 
+test("the Delete key opens the row menu's discard confirmation on the selection", async () => {
+  const files = [unstaged("a.txt"), unstaged("b.txt")];
+  const { client, host } = newClient({ changeGroups: { unstaged: files, staged: [row("staged:c.txt", "c.txt")] } });
+  const writes = [];
+  client.performWrite = (_cx, action, entries, message, opts) => writes.push([action, entries.map((e) => e.key), opts]);
+  const del = (modifiers = {}) => client.keyDown({ key: "delete", keystroke: "delete", modifiers }, host.cx);
+  try {
+    assert.equal(await host.settle(), true);
+    client.setView("changes", host.cx);
+    assert.equal(await host.settle(), true);
+    clickRow(client, host, "unstaged:a.txt");
+    clickRow(client, host, "unstaged:b.txt", { control: true });
+
+    // A modified Delete does nothing.
+    del({ control: true });
+    assert.equal(client.discardRowsAsk, null);
+
+    del();
+    assert.deepEqual(client.discardRowsAsk.keys, ["unstaged:a.txt", "unstaged:b.txt"]);
+    assert.equal(await host.settle(), true);
+    assert.equal(client.discardRowsAsk.expected["b.txt"], "digest-of-b.txt");
+    client.confirmDiscardRows(host.cx);
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0][0], "discard");
+    assert.deepEqual(writes[0][1], ["unstaged:a.txt", "unstaged:b.txt"]);
+    assert.equal(writes[0][2].expected["a.txt"], "digest-of-a.txt");
+
+    // A staged row in the selection disables Discard, as in the menu.
+    clickRow(client, host, "staged:c.txt", { control: true });
+    del();
+    assert.equal(client.discardRowsAsk, null);
+    assert.match(client.lastMessage, /unstaged files only/);
+    assert.equal(writes.length, 1);
+  } finally {
+    host.shutdown();
+  }
+});
+
+test("Backspace discards on macOS only, and stays Back in the narrow detail pane", async () => {
+  const backspace = (client, host) => client.keyDown({ key: "backspace", keystroke: "backspace", modifiers: {} }, host.cx);
+  for (const platform of ["windows", "macos"]) {
+    const { client, host } = newClient({ bench: { platform }, changeGroups: { unstaged: [unstaged("a.txt")] } });
+    try {
+      assert.equal(await host.settle(), true);
+      client.setView("changes", host.cx);
+      assert.equal(await host.settle(), true);
+      clickRow(client, host, "unstaged:a.txt");
+      backspace(client, host);
+      assert.equal(Boolean(client.discardRowsAsk), platform === "macos", platform);
+      client.discardRowsAsk = null;
+      // The narrow list pane discards on macOS too; the detail pane goes Back.
+      client.narrow = true;
+      client.pane = "list";
+      backspace(client, host);
+      assert.equal(Boolean(client.discardRowsAsk), platform === "macos", platform);
+      client.discardRowsAsk = null;
+      client.pane = "detail";
+      backspace(client, host);
+      assert.equal(client.discardRowsAsk, null);
+      assert.equal(client.pane, "list");
+    } finally {
+      host.shutdown();
+    }
+  }
+});
+
 test("a line discard confirmed after the open diff moved reports it and writes nothing", async () => {
   const { client, host } = newClient({ changeGroups: { unstaged: [unstaged("a.txt"), unstaged("b.txt")] } });
   const applied = [];
