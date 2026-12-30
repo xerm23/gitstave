@@ -4,10 +4,10 @@ import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { chmodSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { git, resolveRepo, listWorktrees } from "../git.js";
-import { writeRemote } from "../remote.js";
-import { historySnapshot } from "../history.js";
-import { readChanges } from "../changes.js";
+import { git, resolveRepo, listWorktrees } from "../mods/gitstave/git.js";
+import { writeRemote } from "../mods/gitstave/remote.js";
+import { historySnapshot } from "../mods/gitstave/history.js";
+import { readChanges } from "../mods/gitstave/changes.js";
 import { cleanup, commit, initRepo, normalized, sh, temp } from "./helpers.js";
 
 after(cleanup);

@@ -16,7 +16,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { gitStubSource } from "./stubs/git-stub.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const modDir = dirname(here);
+const modDir = join(dirname(here), "mods", "gitstave");
 
 // ---- harness ---------------------------------------------------------------
 
@@ -35,8 +35,8 @@ const { listStashes, createStash, applyStash, dropStash, stashFiles, stashFileDi
 test("stash save, apply and last drop use the maximum timeout for their hooks", async () => {
   const dir = newRepo("reference-hook");
   const repo = repoOf(dir);
-  const stashes = await import("../stashes.js");
-  const changes = await import("../changes.js");
+  const stashes = await import("../mods/gitstave/stashes.js");
+  const changes = await import("../mods/gitstave/changes.js");
   const hook = ".git/hooks/reference-transaction";
   write(dir, hook, "#!/bin/sh\nprintf '%s\\n' \"$1\" >> .git/ran-ref-hook\n");
   chmodSync(join(dir, hook), 0o755);

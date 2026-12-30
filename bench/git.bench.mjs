@@ -12,9 +12,9 @@ const STATUS = ["--literal-pathspecs", "status", "--porcelain=v2", "-z", "--bran
 
 export async function run({ quick }) {
   globalThis.__bench = { exec };
-  const h = await import("../history.js");
-  const c = await import("../changes.js");
-  const g = await import("../git.js");
+  const h = await import("../mods/gitstave/history.js");
+  const c = await import("../mods/gitstave/changes.js");
+  const g = await import("../mods/gitstave/git.js");
   const results = [];
   let cases = [];
   const add = (name, run) => { cases.push({ name, run }); };

@@ -3,7 +3,7 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
-import { commitDiff, fileHistory, historyPage, historySnapshot, resolveRepo } from "../history.js";
+import { commitDiff, fileHistory, historyPage, historySnapshot, resolveRepo } from "../mods/gitstave/history.js";
 import { cleanup, commit, historyRepo, initRepo, sh, temp } from "./helpers.js";
 
 after(cleanup);

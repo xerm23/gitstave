@@ -12,8 +12,8 @@ import { join } from "node:path";
 
 import { cleanup, commit, initRepo, sh, temp, write } from "./helpers.js";
 
-const { readImages, IMAGE_ASSETS, IMAGE_DIR, MAX_IMAGE_PIXELS } = await import("../images.js");
-const { changeImageSides, snapshotImageSides, stashImageSides } = await import("../image-info.js");
+const { readImages, IMAGE_ASSETS, IMAGE_DIR, MAX_IMAGE_PIXELS } = await import("../mods/gitstave/images.js");
+const { changeImageSides, snapshotImageSides, stashImageSides } = await import("../mods/gitstave/image-info.js");
 
 after(cleanup);
 

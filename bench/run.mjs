@@ -23,7 +23,7 @@ const base = compareFile ? JSON.parse(readFileSync(compareFile, "utf8")) : null;
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const out = (args) => { try { return execFileSync("git", args, { cwd: ROOT, encoding: "utf8" }).trim(); } catch { return null; } };
 const report = { env: { date: new Date().toISOString(), cpu: cpus()[0]?.model.trim(), node: process.version, git: out(["--version"]),
-  herdr: herdrVersion(), commit: out(["rev-parse", "--short", "HEAD"]), dirty: Boolean(out(["status", "--porcelain", "--", "*.js", ":!bench", ":!test"])), quick }, suites: {} };
+  herdr: herdrVersion(), commit: out(["rev-parse", "--short", "HEAD"]), dirty: Boolean(out(["status", "--porcelain", "--", "mods"])), quick }, suites: {} };
 console.log(Object.entries(report.env).map(([k, v]) => `${k}: ${v}`).join("  |  "), "\n");
 
 const delta = (suite) => (row) => {

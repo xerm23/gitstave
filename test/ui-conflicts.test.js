@@ -18,9 +18,9 @@ registerHooks({
   },
 });
 globalThis.__gcAppHome = temp("gitstave-ui-conflict-patches-");
-const { default: Gitstave } = await import("../ui/app.js");
-const { rowButtonAt } = await import("../ui/conflict-view.js");
-const { headButtonAt } = await import("../ui/merge-view.js");
+const { default: Gitstave } = await import("../mods/gitstave/ui/app.js");
+const { rowButtonAt } = await import("../mods/gitstave/ui/conflict-view.js");
+const { headButtonAt } = await import("../mods/gitstave/ui/merge-view.js");
 after(cleanup);
 
 const promptKey = "gitstave.prompted";
@@ -827,9 +827,9 @@ test("a merge tool head row puts each side's Use this next to the result pane", 
 });
 
 test("the merge tool's panes scroll sideways together, by the wheel and by the strip's thumb", async () => {
-  const { MergeTool } = await import("../ui/merge-tool.js");
-  const { buildMergeModel } = await import("../merge-model.js");
-  const { renderMergeTool, mergeTextWidth, mergeThumb, mergeScrollMax } = await import("../ui/merge-view.js");
+  const { MergeTool } = await import("../mods/gitstave/ui/merge-tool.js");
+  const { buildMergeModel } = await import("../mods/gitstave/merge-model.js");
+  const { renderMergeTool, mergeTextWidth, mergeThumb, mergeScrollMax } = await import("../mods/gitstave/ui/merge-view.js");
   const long = "x".repeat(390) + "\t\t\t";
   const block = "<<<<<<< HEAD\nleft();\n=======\nright();\n>>>>>>> topic\n";
   const original = "import a;\n" + block + long + "\n";
@@ -901,7 +901,7 @@ test("the merge tool's panes scroll sideways together, by the wheel and by the s
 });
 
 test("the merge tool steps between conflicts with Ctrl (or Cmd) and the arrows, not Alt", async () => {
-  const { MergeTool } = await import("../ui/merge-tool.js");
+  const { MergeTool } = await import("../mods/gitstave/ui/merge-tool.js");
   const tool = new MergeTool({ width: 1200, height: 800 }, { owner: "case", repo: { root: "/r" }, sides: ["main", "topic"],
     file: { path: "a.js", stages: [], fileMode: "100644" } });
   const steps = [];

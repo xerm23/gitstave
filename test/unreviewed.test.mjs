@@ -13,12 +13,12 @@ import { cleanup, commit, initRepo, sh, temp, write } from "./helpers.js";
 
 globalThis.__gcAppHome = temp("gitstave-unreviewed-home-");
 const { hiddenEditProblem, readChanges, restoreFileState, worktreePathProblem, worktreeState, writeChanges, writeCommitAction, writeRestoreFile } =
-  await import("../changes.js");
-const { applyStash, createStash, listStashes } = await import("../stashes.js");
-const { writeSwitch } = await import("../branches.js");
-const { readConflictDigest, readConflictPreview, readConflicts, writeConflict } = await import("../conflicts.js");
-const { externalDiff } = await import("../ui/outside.js");
-const { resolveRepo } = await import("../git.js");
+  await import("../mods/gitstave/changes.js");
+const { applyStash, createStash, listStashes } = await import("../mods/gitstave/stashes.js");
+const { writeSwitch } = await import("../mods/gitstave/branches.js");
+const { readConflictDigest, readConflictPreview, readConflicts, writeConflict } = await import("../mods/gitstave/conflicts.js");
+const { externalDiff } = await import("../mods/gitstave/ui/outside.js");
+const { resolveRepo } = await import("../mods/gitstave/git.js");
 after(cleanup);
 
 const text = (dir, path) => readFileSync(join(dir, path), "utf8");

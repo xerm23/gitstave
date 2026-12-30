@@ -4,8 +4,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { parseDiffRows, decorateDiffRows, decoPending, DECO_SLICE, DECO_BUDGET_MS, wordBand } from "../ui/diff-rows.js";
-import { WHOLE_FILE_LINES } from "../ui/syntax.js";
+import { parseDiffRows, decorateDiffRows, decoPending, DECO_SLICE, DECO_BUDGET_MS, wordBand } from "../mods/gitstave/ui/diff-rows.js";
+import { WHOLE_FILE_LINES } from "../mods/gitstave/ui/syntax.js";
 
 const runs = (rows, path, index) => decorateDiffRows(rows, path)[index]?.runs ?? null;
 const marked = (runList) => runList?.filter((run) => run.word).map((run) => run.text).join("");

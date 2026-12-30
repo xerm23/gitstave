@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
 
-const MOD_ROOT = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
+const MOD_ROOT = path.resolve(fileURLToPath(new URL("../mods/gitstave/", import.meta.url)));
 const cache = await import(pathToFileURL(path.join(MOD_ROOT, "ui", "cache.js")).href);
 
 // ui/cache.js mirrors snapshots into localStorage; a Map keeps each test clean.

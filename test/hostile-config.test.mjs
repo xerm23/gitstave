@@ -13,10 +13,10 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanup, initRepo, sh, temp, write } from "./helpers.js";
-import { commitDetails, commitDiff, historySnapshot, resolveRepo } from "../history.js";
-import { changeDiff, headCommitMessage, readChanges, writeDiffLines } from "../changes.js";
-import { listStashes, stashFileDiff, stashFiles } from "../stashes.js";
-import { parseDiffRows } from "../ui/diff-rows.js";
+import { commitDetails, commitDiff, historySnapshot, resolveRepo } from "../mods/gitstave/history.js";
+import { changeDiff, headCommitMessage, readChanges, writeDiffLines } from "../mods/gitstave/changes.js";
+import { listStashes, stashFileDiff, stashFiles } from "../mods/gitstave/stashes.js";
+import { parseDiffRows } from "../mods/gitstave/ui/diff-rows.js";
 
 after(cleanup);
 

@@ -11,9 +11,9 @@ import { join } from "node:path";
 import { cleanup, commit, initRepo, sh, temp, write } from "./helpers.js";
 
 globalThis.__gcAppHome = temp("gitstave-line-patch-");
-const { remoteCommitUrl, saveCommitPatch, createWorktreeAt } = await import("../commit-extras.js");
-const { changeDiff, readChanges, writeChanges, writeDiffLines, writeRestoreFile, restoreFileState, worktreeState } = await import("../changes.js");
-const { resolveRepo } = await import("../history.js");
+const { remoteCommitUrl, saveCommitPatch, createWorktreeAt } = await import("../mods/gitstave/commit-extras.js");
+const { changeDiff, readChanges, writeChanges, writeDiffLines, writeRestoreFile, restoreFileState, worktreeState } = await import("../mods/gitstave/changes.js");
+const { resolveRepo } = await import("../mods/gitstave/history.js");
 
 after(cleanup);
 

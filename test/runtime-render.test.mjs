@@ -8,7 +8,8 @@ import { test } from "node:test";
 import { cases } from "./runtime/cases.js";
 import { div } from "./stubs/ui/builder.mjs";
 
-const root = fileURLToPath(new URL("..", import.meta.url));
+const root = fileURLToPath(new URL("../mods/gitstave/", import.meta.url));
+const fixtures = fileURLToPath(new URL("./runtime/", import.meta.url));
 const read = (path) => readFileSync(join(root, path), "utf8");
 
 test("the UI builder rejects invalid children and unknown methods", () => {
@@ -52,13 +53,13 @@ test("render Gitstave in Herdr", async (t) => {
 
   const mod = join(dir, "mod");
   mkdirSync(join(mod, "ui"), { recursive: true });
-  const sources = (folder) => readdirSync(join(root, folder)).filter((name) => name.endsWith(".js"));
-  for (const file of [...sources("").filter((file) => file !== "main.js"), ...sources("ui").map((file) => "ui/" + file)]) {
+  const sources = (folder) => readdirSync(folder).filter((name) => name.endsWith(".js"));
+  for (const file of [...sources(root).filter((file) => file !== "main.js"), ...sources(join(root, "ui")).map((file) => "ui/" + file)]) {
     const relative = file.startsWith("ui/") ? ".." : ".";
     writeFileSync(join(mod, file), read(file).replace(/from "gpui-base"/g, `from "${relative}/virtual-list.js"`));
   }
   for (const file of ["mod.json", "gpui-shell.json", "icons"]) cpSync(join(root, file), join(mod, file), { recursive: true });
-  for (const file of sources("test/runtime")) cpSync(join(root, "test", "runtime", file), join(mod, file));
+  for (const file of sources(fixtures)) cpSync(join(fixtures, file), join(mod, file));
 
   for (const [name, { narrow = false, expect }] of Object.entries(cases)) {
     for (const palette of ["dark", "light"]) {

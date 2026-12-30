@@ -8,9 +8,9 @@ import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
-import { git, resolveRepo, asPath } from "../git.js";
+import { git, resolveRepo, asPath } from "../mods/gitstave/git.js";
 import { cleanup, commit, initRepo, remove, sh, temp, write } from "./helpers.js";
-import { changeDiff, readChanges, MAX_DIFF_LINES, MAX_DIFF_BYTES } from "../changes.js";
+import { changeDiff, readChanges, MAX_DIFF_LINES, MAX_DIFF_BYTES } from "../mods/gitstave/changes.js";
 
 after(cleanup);
 
@@ -313,7 +313,7 @@ test("changeDiff: a side over 1 MiB is never patched by the combined read, and t
 
 // ---- commitDetails and commitDiff ------------------------------------------
 
-import { commitDetails, commitDiff, compareDetails } from "../history.js";
+import { commitDetails, commitDiff, compareDetails } from "../mods/gitstave/history.js";
 
 const HREAD = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false", "-c", "core.warnAmbiguousRefs=false"];
 

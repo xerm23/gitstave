@@ -20,7 +20,7 @@ registerHooks({
     return next(specifier, context);
   },
 });
-const { default: Gitstave } = await import("../ui/app.js");
+const { default: Gitstave } = await import("../mods/gitstave/ui/app.js");
 
 const git = (root, ...args) => sh(root, args).trim();
 const branch = (root) => git(root, "branch", "--show-current");

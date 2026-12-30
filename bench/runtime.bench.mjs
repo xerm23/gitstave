@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stats } from "./measure.mjs";
 
-const ROOT = fileURLToPath(new URL("..", import.meta.url));
+const ROOT = fileURLToPath(new URL("../mods/gitstave/", import.meta.url));
 
 const BASE_SHIM = `export * from "gpui-base";
 import { v_virtual_list as real } from "gpui-base";
@@ -42,7 +42,7 @@ function buildMod() {
   cpSync(join(ROOT, "icons"), join(dir, "icons"), { recursive: true });
   for (const f of ["mod.json", "gpui-shell.json"]) cpSync(join(ROOT, f), join(dir, f));
   writeFileSync(join(dir, "shim-base.js"), BASE_SHIM);
-  cpSync(join(ROOT, "bench/runtime/main.js"), join(dir, "main.js"));
+  cpSync(fileURLToPath(new URL("./runtime/main.js", import.meta.url)), join(dir, "main.js"));
   return dir;
 }
 

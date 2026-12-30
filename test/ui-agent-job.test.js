@@ -15,7 +15,7 @@ registerHooks({
     return next(specifier, context);
   },
 });
-const { default: Gitstave } = await import("../ui/app.js");
+const { default: Gitstave } = await import("../mods/gitstave/ui/app.js");
 after(cleanup);
 
 const JOBS = "gitstave.jobs";

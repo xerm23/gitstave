@@ -5,8 +5,8 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { cleanup, commit, initRepo, temp, write } from "./helpers.js";
 import { divergent, runGit, startOperation } from "./operation-fixtures.js";
-import * as changes from "../changes.js";
-import { HOOK_TIMEOUT_MS } from "../git.js";
+import * as changes from "../mods/gitstave/changes.js";
+import { HOOK_TIMEOUT_MS } from "../mods/gitstave/git.js";
 
 const savedEditor = process.env.GIT_EDITOR;
 before(() => { process.env.GIT_EDITOR = "false"; });

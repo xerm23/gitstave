@@ -1,8 +1,10 @@
 # AGENTS.md
 
-This file provides guidance to coding agents when working with code in this repository.
+This file provides guidance to coding agents when working with code in this repository. To install Gitstave for someone instead, follow `docs/install.md`.
 
-Gitstave is our custom Git client, written as a mod for the Herdr desktop app: plain JavaScript on gpui-kit, which describes native GPUI elements. There is no package.json, bundler or build step. `README.md` describes the user-facing behavior.
+Gitstave is a Git client, written as a mod for the Herdr desktop app: plain JavaScript on gpui-kit, which describes native GPUI elements. There is no package.json, bundler or build step. `docs/guide.md` describes the user-facing behavior.
+
+The repository has the layout Herdr expects of a shared mod: the mod itself in `mods/gitstave/`, and `RECIPE.md`, `preview.png` and `keys.json` beside it at the root. Everything a user gets is in `mods/gitstave/`; tests, benchmarks and docs stay outside. File names below without a folder (`history.js`, `ui/app.js`, `mod.json`) are relative to `mods/gitstave/`.
 
 ## Host references
 
@@ -23,7 +25,8 @@ node --import ./test/stubs/hooks.mjs --test test/changes.test.mjs test/changes-t
 # UI suites, real controller and views on a stub host (about 20 s)
 node --import ./test/stubs/ui-hooks.mjs --test test/ui-pagination.test.js test/ui-history.test.js test/ui-file-actions.test.js test/ui-refresh.test.js test/ui-diff-render.test.js test/ui-recovery.test.js test/ui-cache.test.js test/ui-held.test.js test/ui-search.test.js test/ui-operations.test.js test/ui-commit.test.js test/ui-conflicts.test.js test/ui-remote.test.js test/ui-branches.test.js test/ui-agent-job.test.js test/ui-undo.test.js test/ui-sections.test.js test/ui-checkout.test.js test/ui-images.test.js
 
-# Pure modules, no hooks
+# Pure modules, no hooks. Run this one alone: a slicing test has a time budget
+# and can fail while other suites load the machine.
 node --test test/diff-rows.test.mjs test/cache.test.mjs test/conflict-blocks.test.mjs test/merge-model.test.mjs test/image-info.test.mjs
 
 # Native render and virtual-list fixtures, both palettes
@@ -34,7 +37,7 @@ node --test test/runtime-render.test.mjs
 node --import ./test/stubs/hooks.mjs --test --test-name-pattern="message-only amend" test/actions.test.mjs
 
 # Load the mod once in Herdr's runtime
-herdr-app check .
+herdr-app check mods/gitstave
 
 # Deploy to the local Herdr install (PowerShell; -WhatIf previews)
 ./deploy.ps1
@@ -48,14 +51,15 @@ The runtime render suite checks real views and eagerly builds virtual-list rows 
 1. Add or update tests for every behavior change or fix. A new test file also goes into the commands above and into `test/README.md`, which describes what each suite covers.
 2. Run the suites covering the touched code. A change to a Git module also needs the UI suites when a shape or export the controller uses changed.
    Run the native render suite for UI changes.
-3. Run `herdr-app check .`.
-4. Once those pass, run `./deploy.ps1` without asking. Do not deploy a change that fails them.
+3. Run `herdr-app check mods/gitstave`.
+4. Update `docs/guide.md` when what the user sees or can do changes, and `README.md`, `RECIPE.md` or `docs/install.md` when they no longer match.
+5. Once those pass, run `./deploy.ps1` without asking. Do not deploy a change that fails them.
 
-`deploy.ps1` is git-ignored and may be missing from another clone; in that case say the change was not deployed. It copies only runtime files (root `*.js`, `mod.json`, `gpui-shell.json`, `ui/`, `icons/`), tracked or not, and Herdr hot-reloads them. It replaces the installed `mod.json` but merges its `settings`: installed values are kept, keys new in the repository are added, and top-level settings keys removed from the repository are dropped. It never deletes files: remove a renamed or deleted file from `mods/gitstave` by hand. Make edits here, not in the installed copy.
+`deploy.ps1` is git-ignored and may be missing from another clone; in that case say the change was not deployed. It copies what is in `mods/gitstave/`, except git-ignored files and `jsconfig.json`, tracked or not, and Herdr hot-reloads them. It replaces the installed `mod.json` but merges its `settings`: installed values are kept, keys new in the repository are added, and top-level settings keys removed from the repository are dropped. It never deletes files: remove a renamed or deleted file from `mods/gitstave` by hand. Make edits here, not in the installed copy.
 
 ## Architecture
 
-**Git layer (root files, no UI imports).** All Git work goes through `git.js`, which hands argv arrays to Herdr's `exec`, never a shell line.
+**Git layer (the top-level `.js` files, no UI imports).** All Git work goes through `git.js`, which hands argv arrays to Herdr's `exec`, never a shell line.
 
 - `history.js`: read-only paged log with graph lanes, worktree labels and detached tips, commit details, comparisons, file history.
 - `changes.js`: status, previews, index and working-tree writes, and queued commit actions. Operation state includes the starting HEAD, target and step. Bisect is independent. `writeOperation` checks the reviewed state on the worktree queue, runs the fixed editor-free commands, and rescans Continue warnings after confirmation.
@@ -128,7 +132,7 @@ Every dialog card goes through `dialogCard` in `ui/chrome.js`: an `overflow_y_sc
 - **Files are sandboxed.** The only write grant is `.patches` in the installed mod (`gpui-shell.json`), located through `appHome()` because `import.meta.url` is undefined. `exec` takes no stdin, so patches go through files there. Changing the grant means changing `PATCH_DIR` and `gpui-shell.json` together.
 - **Runtime:** no Node APIs or `setTimeout` (use `cx.timer`), and no host calls at module scope. Use `exec` from `herdr`.
 - **Platforms:** Windows and macOS, branching on `window()?.platform`. Normalize paths before comparing: Windows sends backslashes, mixed case and `\\?\` prefixes.
-- **`ui/syntax.js` and `ui/file-icons.js` are Gitstave's own copies.** Their comments about staying identical to other mods are outdated; edit them freely and don't sync other mods.
+- **`ui/syntax.js` and `ui/file-icons.js` come from munza/herdr-mods under Apache-2.0.** Edit them freely, but keep the attribution at their top and update its "Changed for Gitstave" note, as well as `NOTICE.md`. Any other code taken from elsewhere needs a compatible license and an entry in `NOTICE.md`.
 
 ## Test harness
 

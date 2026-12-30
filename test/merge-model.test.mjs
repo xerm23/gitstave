@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildMergeModel, choiceText, inferPicks, layoutMerge, pickResolved, repick, resolvedCount, resultText } from "../merge-model.js";
+import { buildMergeModel, choiceText, inferPicks, layoutMerge, pickResolved, repick, resolvedCount, resultText } from "../mods/gitstave/merge-model.js";
 
 const limits = { maxBytes: 1 << 20, maxLines: 4000 };
 const ours = "one\ntwo\nOURS\nfour\nfive\n";

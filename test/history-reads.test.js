@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
-import { commitDetails, commitAvailable, historyPage, historySnapshot, resolveRepo } from "../history.js";
+import { commitDetails, commitAvailable, historyPage, historySnapshot, resolveRepo } from "../mods/gitstave/history.js";
 import { cleanup, commit, historyRepo, initRepo, sh, temp } from "./helpers.js";
 
 after(cleanup);

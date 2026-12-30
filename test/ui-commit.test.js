@@ -20,7 +20,7 @@ registerHooks({
     return next(specifier, context);
   },
 });
-const { default: Gitstave } = await import("../ui/app.js");
+const { default: Gitstave } = await import("../mods/gitstave/ui/app.js");
 
 function run(cwd, ...args) {
   return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -490,7 +490,7 @@ test("the message agent's file wins over wrapped screen lines and keeps the body
 
 test("the external diff snapshots index and HEAD blobs in checkout form", async (t) => {
   const { root, host } = await fixture(t);
-  const { externalDiff } = await import("../ui/outside.js");
+  const { externalDiff } = await import("../mods/gitstave/ui/outside.js");
   run(root, "config", "core.autocrlf", "true");
   writeFileSync(join(root, "crlf.txt"), "one\r\ntwo\r\n");
   run(root, "add", "crlf.txt");

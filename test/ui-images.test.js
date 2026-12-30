@@ -16,7 +16,7 @@ import { fakeImageSide } from "./stubs/ui/fake-images.mjs";
 
 register(new URL("./stubs/ui-hooks.mjs", import.meta.url));
 
-const MOD_ROOT = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
+const MOD_ROOT = path.resolve(fileURLToPath(new URL("../mods/gitstave/", import.meta.url)));
 const load = async (file) => import(pathToFileURL(path.join(MOD_ROOT, ...file.split("/"))).href);
 const Gitstave = (await load("ui/app.js")).default;
 const { renderHistory } = await load("ui/history-view.js");

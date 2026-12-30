@@ -6,7 +6,7 @@ import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import {
   commitDetails, commitDiff, compareDetails, compareDiff, commitAncestor, rebaseRange, rebaseTarget, resolveRepo,
-} from "../history.js";
+} from "../mods/gitstave/history.js";
 import { cleanup, commit, detailsRepo, historyRepo, initRepo, sh, temp } from "./helpers.js";
 
 after(cleanup);

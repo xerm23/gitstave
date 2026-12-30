@@ -13,7 +13,7 @@ import { clickListRow } from "./stubs/ui/builder.mjs";
 
 register(new URL("./stubs/ui-hooks.mjs", import.meta.url));
 
-const MOD_ROOT = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
+const MOD_ROOT = path.resolve(fileURLToPath(new URL("../mods/gitstave/", import.meta.url)));
 const load = (name) => import(pathToFileURL(path.join(MOD_ROOT, "ui", name)).href);
 const Gitstave = (await load("app.js")).default;
 

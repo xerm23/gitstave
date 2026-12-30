@@ -1,6 +1,8 @@
 // Picks a file's or folder's icon from Better Icons, the way VS Code's Material Icon Theme does.
-// Shared between this repo's mods: each keeps an identical copy, because a mod can't import from
-// another's folder. The icons themselves are read by path, so only Better Icons holds them.
+// The icons themselves are read by path, so only Better Icons holds them.
+//
+// From Better Icons, https://github.com/munza/herdr-mods, Copyright 2026 Tawsif Aqib,
+// Apache License 2.0 (licenses/Apache-2.0.txt). Changed for Gitstave: this comment only.
 import { appHome, readTextFile, watchFolder } from "herdr";
 
 const PACK = "mods/better-icons";

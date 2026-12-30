@@ -16,7 +16,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { gitStubSource } from "./stubs/git-stub.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const modDir = dirname(here);
+const modDir = join(dirname(here), "mods", "gitstave");
 
 process.env.GIT_SEQUENCE_EDITOR = "true";
 process.env.GIT_EDITOR = "true";

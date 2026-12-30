@@ -16,7 +16,7 @@ class BenchHost extends Host {
 const slash = (p) => p.replace(/\\/g, "/");
 
 export async function run({ quick }) {
-  const Gitstave = (await import("../ui/app.js")).default;
+  const Gitstave = (await import("../mods/gitstave/ui/app.js")).default;
   const results = [];
   const reps = quick ? 2 : 5;
 

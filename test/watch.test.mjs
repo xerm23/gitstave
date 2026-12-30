@@ -14,7 +14,7 @@ import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { watch as fsWatch } from "node:fs";
 import { join } from "node:path";
-import { WatchManager } from "../watch.js";
+import { WatchManager } from "../mods/gitstave/watch.js";
 import { cleanup, initRepo, normalized, sh, temp, write } from "./helpers.js";
 
 after(cleanup);

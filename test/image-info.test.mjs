@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import {
   changeImageSides, hexBytes, imageExtension, imageHeadBytes, imageRequestKey, imageSize,
   isVectorImage, liveImageSides, snapshotImageSides, stashImageSides,
-} from "../image-info.js";
+} from "../mods/gitstave/image-info.js";
 
 const bytes = (...parts) => {
   const out = [];

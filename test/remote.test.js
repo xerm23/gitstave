@@ -2,11 +2,11 @@ import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { resolveRepo } from "../git.js";
-import { enqueueGit, gitQueueKey, readChanges, writeChanges } from "../changes.js";
-import { commitForPush, fetchRemote, readCommitPush, readRemotes, resolvePushTarget, retryCommitPush, writeCommitAndPush, writeRemote } from "../remote.js";
-import { undoPushPending, undoRecord } from "../undo-record.js";
-import { writeUndo } from "../undo.js";
+import { resolveRepo } from "../mods/gitstave/git.js";
+import { enqueueGit, gitQueueKey, readChanges, writeChanges } from "../mods/gitstave/changes.js";
+import { commitForPush, fetchRemote, readCommitPush, readRemotes, resolvePushTarget, retryCommitPush, writeCommitAndPush, writeRemote } from "../mods/gitstave/remote.js";
+import { undoPushPending, undoRecord } from "../mods/gitstave/undo-record.js";
+import { writeUndo } from "../mods/gitstave/undo.js";
 import { cleanup, commit, initRepo, sh, temp, write } from "./helpers.js";
 
 after(cleanup);

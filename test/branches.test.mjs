@@ -10,9 +10,9 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { readBranches, writeBranch, writeRemote, writeSwitch, writeTag } from "../branches.js";
-import { resolveRepo } from "../history.js";
-import { readChanges } from "../changes.js";
+import { readBranches, writeBranch, writeRemote, writeSwitch, writeTag } from "../mods/gitstave/branches.js";
+import { resolveRepo } from "../mods/gitstave/history.js";
+import { readChanges } from "../mods/gitstave/changes.js";
 import { cleanup, commit, initRepo, temp, write } from "./helpers.js";
 
 after(cleanup);

@@ -15,12 +15,12 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { cleanup, initRepo, sh, temp, write } from "./helpers.js";
 import { divergent, runGit, startOperation } from "./operation-fixtures.js";
-import { readChanges, writeOperation } from "../changes.js";
-import { conflictSideNames } from "../conflicts.js";
-import { historySnapshot, resolveRepo } from "../history.js";
-import { readBranches } from "../branches.js";
-import { listStashes } from "../stashes.js";
-import { WatchManager } from "../watch.js";
+import { readChanges, writeOperation } from "../mods/gitstave/changes.js";
+import { conflictSideNames } from "../mods/gitstave/conflicts.js";
+import { historySnapshot, resolveRepo } from "../mods/gitstave/history.js";
+import { readBranches } from "../mods/gitstave/branches.js";
+import { listStashes } from "../mods/gitstave/stashes.js";
+import { WatchManager } from "../mods/gitstave/watch.js";
 
 const saved = { editor: process.env.GIT_EDITOR, format: process.env.GIT_DEFAULT_REF_FORMAT };
 process.env.GIT_DEFAULT_REF_FORMAT = "reftable";

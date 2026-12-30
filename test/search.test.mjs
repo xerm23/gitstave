@@ -5,8 +5,8 @@
 // Run: node --import ./test/stubs/hooks.mjs --test test/search.test.mjs
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { searchCommits } from "../search.js";
-import { resolveRepo } from "../history.js";
+import { searchCommits } from "../mods/gitstave/search.js";
+import { resolveRepo } from "../mods/gitstave/history.js";
 import { cleanup, commit, initRepo, sh, temp, write } from "./helpers.js";
 
 after(cleanup);

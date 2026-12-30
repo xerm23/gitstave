@@ -1,6 +1,6 @@
 /deploy.ps1
 gpui-kit.d.ts
 herdr.d.ts
-/.patches/
+.patches/
 node_modules/
 /bench/results/

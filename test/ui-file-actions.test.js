@@ -13,7 +13,7 @@ import { clearStorage, Host, makeBench, sleep } from "./stubs/ui/host.mjs";
 
 register(new URL("./stubs/ui-hooks.mjs", import.meta.url));
 
-const MOD_ROOT = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
+const MOD_ROOT = path.resolve(fileURLToPath(new URL("../mods/gitstave/", import.meta.url)));
 const Gitstave = (await import(pathToFileURL(path.join(MOD_ROOT, "ui", "app.js")).href)).default;
 const { sendMenuCommand } = await import(pathToFileURL(path.join(MOD_ROOT, "ui", "menu.js")).href);
 

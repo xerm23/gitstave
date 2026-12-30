@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseConflictSlice, replaceConflictBlock, startConflictParse } from "../conflict-blocks.js";
+import { parseConflictSlice, replaceConflictBlock, startConflictParse } from "../mods/gitstave/conflict-blocks.js";
 
 const parse = (text, caps = {}) => {
   const state = startConflictParse(text, { maxBytes: 512 * 1024, maxLines: 4000, ...caps });

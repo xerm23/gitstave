@@ -10,8 +10,8 @@ import { chmodSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import "./app-home.mjs";
-import { mergeMessage, writeCommitAction, writeChanges, detectOperation } from "../changes.js";
-import { resolveRepo } from "../history.js";
+import { mergeMessage, writeCommitAction, writeChanges, detectOperation } from "../mods/gitstave/changes.js";
+import { resolveRepo } from "../mods/gitstave/history.js";
 import { cleanup, commit, initRepo, remove, temp, write } from "./helpers.js";
 
 after(cleanup);
@@ -522,7 +522,7 @@ test("a timed-out post-checkout hook stops Commit to a new branch with fresh cha
 test("Commit all stops before committing when its post-index-change hook times out", async () => {
   const { dir, repo } = await fresh();
   write(dir, "shared.txt", "work to stage\n");
-  const { readChanges } = await import("../changes.js");
+  const { readChanges } = await import("../mods/gitstave/changes.js");
   const before = await readChanges(repo);
   slowHook(dir, "post-index-change", 8);
   globalThis.__gcExecCalls = [];

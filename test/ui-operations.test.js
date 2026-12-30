@@ -17,7 +17,7 @@ registerHooks({
     return next(specifier, context);
   },
 });
-const { default: Gitstave } = await import("../ui/app.js");
+const { default: Gitstave } = await import("../mods/gitstave/ui/app.js");
 const savedEditor = process.env.GIT_EDITOR;
 before(() => { process.env.GIT_EDITOR = "false"; });
 after(() => {
@@ -108,7 +108,7 @@ test("no view caps a height on an overflow_y_scrollbar area", () => {
   // Such an area fills its max height whatever it holds, which is how the
   // dialogs grew an empty band under their buttons. Use dialogCard, or a
   // capped overflow_y_scroll area with Scrollbar.vertical laid over it.
-  const dir = new URL("../ui/", import.meta.url);
+  const dir = new URL("../mods/gitstave/ui/", import.meta.url);
   const offenders = readdirSync(dir).filter((name) => name.endsWith(".js"))
     .filter((name) => /overflow_y_scrollbar\(\)/.test(readFileSync(new URL(name, dir), "utf8")
       .split("\n").filter((line) => !/^\s*\/\//.test(line)).join("\n")));

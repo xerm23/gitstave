@@ -7,11 +7,11 @@ import { cleanup, commit, initRepo, temp, write } from "./helpers.js";
 import { divergent, runGit, startOperation } from "./operation-fixtures.js";
 
 globalThis.__gcAppHome = temp("gitstave-conflict-patches-");
-const { conflictSideNames, MERGE_LIMITS, readConflictDigest, readConflictPreview, readConflictText, readConflicts, readMergeSources, startConflictPreview, writeConflict } = await import("../conflicts.js");
-const { buildMergeModel, resultText } = await import("../merge-model.js");
-const { parseConflictSlice } = await import("../conflict-blocks.js");
-const { readChanges } = await import("../changes.js");
-const { resolveRepo } = await import("../git.js");
+const { conflictSideNames, MERGE_LIMITS, readConflictDigest, readConflictPreview, readConflictText, readConflicts, readMergeSources, startConflictPreview, writeConflict } = await import("../mods/gitstave/conflicts.js");
+const { buildMergeModel, resultText } = await import("../mods/gitstave/merge-model.js");
+const { parseConflictSlice } = await import("../mods/gitstave/conflict-blocks.js");
+const { readChanges } = await import("../mods/gitstave/changes.js");
+const { resolveRepo } = await import("../mods/gitstave/git.js");
 after(cleanup);
 
 const output = (dir, ...args) => runGit(dir, args);
